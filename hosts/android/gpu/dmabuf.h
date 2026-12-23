@@ -119,6 +119,13 @@ void appine_dmabuf_fix_external_properties(VkExternalMemoryProperties *props);
 // Memory types for AHB-backed images: the guest cannot map them, so prefer the
 // types it does not see as host-visible.
 uint32_t appine_dmabuf_image_memory_types(uint32_t types, const VkPhysicalDeviceMemoryProperties *props);
+// The memory type to import an AHB with (VUID-VkMemoryAllocateInfo-memoryTypeIndex-02385): the
+// guest's type index if the AHB's types (allowed) include it, else the lowest allowed type with the
+// same heap and the same property flags, both as the guest sees them (guest) and on the host
+// (host); UINT32_MAX if there is none.
+uint32_t appine_dmabuf_import_memory_type(uint32_t index, uint32_t allowed,
+                                          const VkPhysicalDeviceMemoryProperties *guest,
+                                          const VkPhysicalDeviceMemoryProperties *host);
 // Requires whole pages, so that the guest's allocation fits its blob.
 void appine_dmabuf_image_requirements(const struct appine_dmabuf_image *img, VkMemoryRequirements2 *reqs);
 // Plane 0 of a linear AHB, as AHardwareBuffer_describe reports it.

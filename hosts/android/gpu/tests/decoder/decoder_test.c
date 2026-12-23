@@ -553,6 +553,29 @@ static void dmabuf_scenarios(vkr_object_id *id) {
     fake_host_fail_imports(1);
     EXPECT(!allocate(no_import, 4, 65536, 0, 530, true));
     EXPECT(!vkr_context_get_object(ctx, no_import));
+
+    // A BLOB AHB that does not allow the guest's memory type, as on Adreno 829
+    // (guest type 0, AHB types 0x12): the host imports it with
+    // type 1, which has the same flags and heap, and the blob works.
+    fake_host_blob_memory_types(0x12);
+    const vkr_object_id remapped = (*id)++;
+    EXPECT(allocate(remapped, 0, 4096, DMA_BUF, 0, false));
+    EXPECT(fake_host_last_memory_type() == 1);
+    EXPECT(vkr_context_get_object(ctx, remapped) &&
+           ((struct vkr_device_memory *)object(remapped))->memory_type_index == 1);
+    EXPECT(export_blob(542, remapped, 4096, VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
+    // No allowed type has the guest type's flags (type 4 is host-visible), or
+    // only as the guest sees them (type 3 is visible and cached on the host):
+    // the export fails as before and the context survives.
+    const uint32_t incompatible[] = {0x10, 0x08};
+    for (size_t i = 0; i < 2; i++) {
+        fake_host_blob_memory_types(incompatible[i]);
+        const vkr_object_id refused_type = (*id)++;
+        EXPECT(!allocate(refused_type, 0, 4096, DMA_BUF, 0, false));
+        EXPECT(!export_blob((uint32_t)(543 + i), refused_type, 4096, VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
+        EXPECT(decode_free_memory(refused_type));
+    }
+    fake_host_blob_memory_types(0);
     printf("== vkDestroyImage id=502\n");
     DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(502));
 

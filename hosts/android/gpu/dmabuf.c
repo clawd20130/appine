@@ -397,6 +397,27 @@ uint32_t appine_dmabuf_image_memory_types(uint32_t types, const VkPhysicalDevice
     return types & ~hidden ? types & ~hidden : types;
 }
 
+static bool same_memory_type(const VkMemoryType *a, const VkMemoryType *b) {
+    return a->propertyFlags == b->propertyFlags && a->heapIndex == b->heapIndex;
+}
+
+uint32_t appine_dmabuf_import_memory_type(uint32_t index, uint32_t allowed,
+                                          const VkPhysicalDeviceMemoryProperties *guest,
+                                          const VkPhysicalDeviceMemoryProperties *host) {
+    uint32_t count = guest->memoryTypeCount < host->memoryTypeCount ? guest->memoryTypeCount : host->memoryTypeCount;
+    if (count > 32)
+        count = 32;
+    if (index >= count)
+        return UINT32_MAX;
+    if (allowed & (1u << index))
+        return index;
+    for (uint32_t i = 0; i < count; i++)
+        if ((allowed & (1u << i)) && same_memory_type(&guest->memoryTypes[i], &guest->memoryTypes[index]) &&
+            same_memory_type(&host->memoryTypes[i], &host->memoryTypes[index]))
+            return i;
+    return UINT32_MAX;
+}
+
 void appine_dmabuf_image_requirements(const struct appine_dmabuf_image *img, VkMemoryRequirements2 *reqs) {
     VkMemoryRequirements *r = &reqs->memoryRequirements;
     if (img->explicit_layout) {

@@ -9,6 +9,10 @@ int fake_host_live_ahbs(void);
 // imports (vkAllocateMemory with VkImportAndroidHardwareBufferInfoANDROID).
 void fake_host_fail_allocations(int count);
 void fake_host_fail_imports(int count);
+// The memory types the host allows for BLOB AHBs (0: 0x3f8, types 3-9).
+void fake_host_blob_memory_types(uint32_t types);
+// The type of the host's last vkAllocateMemory.
+uint32_t fake_host_last_memory_type(void);
 
 // The last vkCreateImage the host saw.
 struct fake_host_image {

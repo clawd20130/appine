@@ -636,6 +636,36 @@ static void test_allocations(void) {
     CHECK(info.pNext == &dedicated && dedicated.pNext == &flags && !flags.pNext);
 }
 
+static void test_import_memory_type(void) {
+    // Adreno 829's types 0-4 (from its vkjson): three device-local; then
+    // visible and cached, which the guest sees as device-local only (not
+    // coherent); then visible and coherent.
+    const VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    VkPhysicalDeviceMemoryProperties host = {.memoryTypeCount = 5};
+    host.memoryTypes[0].propertyFlags = local;
+    host.memoryTypes[1].propertyFlags = local;
+    host.memoryTypes[2].propertyFlags = local;
+    host.memoryTypes[3].propertyFlags = local | visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    host.memoryTypes[4].propertyFlags = local | visible | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkPhysicalDeviceMemoryProperties guest = host;
+    guest.memoryTypes[3].propertyFlags = local;
+    // The guest's type when the AHB allows it.
+    CHECK(appine_dmabuf_import_memory_type(0, 0x13, &guest, &host) == 0);
+    CHECK(appine_dmabuf_import_memory_type(4, 0x12, &guest, &host) == 4);
+    // An Adreno 829 BLOB AHB: types 0x12 for guest type 0.
+    CHECK(appine_dmabuf_import_memory_type(0, 0x12, &guest, &host) == 1);
+    CHECK(appine_dmabuf_import_memory_type(0, 0x06, &guest, &host) == 1);
+    CHECK(appine_dmabuf_import_memory_type(1, 0x05, &guest, &host) == 0);
+    // Other flags (type 4), other flags on the host only (type 3), another heap.
+    CHECK(appine_dmabuf_import_memory_type(0, 0x10, &guest, &host) == UINT32_MAX);
+    CHECK(appine_dmabuf_import_memory_type(0, 0x08, &guest, &host) == UINT32_MAX);
+    guest.memoryTypes[2].heapIndex = host.memoryTypes[2].heapIndex = 1;
+    CHECK(appine_dmabuf_import_memory_type(0, 0x04, &guest, &host) == UINT32_MAX);
+    CHECK(appine_dmabuf_import_memory_type(0, 0, &guest, &host) == UINT32_MAX);
+    CHECK(appine_dmabuf_import_memory_type(5, 0x1f, &guest, &host) == UINT32_MAX);
+}
+
 int main(void) {
     test_formats_and_usage();
     test_extensions();
@@ -646,6 +676,7 @@ int main(void) {
     test_format_properties();
     test_buffers();
     test_requirements_and_layout();
+    test_import_memory_type();
     test_allocations();
     if (failures) {
         fprintf(stderr, "dmabuf_test: %d of %d checks failed\n", failures, checks);
