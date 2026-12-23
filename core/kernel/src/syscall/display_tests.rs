@@ -810,3 +810,38 @@ fn machine_shutdown_invokes_display_backend_shutdown() {
     drop(machine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scm_rights_dma_buf_passes_as_the_same_buffer() {
+    let backend = MockDisplayBackend::new();
+    with_display_guest(1000, Some(backend.clone()), |cx, _io| {
+        let (_fd, sock) = connect_wayland(cx);
+        let conn = backend.last_conn();
+        let buffer = super::gpu_tests::fake_buffer(8192);
+        let file = super::gpu_tests::dma_buf_file(buffer, oflags::O_RDWR);
+        let dmabuf = match &file.borrow().kind {
+            FileKind::DmaBuf(d) => d.clone(),
+            _ => unreachable!(),
+        };
+        let fd = cx.install_fd(file, true).unwrap();
+        let cmsg = scm_rights_cmsg(&[fd]);
+        assert_eq!(unix::send(cx, &sock, true, b"dmabuf", &[], &cmsg, 0), Ok(6));
+        let (bytes, mut fds) = conn.take_guest_chunk().unwrap();
+        assert_eq!(bytes, b"dmabuf");
+        let Some(HostFd::DmaBuf(sent)) = fds.pop() else {
+            panic!("expected HostFd::DmaBuf");
+        };
+        assert!(Arc::ptr_eq(&sent, &dmabuf));
+
+        // Back to the guest: a read-only file of the same buffer.
+        conn.push_from_host(b"back", vec![HostFd::DmaBuf(sent)]);
+        let msg = unix::recv(cx, &sock, true, 64, 64, 0).unwrap();
+        assert_eq!(msg.data, b"back");
+        let guest = i32::from_le_bytes(msg.control[CMSG_HDR..CMSG_HDR + 4].try_into().unwrap());
+        msg.rights.unwrap().install(&mut cx.fds_mut(), true);
+        let file = cx.fds().get(guest).unwrap();
+        let f = file.borrow();
+        assert_eq!(f.flags & 3, oflags::O_RDONLY);
+        assert!(matches!(&f.kind, FileKind::DmaBuf(d) if Arc::ptr_eq(d, &dmabuf)));
+    });
+}

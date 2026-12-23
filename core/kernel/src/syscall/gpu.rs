@@ -1,20 +1,26 @@
-//! The arm64 DRM render-node ABI used by Mesa Venus. No guest pointer crosses the host interface.
+//! The arm64 DRM render-node ABI used by Mesa Venus, and the guest dma-bufs and sync files it
+//! hands out when the renderer's dma-buf switch is on. No guest pointer crosses the host
+//! interface.
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{SysResult, get, put};
 use crate::cell::RefCell;
+use crate::dmabuf::{DmaBuf, NAME_LEN, host_errno};
 use crate::errno::Errno;
 use crate::fd::{FileKind, OpenFile, oflags};
-use crate::gpu::{Context, Mapping, Renderer};
+use crate::gpu::{BLOB_MAPPABLE, BLOB_SHAREABLE, Context, Mapping, Renderer, Resource};
 use crate::kernel::Cx;
 use crate::uaccess::UserSlice;
 
 const DRM_VERSION: u32 = 0xc0406400;
 const DRM_GET_CAP: u32 = 0xc010640c;
 const DRM_GEM_CLOSE: u32 = 0x40086409;
+const DRM_PRIME_HANDLE_TO_FD: u32 = 0xc00c642d;
+const DRM_PRIME_FD_TO_HANDLE: u32 = 0xc00c642e;
 const VIRTGPU_GETPARAM: u32 = 0xc0106443;
 const VIRTGPU_GET_CAPS: u32 = 0xc0186449;
 const VIRTGPU_CONTEXT_INIT: u32 = 0xc010644b;
@@ -24,26 +30,57 @@ const VIRTGPU_RESOURCE_INFO: u32 = 0xc0106445;
 const VIRTGPU_EXECBUFFER: u32 = 0xc0406442;
 const VIRTGPU_EXECBUFFER_V1: u32 = 0xc0286442;
 
+/// DRM_CAP_PRIME's DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT.
+const PRIME_IMPORT_EXPORT: u64 = 3;
+
+const DMA_BUF_IOCTL_SYNC: u32 = 0x40086200;
+const DMA_BUF_SET_NAME_A: u32 = 0x40046201;
+const DMA_BUF_SET_NAME_B: u32 = 0x40086201;
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u32 = 0xc0086202;
+const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u32 = 0x40086203;
+const DMA_BUF_SYNC_RW: u32 = 3;
+const DMA_BUF_SYNC_END: u64 = 4;
+/// `SYNC_IOC_FILE_INFO`: libsync's `sync_valid_fd`, which Mesa's Venus calls on every sync file
+/// it imports.
+pub(super) const SYNC_IOC_FILE_INFO: u32 = 0xc0383e04;
+
 const VENUS: u32 = 4;
 const MAX_COMMAND: usize = 1 << 20;
 
+/// A GEM handle: one context's resource for a blob it created or a dma-buf it imported.
+struct Gem {
+    resource: Arc<dyn Resource>,
+    mapping: Option<Arc<dyn Mapping>>,
+    size: u64,
+    /// Present if the blob is shareable or imported.
+    dmabuf: Option<Arc<DmaBuf>>,
+}
+
 pub(crate) struct RenderFile {
     renderer: Arc<dyn Renderer>,
+    /// The renderer's dma-buf switch: PRIME, shareable blobs and sync files.
+    dmabuf: bool,
     context: RefCell<Option<Arc<dyn Context>>>,
     initializing: Cell<bool>,
     rings: Cell<u32>,
     next: Cell<u32>,
-    buffers: RefCell<BTreeMap<u32, Arc<dyn Mapping>>>,
+    gems: RefCell<BTreeMap<u32, Gem>>,
+    /// The handle of each dma-buf (by inode) with a GEM here: importing it again gives the same
+    /// handle, which Mesa's `virtgpu_bo_create_from_dma_buf` relies on.
+    handles: RefCell<BTreeMap<u64, u32>>,
 }
 
 pub(super) fn open(cx: &Cx<'_>) -> Result<Rc<RenderFile>, Errno> {
+    let renderer = cx.kr().gpu.clone().ok_or(Errno::ENXIO)?;
     Ok(Rc::new(RenderFile {
-        renderer: cx.kr().gpu.clone().ok_or(Errno::ENXIO)?,
+        dmabuf: renderer.dmabuf(),
+        renderer,
         context: RefCell::new(None),
         initializing: Cell::new(false),
         rings: Cell::new(0),
         next: Cell::new(1),
-        buffers: RefCell::new(BTreeMap::new()),
+        gems: RefCell::new(BTreeMap::new()),
+        handles: RefCell::new(BTreeMap::new()),
     }))
 }
 
@@ -52,16 +89,22 @@ impl RenderFile {
         self.context.borrow().clone().ok_or(Errno::EINVAL)
     }
 
+    fn next_id(&self) -> Result<u32, Errno> {
+        let id = self.next.get();
+        self.next.set(id.checked_add(1).ok_or(Errno::ENOSPC)?);
+        Ok(id)
+    }
+
     pub(crate) fn mapping(&self, offset: u64, len: u64) -> Result<Arc<dyn Mapping>, Errno> {
         // Each handle has a distinct 4 GiB mmap-offset range. Blob sizes fit in a u32.
         if offset as u32 != 0 {
             return Err(Errno::EINVAL);
         }
-        self.buffers
+        self.gems
             .borrow()
             .get(&((offset >> 32) as u32))
-            .filter(|b| len <= b.size() as u64)
-            .cloned()
+            .and_then(|gem| gem.mapping.clone())
+            .filter(|m| len <= m.size() as u64)
             .ok_or(Errno::EINVAL)
     }
 }
@@ -132,10 +175,13 @@ fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
 
 fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     let mut req: [u8; 48] = get(cx, arg)?;
+    let flags = u32_at(&req, 4);
     let size = u64_at(&req, 16);
     let blob = u64_at(&req, 40);
+    // MAPPABLE alone unless the dma-buf switch is on; CROSS_DEVICE never.
+    let known = flags == BLOB_MAPPABLE || file.dmabuf && matches!(flags, BLOB_SHAREABLE | 3);
     if u32_at(&req, 0) != 2
-        || u32_at(&req, 4) != 1
+        || !known
         || size == 0
         || size > u32::MAX as u64
         || size & 4095 != 0
@@ -145,13 +191,32 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let ctx = file.context()?;
-    let id = file.next.get();
-    file.next.set(id.checked_add(1).ok_or(Errno::ENOSPC)?);
-    let mapped = cx.unlocked(|| ctx.create(id, blob, size))?;
+    let id = file.next_id()?;
+    let made = cx.unlocked(|| ctx.create(id, blob, size, flags))?;
+    // Dropping `made` on an error releases the resource.
+    let mapping = match made.mapping {
+        Some(m) if flags & BLOB_MAPPABLE != 0 => Some(m),
+        None if flags & BLOB_MAPPABLE == 0 => None,
+        _ => return Err(Errno::EIO),
+    };
+    let dmabuf = match made.shared {
+        Some(b) if flags & BLOB_SHAREABLE != 0 => Some(DmaBuf::new(b)),
+        None if flags & BLOB_SHAREABLE == 0 => None,
+        _ => return Err(Errno::EIO),
+    };
     req[8..12].copy_from_slice(&id.to_le_bytes());
     req[12..16].copy_from_slice(&id.to_le_bytes());
     super::copy_result(cx, |cx| put(cx, arg, req))?;
-    file.buffers.borrow_mut().insert(id, mapped);
+    if let Some(d) = &dmabuf {
+        file.handles.borrow_mut().insert(d.ino(), id);
+    }
+    let gem = Gem {
+        resource: made.resource,
+        mapping,
+        size,
+        dmabuf,
+    };
+    file.gems.borrow_mut().insert(id, gem);
     Ok(0)
 }
 
@@ -182,10 +247,10 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: u64, size: usize) -> SysResul
     let buffers = ids
         .chunks_exact(4)
         .map(|id| {
-            file.buffers
+            file.gems
                 .borrow()
                 .get(&u32_at(id, 0))
-                .cloned()
+                .map(|gem| gem.resource.clone())
                 .ok_or(Errno::ENOENT)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -203,16 +268,87 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: u64, size: usize) -> SysResul
     Ok(0)
 }
 
+/// DRM_IOCTL_PRIME_HANDLE_TO_FD: a new open file description of the handle's dma-buf.
+fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
+    let mut req: [u8; 12] = get(cx, arg)?;
+    let flags = u32_at(&req, 4);
+    if flags & !(oflags::O_CLOEXEC | oflags::O_RDWR) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let dmabuf = {
+        let gems = file.gems.borrow();
+        let gem = gems.get(&u32_at(&req, 0)).ok_or(Errno::ENOENT)?;
+        gem.dmabuf.clone().ok_or(Errno::EINVAL)?
+    };
+    let access = flags & oflags::O_RDWR;
+    let f = OpenFile::new(FileKind::DmaBuf(dmabuf), access);
+    let fd = cx.install_fd(f, flags & oflags::O_CLOEXEC != 0)?;
+    req[8..12].copy_from_slice(&fd.to_le_bytes());
+    if let Err(e) = super::copy_result(cx, |cx| put(cx, arg, req)) {
+        cx.fds_mut().close(fd)?;
+        return Err(e);
+    }
+    Ok(0)
+}
+
+/// DRM_IOCTL_PRIME_FD_TO_HANDLE: the file's handle for a dma-buf, imported into its context
+/// the first time.
+fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
+    let mut req: [u8; 12] = get(cx, arg)?;
+    let dmabuf = {
+        let f = cx
+            .fds()
+            .get(i32::from_le_bytes(req[8..12].try_into().unwrap()))?;
+        let f = f.borrow();
+        match &f.kind {
+            _ if f.flags & oflags::O_PATH != 0 => return Err(Errno::EBADF),
+            FileKind::DmaBuf(d) => d.clone(),
+            _ => return Err(Errno::EINVAL),
+        }
+    };
+    let known = file.handles.borrow().get(&dmabuf.ino()).copied();
+    let handle = match known {
+        Some(handle) => handle,
+        None => {
+            let ctx = file.context()?;
+            let id = file.next_id()?;
+            let buffer = dmabuf.buffer().clone();
+            let resource = cx.unlocked(|| ctx.import(id, &buffer))?;
+            // Another thread of the guest may have imported it meanwhile.
+            let raced = file.handles.borrow().get(&dmabuf.ino()).copied();
+            if let Some(handle) = raced {
+                drop(resource);
+                handle
+            } else {
+                file.handles.borrow_mut().insert(dmabuf.ino(), id);
+                let gem = Gem {
+                    resource,
+                    mapping: buffer.mapping(),
+                    size: dmabuf.size(),
+                    dmabuf: Some(dmabuf),
+                };
+                file.gems.borrow_mut().insert(id, gem);
+                id
+            }
+        }
+    };
+    req[..4].copy_from_slice(&handle.to_le_bytes());
+    super::copy_result(cx, |cx| put(cx, arg, req))?;
+    Ok(0)
+}
+
 pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> SysResult {
     match cmd {
         DRM_VERSION => version(cx, arg),
-        // DRM_IOCTL_GET_CAP: PRIME import/export and kernel syncobjs are unavailable.
+        // DRM_IOCTL_GET_CAP: PRIME only with the dma-buf switch; kernel syncobjs never.
         DRM_GET_CAP => {
             let req: [u8; 16] = get(cx, arg)?;
-            match u64_at(&req, 0) {
-                5 | 0x13 | 0x14 => put(cx, arg + 8, 0u64.to_le_bytes())?,
+            let value = match u64_at(&req, 0) {
+                5 if file.dmabuf => PRIME_IMPORT_EXPORT,
+                5 | 0x13 | 0x14 => 0,
                 _ => return Err(Errno::EINVAL),
-            }
+            };
+            put(cx, arg + 8, value.to_le_bytes())?;
             Ok(0)
         }
         VIRTGPU_GETPARAM => {
@@ -241,31 +377,144 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> S
         VIRTGPU_MAP | VIRTGPU_RESOURCE_INFO => {
             let mut req: [u8; 16] = get(cx, arg)?;
             let id = u32_at(&req, if cmd == VIRTGPU_MAP { 8 } else { 0 });
-            let buffers = file.buffers.borrow();
-            let mapping = buffers.get(&id).ok_or(Errno::ENOENT)?;
+            let (size, mappable) = {
+                let gems = file.gems.borrow();
+                let gem = gems.get(&id).ok_or(Errno::ENOENT)?;
+                (gem.size, gem.mapping.is_some())
+            };
+            if cmd == VIRTGPU_MAP && !mappable {
+                return Err(Errno::EINVAL);
+            }
             if cmd == VIRTGPU_MAP {
                 req[..8].copy_from_slice(&((id as u64) << 32).to_le_bytes());
             } else {
                 req[4..8].copy_from_slice(&id.to_le_bytes());
-                req[8..12].copy_from_slice(&(mapping.size() as u32).to_le_bytes());
+                req[8..12].copy_from_slice(&(size as u32).to_le_bytes());
                 req[12..].copy_from_slice(&2u32.to_le_bytes());
             }
-            drop(buffers);
             put(cx, arg, req)?;
             Ok(0)
         }
         VIRTGPU_EXECBUFFER | VIRTGPU_EXECBUFFER_V1 => {
             submit(cx, file, arg, ((cmd >> 16) & 0xff) as usize)
         }
+        // The resource is released once no EXECBUFFER in flight or mmap holds it; a dma-buf
+        // keeps the host buffer.
         DRM_GEM_CLOSE => {
             let req: [u8; 8] = get(cx, arg)?;
             let id = u32_at(&req, 0);
-            file.buffers.borrow_mut().remove(&id).ok_or(Errno::ENOENT)?;
+            let gem = file.gems.borrow_mut().remove(&id).ok_or(Errno::ENOENT)?;
+            if let Some(d) = &gem.dmabuf {
+                file.handles.borrow_mut().remove(&d.ino());
+            }
             Ok(0)
         }
+        DRM_PRIME_HANDLE_TO_FD if file.dmabuf => export(cx, file, arg),
+        DRM_PRIME_FD_TO_HANDLE if file.dmabuf => import(cx, file, arg),
         _ => {
             crate::stub::ioctl(cx, cmd, "virtio_gpu");
             Err(Errno::ENOTTY)
         }
     }
+}
+
+/// The ioctls of a guest dma-buf file (`dma_buf_ioctl`).
+pub(super) fn dmabuf_ioctl(cx: &mut Cx<'_>, dmabuf: &DmaBuf, cmd: u32, arg: u64) -> SysResult {
+    match cmd {
+        // The mappings are coherent (mapper.c maps only host-coherent memory types).
+        DMA_BUF_IOCTL_SYNC => {
+            let flags = u64::from_le_bytes(get(cx, arg)?);
+            let rw = flags & u64::from(DMA_BUF_SYNC_RW);
+            if flags & !(u64::from(DMA_BUF_SYNC_RW) | DMA_BUF_SYNC_END) != 0 || rw == 0 {
+                return Err(Errno::EINVAL);
+            }
+            Ok(0)
+        }
+        DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => {
+            let name = super::copy_result(cx, |cx| cx.mm().read_cstr(arg, NAME_LEN - 1));
+            dmabuf.set_name(name.map_err(|e| match e {
+                Errno::ENAMETOOLONG => Errno::EINVAL,
+                e => e,
+            })?);
+            Ok(0)
+        }
+        // A pending fence it has, or one already signaled.
+        DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
+            let mut req: [u8; 8] = get(cx, arg)?;
+            sync_flags(u32_at(&req, 0))?;
+            let fence = match dmabuf.fence()? {
+                Some(fence) => fence,
+                None => signaled()?,
+            };
+            let f = OpenFile::new(FileKind::GpuFence(fence), oflags::O_RDONLY);
+            let fd = cx.install_fd(f, true)?;
+            req[4..8].copy_from_slice(&fd.to_le_bytes());
+            if let Err(e) = super::copy_result(cx, |cx| put(cx, arg, req)) {
+                cx.fds_mut().close(fd)?;
+                return Err(e);
+            }
+            Ok(0)
+        }
+        // Replaces the fence it has: Mesa's fences are signaled when it imports them.
+        DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
+            let req: [u8; 8] = get(cx, arg)?;
+            sync_flags(u32_at(&req, 0))?;
+            let fd = i32::from_le_bytes(req[4..8].try_into().unwrap());
+            // `sync_file_get_fence`: a bad fd is no sync file either.
+            let file = cx.fds().get(fd).map_err(|_| Errno::EINVAL)?;
+            let fence = match &file.borrow().kind {
+                FileKind::GpuFence(fence) => fence.try_clone().map_err(host_errno)?,
+                _ => return Err(Errno::EINVAL),
+            };
+            dmabuf.set_fence(fence);
+            Ok(0)
+        }
+        _ => {
+            crate::stub::ioctl(cx, cmd, "dma-buf");
+            Err(Errno::ENOTTY)
+        }
+    }
+}
+
+/// `dma_buf_{export,import}_sync_file`'s flags: a non-empty subset of DMA_BUF_SYNC_RW.
+fn sync_flags(flags: u32) -> Result<(), Errno> {
+    if flags & !DMA_BUF_SYNC_RW != 0 || flags == 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
+/// A fence that has already signaled: readable, as a retired worker fence is.
+fn signaled() -> Result<OwnedFd, Errno> {
+    let (read, write) = appine_hal::pipe_nonblock().map_err(Errno)?;
+    appine_hal::write(write.as_raw_fd(), b"1").map_err(Errno)?;
+    Ok(read)
+}
+
+/// SYNC_IOC_FILE_INFO on a GPU fence, which holds one fence: `struct sync_file_info`, and
+/// `struct sync_fence_info` too when the caller has room for it.
+pub(super) fn fence_info(cx: &mut Cx<'_>, fence: i32, arg: u64) -> SysResult {
+    let mut info: [u8; 56] = get(cx, arg)?;
+    if u32_at(&info, 36) != 0 || u32_at(&info, 44) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut p = [(fence, 1i16, 0i16)];
+    let ready = appine_hal::poll(&mut p, Some(std::time::Duration::ZERO)).map_err(Errno)? > 0;
+    let status = i32::from(ready);
+    if u32_at(&info, 40) != 0 {
+        let mut one = [0u8; 80];
+        one[..10].copy_from_slice(b"virtio_gpu");
+        one[32..42].copy_from_slice(b"virtio_gpu");
+        one[64..68].copy_from_slice(&status.to_le_bytes());
+        let dest = u64_at(&info, 48);
+        super::copy_result(cx, |cx| {
+            cx.write_user(UserSlice::new(dest, one.len()), &one)
+        })?;
+    }
+    info[..32].fill(0);
+    info[..10].copy_from_slice(b"virtio_gpu");
+    info[32..36].copy_from_slice(&status.to_le_bytes());
+    info[40..44].copy_from_slice(&1u32.to_le_bytes());
+    super::copy_result(cx, |cx| put(cx, arg, info))?;
+    Ok(0)
 }

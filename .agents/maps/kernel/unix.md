@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/unix.md` for the paired decision history.
 >
 > Verified: 2026-12-20 (full refresh: 4 research concerns, 15 claims independently verified — 14 confirmed, 1 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-23 (targeted verification only since the full refresh; latest change: guest dma-bufs cross the display bridge as `HostFd::DmaBuf`)
 
 ## Responsibilities
 
@@ -12,7 +14,7 @@
 - socketpair, abstract and filesystem path binding (`Name::Path(Ino)`, `Name::Abstract`), 20-bit wrapping autobinds, listen backlogs, stream/seqpacket connection handshake, unidirectional/retargetable datagram links, and half/full `shutdown`;
 - Linux `skb->truesize` send-buffer accounting (`outq`, `sndbuf`, `(outq + 1) * 4 <= sndbuf`), chunked stream / atomic packet / datagram `holds_back` flow control, zero-copy iovec scattering (`scatter_partial`), reset-vs-EOF ordering, and deadline/signal-aware `block_on`;
 - ancillary `SCM_RIGHTS` (`SCM_MAX_FD = 253`), `SCM_CREDENTIALS` (`Ucred` / `PeerPid`), and `SCM_PIDFD` transfer with fault-safe `PendingRights` fd reservation/installation, `SO_PASSCRED`/`SO_PASSPIDFD`/`SO_PEERCRED`/`SO_PEERPIDFD`/`SO_SNDBUF`/`SO_RCVLOWAT`/`SO_ERROR`, `SO_TIMESTAMP`/`SO_TIMESTAMPNS` (old and `_NEW`) receive timestamps, `FIONREAD`/`SIOCOUTQ`, poll/epoll readiness/arrivals, `/proc/net/unix` row formatting, and `unix_gc`-style `Rc` cycle collection;
-- the host display bridge (`display.rs`, `Link::{HostListening, HostStream}`) backing `/run/appine/wayland-0`, guest<->host `HostFd::{Memfd, PinnedMemfd, Pipe}` translation, `ShmGuard` / `with_shm_shrink_lock` truncation serialization, and non-blocking eventfd wait integration.
+- the host display bridge (`display.rs`, `Link::{HostListening, HostStream}`) backing `/run/appine/wayland-0`, guest<->host `HostFd::{Memfd, PinnedMemfd, Pipe, DmaBuf}` translation, `ShmGuard` / `with_shm_shrink_lock` truncation serialization, and non-blocking eventfd wait integration.
 
 Root: `core/kernel/src/unix.rs`, `core/kernel/src/syscall/unix.rs`, `core/kernel/src/display.rs`, and `core/kernel/src/syscall/display_tests.rs`. If `kernel/unix` continues growing, `display.rs` + `Link::{HostListening, HostStream}` + the host-bridge helpers in `syscall/unix.rs` + `display_tests.rs` form a clean natural split seam (`kernel/display`).
 
@@ -28,7 +30,7 @@ Outside the module: `syscall::net` shared ABI framing, `MSG_MAX` slicing, `scatt
 - `Names` & `Name` (`unix.rs`) — `BTreeMap<Name, Weak<RefCell<Socket>>>` (`Path(Ino)`, `Abstract(net_id, ty, bytes)`), 20-bit wrapping `next_auto` cursor, and `embryos: Vec<Weak<RefCell<Socket>>>`.
 - `Ucred` / `PeerPid` (`unix.rs`) — kernel process identity (`tgid` + `Weak<RefCell<ThreadGroup>>` surviving PID reuse and valid for unreaped zombies) and uid/gid (`Ucred::UNSTAMPED` = `0 / u32::MAX`).
 - `SendingRights` & `PendingRights` (`unix.rs`) — strong owners of in-flight / copyout-pending `FileRef`s tracked weakly on `Kernel::{unix_sending, unix_receiving}`; unreserve reserved `FdTable` slots and schedule `defer_collect()` on drop.
-- `ShmGuard` / `HostFd` / `HostMessage` / `DisplayBackend` / `DisplayConnection` (`display.rs`) — `(st_dev, st_ino)` `SHM_PINS` registry (`SHM_PIN_ACTIVE` atomic fast path) guarding `RwLock<u64>` sizes; `HostFd::{Memfd, PinnedMemfd, Pipe}`; BKL-safe (`Send + Sync`, leaf-lock-only) backend/connection traits.
+- `ShmGuard` / `HostFd` / `HostMessage` / `DisplayBackend` / `DisplayConnection` (`display.rs`) — `(st_dev, st_ino)` `SHM_PINS` registry (`SHM_PIN_ACTIVE` atomic fast path) guarding `RwLock<u64>` sizes; `HostFd::{Memfd, PinnedMemfd, Pipe, DmaBuf}` (`DmaBuf` carries the guest dma-buf's `Arc<DmaBuf>`, not a host fd); BKL-safe (`Send + Sync`, leaf-lock-only) backend/connection traits.
 - `FileKind::HostOwned(OwnedFd)` (`fd.rs`) — guest file wrapping host fds received over `HostStream`.
 
 ## Public entry points
@@ -72,7 +74,7 @@ Outside the module: `syscall::net` shared ABI framing, `MSG_MAX` slicing, `scatt
   - `SOCK_DGRAM` and `SOCK_SEQPACKET` sends set `Packet::time` (`CLOCK_REALTIME` via `appine_hal::clock_gettime`) when the receiving `Channel::tstamp.on`, as `unix_dgram_sendmsg` calls `__net_timestamp`; stream sends never stamp.
   - `deliver` encodes the `Tstamp::cmsg` timestamp first when the reader passes its `Tstamp` (only `recv_packet` does; stream and `HostStream` reads pass `Tstamp::default()`), then `SCM_CREDENTIALS`, then `SCM_RIGHTS` (`PendingRights` reserving lowest free fds via `Cx::reserve_fd` / `FdTable::grow_for` checking `nr_open` only on expansion, calling `unix::released` on `MSG_CTRUNC` overflow), then `SCM_PIDFD` (valid for zombies via `PeerPid::file`, `always_cloexec = true`). `net::recvmsg` invokes `PendingRights::install` only after `msg_control` copyout succeeds; dropping `PendingRights` on fault/`FUSE_RETRY` unreserves slots and triggers `defer_collect()`.
 - **Display bridge (`display.rs`, `syscall/unix.rs`, `pipe.rs`, `poll.rs`)**:
-  - `send_host_stream` (`translate_host_fds`) rejects `O_PATH` (`EBADF`), dups `FileKind::Regular` -> `HostFd::PinnedMemfd` and regular `HostOwned` -> `HostFd::Memfd`, pairs writable `FileKind::Pipe` with a non-blocking host pipe attached via `Pipe::attach_external_source` only once `conn.send` drains `host_fds`, and retries on `EAGAIN` without re-duplicating fds. `recv_host_stream` rejects `MSG_PEEK` (`EOPNOTSUPP`) and wraps received `HostFd`s in `FileKind::HostOwned`.
+  - `send_host_stream` (`translate_host_fds`) rejects `O_PATH` (`EBADF`), dups `FileKind::Regular` -> `HostFd::PinnedMemfd` and regular `HostOwned` -> `HostFd::Memfd`, pairs writable `FileKind::Pipe` with a non-blocking host pipe attached via `Pipe::attach_external_source` only once `conn.send` drains `host_fds`, passes `FileKind::DmaBuf` as `HostFd::DmaBuf` (the same `Arc`; such files exist only with the GPU's dma-buf switch `debug.appine.venus.dmabuf` on, default off, read when Appine starts a machine), and retries on `EAGAIN` without re-duplicating fds. `recv_host_stream` rejects `MSG_PEEK` (`EOPNOTSUPP`) and wraps received `HostFd`s in `FileKind::HostOwned`, except `HostFd::DmaBuf`, which becomes an `O_RDONLY` `FileKind::DmaBuf` of the same buffer.
   - `block_host_stream` and `poll::Waits` drain `conn.wake_raw_fd()` via `conn.drain_wake()` *before* re-checking `conn.readiness()` prior to sleeping. `UnixSocket::arrivals` delegates to `conn.wake_gen()`; `Machine::kill_all` calls `display.shutdown()` outside the BKL.
   - `pin_shm_file` deduplicates `(st_dev, st_ino)` in `SHM_PINS`; `with_shm_shrink_lock` (called from `truncate_regular`, `Store::truncate`, and `Machine::truncate_host_object`) fast-paths on `SHM_PIN_ACTIVE == 0`, else holds `ShmGuard` write lock across host `set_len` to protect `appine-wayland` `MAP_SHARED` reads.
 

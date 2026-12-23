@@ -7,6 +7,9 @@
 #    the dma-buf switch off (GPU_OPEN's dmabuf absent, 0 or 2) both builds must
 #    print the same; with it on (1) the output must differ and the emulation's
 #    own checks must pass.
+# 3. worker/worker_test runs worker.c and client.c over a socket pair against
+#    stubbed decoder entry points (with dmabuf.patch's headers) and fake AHBs:
+#    GPU_CREATE's blob flags and GPU_IMPORT.
 # Usage: hosts/android/gpu/tests/run [<virglrenderer source>]
 # CC and CFLAGS override the compiler and flags (for example
 # CFLAGS='-O1 -g -fsanitize=address,undefined'). KEEP=1 keeps the outputs.
@@ -115,3 +118,23 @@ if diff -u "$out/base.txt" "$out/dmabuf=1.txt" >"$out/on.diff"; then
     exit 1
 fi
 echo "decoder_test: switch on differs from the base build in $(grep -c '^[-+][^-+]' "$out/on.diff") lines, checks passed"
+
+# The worker and client, against the patched headers of the dmabuf build.
+gen=$out/dmabuf
+flags="-std=gnu11 $cflags -D_GNU_SOURCE -include $gen/config.h -I$here/worker/include -I$here/decoder/include"
+flags="$flags -I$gen -I$src -I$src/venus -I$src/gallium/include -I$src/gallium/auxiliary -I$src/mesa"
+flags="$flags -I$src/mesa/compat -I$src/mesa/pipe -I$src/mesa/util -I$src/drm/drm-uapi -I$gpu -I$virgl/server"
+# shellcheck disable=SC2086 # flags holds several words
+$cc $flags -Wall -Wextra -Werror -c -o "$out/worker_test.o" "$here/worker/worker_test.c"
+# shellcheck disable=SC2086
+$cc $flags -w -o "$out/worker_test" "$out/worker_test.o" "$gpu/worker.c" "$gpu/client.c" \
+    "$virgl/server/render_socket.c" "$virgl/server/render_common.c" -lpthread
+if ! "$out/worker_test" >"$out/worker.txt" 2>"$out/worker.log" ||
+    ! grep -q '^== live AHBs at exit: 0$' "$out/worker.txt" ||
+    grep -q 'CHECK FAILED' "$out/worker.txt"; then
+    echo "worker_test failed:" >&2
+    cat "$out/worker.txt" >&2
+    tail -n 20 "$out/worker.log" >&2
+    exit 1
+fi
+cat "$out/worker.txt"

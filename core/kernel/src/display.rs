@@ -140,6 +140,9 @@ pub enum HostFd {
     /// Non-blocking host pipe end (host write end for guest paste, or host pipe write end handed
     /// to guest for copy).
     Pipe(OwnedFd),
+    /// A guest dma-buf (only with the GPU's dma-buf switch on): the same buffer every guest file
+    /// of it shares, not a host fd. Its [`crate::gpu::SharedBuffer`] is the renderer's own.
+    DmaBuf(std::sync::Arc<crate::dmabuf::DmaBuf>),
 }
 
 /// Payload bytes and translated host file descriptors dequeued from a [`DisplayConnection`].

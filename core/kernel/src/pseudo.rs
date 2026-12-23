@@ -2248,6 +2248,7 @@ pub(crate) fn describe(f: &OpenFile) -> Vec<u8> {
         FileKind::Bpf(_) => b"anon_inode:bpf-prog".to_vec(),
         FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
         FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
+        FileKind::DmaBuf(d) => d.path(),
         FileKind::Host(_) | FileKind::HostOwned(_) => {
             let fd = f.kind.host_raw_fd().unwrap();
             std::fs::read_link(format!("/proc/self/fd/{fd}"))

@@ -109,9 +109,11 @@ fn select_text_mime(mimes: &[String]) -> Option<&'static str> {
         .find(|&preferred| mimes.iter().any(|m| m == preferred))
 }
 
-fn unwrap_host_fd(fd: HostFd) -> OwnedFd {
+/// The host fd to write an offer's data to: none for a guest dma-buf, which takes no writes.
+fn unwrap_host_fd(fd: HostFd) -> Option<OwnedFd> {
     match fd {
-        HostFd::Pipe(owned) | HostFd::Memfd(owned) | HostFd::PinnedMemfd(owned, _) => owned,
+        HostFd::Pipe(owned) | HostFd::Memfd(owned) | HostFd::PinnedMemfd(owned, _) => Some(owned),
+        HostFd::DmaBuf(_) => None,
     }
 }
 
@@ -547,7 +549,7 @@ impl CompositorState {
                     (mime, unwrap_host_fd(fd), offer)
                 };
 
-                let Some((origin, mime_types)) = offer else {
+                let (Some((origin, mime_types)), Some(raw_fd)) = (offer, raw_fd) else {
                     return Ok(());
                 };
 

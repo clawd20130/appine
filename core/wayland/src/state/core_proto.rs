@@ -684,7 +684,7 @@ impl CompositorState {
         let (fd, guard) = match host_fd {
             HostFd::Memfd(fd) => (fd, None),
             HostFd::PinnedMemfd(fd, guard) => (fd, Some(guard)),
-            HostFd::Pipe(_) => {
+            HostFd::Pipe(_) | HostFd::DmaBuf(_) => {
                 return Err(ProtoError::new(
                     object_id,
                     wl_shm::ERR_INVALID_FD,

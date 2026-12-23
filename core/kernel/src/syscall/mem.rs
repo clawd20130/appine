@@ -317,6 +317,18 @@ pub(super) fn mmap(
                 deny_write = !f.writable();
                 None
             }
+            FileKind::DmaBuf(dmabuf) => {
+                if !f.readable() || (shared_write && !f.writable()) {
+                    return Err(Errno::EACCES);
+                }
+                if !shared || prot & prot::EXEC != 0 || growsdown {
+                    return Err(Errno::EINVAL);
+                }
+                gpu_mapping = Some(dmabuf.mapping(offset, len)?);
+                label = Some((Some(dmabuf.path().into()), dmabuf.ino()));
+                deny_write = !f.writable();
+                None
+            }
             FileKind::AlsaPcm { ino, file } => {
                 if !f.readable() || (shared_write && !f.writable()) {
                     return Err(Errno::EACCES);
