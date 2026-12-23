@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (three source-research concerns and nine independently checked claims; static checks passed, external release and visual checks remain below)
 >
-> Maintained: 2026-11-18 (targeted verification only since the full mapping; latest change: documented the Settings About policy link and removed the missing-entry debt)
+> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: recorded that section 5 lags the manifest (`RECORD_AUDIO`, `ACCESS_LOCAL_NETWORK`))
 
 ## Responsibilities
 
@@ -104,7 +104,10 @@ user-directed sharing and network traffic from guest programs.
 
 ## Confirmed bugs / technical debt
 
-None currently recorded.
+- `dist/privacy.html` section 5 says Appine requests no microphone permission and does not
+  list `ACCESS_LOCAL_NETWORK`, but the source manifest declares `RECORD_AUDIO` (guest
+  microphone capture through `/dev/snd/pcmC0D0c`, asked only when the user grants it in
+  Android settings) and `ACCESS_LOCAL_NETWORK`. The policy text needs the owner's update.
 
 ## Open questions
 

@@ -319,6 +319,10 @@ const SYS_AUDIO: &[&[u8]] = &[
     b"class/sound/controlC0/dev",
     b"class/sound/controlC0/subsystem",
     b"class/sound/controlC0/uevent",
+    b"class/sound/pcmC0D0c/",
+    b"class/sound/pcmC0D0c/dev",
+    b"class/sound/pcmC0D0c/subsystem",
+    b"class/sound/pcmC0D0c/uevent",
     b"class/sound/pcmC0D0p/",
     b"class/sound/pcmC0D0p/dev",
     b"class/sound/pcmC0D0p/subsystem",
@@ -329,6 +333,7 @@ const SYS_AUDIO: &[&[u8]] = &[
     b"class/sound/timer/uevent",
     b"dev/char/116:0",
     b"dev/char/116:16",
+    b"dev/char/116:24",
     b"dev/char/116:33",
 ];
 
@@ -338,6 +343,8 @@ const ASOUND_STATIC: &[&[u8]] = &[
     b"asound/Appine",
     b"asound/card0/",
     b"asound/card0/id",
+    b"asound/card0/pcm0c/",
+    b"asound/card0/pcm0c/info",
     b"asound/card0/pcm0p/",
     b"asound/card0/pcm0p/info",
     b"asound/cards",
@@ -1109,9 +1116,9 @@ pub(crate) enum PseudoNode {
     NetSysctl(&'static str, PinnedNet),
     /// A static directory, file, or symlink under `/proc/asound/` (from [`ASOUND_STATIC`]).
     Asound(&'static [u8]),
-    /// `/proc/asound/card0/pcm0p/sub<n>` (empty name) or one of its files (`info`, `status`,
-    /// `hw_params`, `sw_params`).
-    AsoundSub(u8, &'static [u8]),
+    /// `/proc/asound/card0/pcm0{p,c}/sub<n>` (empty name) or one of its files (`info`,
+    /// `status`, `hw_params`, `sw_params`).
+    AsoundSub(crate::audio::Direction, u8, &'static [u8]),
 }
 
 /// The cgroup2 mount point `fs/cgroup` in sysfs (an empty directory when nothing is mounted).
@@ -1380,8 +1387,8 @@ impl Pseudo for View<'_> {
                 .or_else(|| tree_parent(SYS_AUDIO, path))
                 .map_or(SysRoot, Sys),
             Asound(path) => tree_parent(ASOUND_STATIC, path).map_or(ProcRoot, Asound),
-            AsoundSub(_, b"") => Asound(b"asound/card0/pcm0p/"),
-            AsoundSub(n, _) => AsoundSub(*n, b""),
+            AsoundSub(d, _, b"") => Asound(asound_pcm_dir(*d)),
+            AsoundSub(d, n, _) => AsoundSub(*d, *n, b""),
             SysCpu(_, b"") => Sys(SYS_CPU_DIR),
             SysCpu(n, path) => tree_parent(&CPU_FILES, path)
                 .or_else(|| tree_parent(&HOST_CPU_FILES, path))
@@ -1433,8 +1440,8 @@ impl Pseudo for View<'_> {
             | PidSysctl(path, _)
             | Asound(path)
             | Sys(path) => tree_name(path).to_vec(),
-            AsoundSub(n, b"") => format!("sub{n}").into_bytes(),
-            AsoundSub(_, name) => name.to_vec(),
+            AsoundSub(_, n, b"") => format!("sub{n}").into_bytes(),
+            AsoundSub(_, _, name) => name.to_vec(),
             SysRoot => b"sys".to_vec(),
             MqRoot(_) => b"mqueue".to_vec(),
             Mq(ns, ino) => self
@@ -1539,18 +1546,15 @@ impl Pseudo for View<'_> {
             Asound(path) if self.k.audio.is_some() => tree_lookup(ASOUND_STATIC, path, name)
                 .map(Asound)
                 .or_else(|| {
-                    if *path != b"asound/card0/pcm0p/" {
-                        return None;
-                    }
+                    let d = asound_pcm_direction(path)?;
                     let n = name.strip_prefix(b"sub").and_then(parse_num)?;
                     let n = u8::try_from(n).ok()?;
-                    ((n as usize) < crate::audio::MAX_PLAYBACK_SUBSTREAMS)
-                        .then_some(AsoundSub(n, b""))
+                    ((n as usize) < d.max_substreams()).then_some(AsoundSub(d, n, b""))
                 }),
-            AsoundSub(n, b"") if self.k.audio.is_some() => ASOUND_SUB_FILES
+            AsoundSub(d, n, b"") if self.k.audio.is_some() => ASOUND_SUB_FILES
                 .iter()
                 .find(|&&f| f == name)
-                .map(|&f| AsoundSub(*n, f)),
+                .map(|&f| AsoundSub(*d, *n, f)),
             Static(path) if *path == NET_CONF4 || *path == NET_CONF6 => {
                 let net = self.ns().net;
                 crate::netdev::conf_dir_by_name(&net, name)
@@ -1723,15 +1727,17 @@ impl Pseudo for View<'_> {
                 | b"class/sound/card0/device/subsystem"
                 | b"class/sound/card0/subsystem"
                 | b"class/sound/controlC0/subsystem"
+                | b"class/sound/pcmC0D0c/subsystem"
                 | b"class/sound/pcmC0D0p/subsystem"
                 | b"class/sound/timer/subsystem"
                 | b"dev/char/116:0"
                 | b"dev/char/116:16"
+                | b"dev/char/116:24"
                 | b"dev/char/116:33",
             )
             | Asound(b"asound/Appine") => mode::S_IFLNK,
             Static(p) | Sys(p) | Asound(p) if p.ends_with(b"/") => mode::S_IFDIR,
-            AsoundSub(_, b"") => mode::S_IFDIR,
+            AsoundSub(_, _, b"") => mode::S_IFDIR,
             SysCpu(_, p) | SysNet(_, p) | SysBlock(_, p) if p.is_empty() || p.ends_with(b"/") => {
                 mode::S_IFDIR
             }
@@ -1792,11 +1798,13 @@ impl Pseudo for View<'_> {
             Sys(
                 b"class/sound/card0/subsystem"
                 | b"class/sound/controlC0/subsystem"
+                | b"class/sound/pcmC0D0c/subsystem"
                 | b"class/sound/pcmC0D0p/subsystem"
                 | b"class/sound/timer/subsystem",
             ) => Ok(b"/sys/class/sound".to_vec()),
             Sys(b"dev/char/116:0") => Ok(b"../../class/sound/controlC0".to_vec()),
             Sys(b"dev/char/116:16") => Ok(b"../../class/sound/pcmC0D0p".to_vec()),
+            Sys(b"dev/char/116:24") => Ok(b"../../class/sound/pcmC0D0c".to_vec()),
             Sys(b"dev/char/116:33") => Ok(b"../../class/sound/timer".to_vec()),
             Asound(b"asound/Appine") => Ok(b"card0".to_vec()),
             SelfLink => Ok(ns()
@@ -2085,7 +2093,7 @@ impl View<'_> {
             }
             Static(path) => format!("/proc/{}{name_text}", text(path)),
             Asound(path) => format!("/proc/{}{name_text}", text(path)),
-            AsoundSub(_, b"") => format!("/proc/asound/card0/pcm0p/sub<n>/{name_text}"),
+            AsoundSub(d, _, b"") => format!("/proc/{}sub<n>/{name_text}", text(asound_pcm_dir(*d))),
             NetConf(v6, _, b"", _) => {
                 let v = if *v6 { 6 } else { 4 };
                 format!("/proc/sys/net/ipv{v}/conf/<interface>/{name_text}")
@@ -2583,16 +2591,14 @@ pub(crate) fn readdir(
         Asound(path) => {
             if ps.k.audio.is_some() {
                 nodes.extend(tree_children(ASOUND_STATIC, path).map(Asound));
-                if *path == b"asound/card0/pcm0p/" {
-                    nodes.extend(
-                        (0..crate::audio::MAX_PLAYBACK_SUBSTREAMS as u8).map(|n| AsoundSub(n, b"")),
-                    );
+                if let Some(d) = asound_pcm_direction(path) {
+                    nodes.extend((0..d.max_substreams() as u8).map(|n| AsoundSub(d, n, b"")));
                 }
             }
         }
-        AsoundSub(n, b"") => {
+        AsoundSub(d, n, b"") => {
             if ps.k.audio.is_some() {
-                nodes.extend(ASOUND_SUB_FILES.iter().map(|&f| AsoundSub(*n, f)));
+                nodes.extend(ASOUND_SUB_FILES.iter().map(|&f| AsoundSub(*d, *n, f)));
             }
         }
         SysRoot => {
@@ -3448,7 +3454,7 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
         }
         FdInfo(proc, tid, fd) => fdinfo(ps, &ns, *proc, *tid, *fd)?,
         Asound(path) => asound_content(ps.k, path)?,
-        AsoundSub(n, name) => asound_sub_content(ps.k, *n as usize, name)?,
+        AsoundSub(d, n, name) => asound_sub_content(ps.k, *d, *n as usize, name)?,
         Sys(path) => match &path[..] {
             p if p.starts_with(b"block/sda/") => root_block_file(ps.vfs, p)?,
             b"dev/char/226:128/device/uevent" => "OF_FULLNAME=/appine-gpu\nOF_COMPATIBLE_N=1\nOF_COMPATIBLE_0=virtio,mmio\n".to_owned(),
@@ -3458,6 +3464,8 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             b"class/sound/card0/uevent" => "DEVTYPE=sound\nSUBSYSTEM=sound\n".to_owned(),
             b"class/sound/controlC0/dev" => "116:0\n".to_owned(),
             b"class/sound/controlC0/uevent" => "MAJOR=116\nMINOR=0\nDEVNAME=snd/controlC0\n".to_owned(),
+            b"class/sound/pcmC0D0c/dev" => "116:24\n".to_owned(),
+            b"class/sound/pcmC0D0c/uevent" => "MAJOR=116\nMINOR=24\nDEVNAME=snd/pcmC0D0c\n".to_owned(),
             b"class/sound/pcmC0D0p/dev" => "116:16\n".to_owned(),
             b"class/sound/pcmC0D0p/uevent" => "MAJOR=116\nMINOR=16\nDEVNAME=snd/pcmC0D0p\n".to_owned(),
             b"class/sound/timer/dev" => "116:33\n".to_owned(),
@@ -5280,8 +5288,25 @@ fn net_if_inet6(ifaces: &[appine_hal::net::Interface]) -> String {
 
 // ---- sysfs ----
 
+/// The `/proc/asound/card0/pcm0p/` or `pcm0c/` directory of a stream direction.
+fn asound_pcm_dir(direction: crate::audio::Direction) -> &'static [u8] {
+    match direction {
+        crate::audio::Direction::Playback => b"asound/card0/pcm0p/",
+        crate::audio::Direction::Capture => b"asound/card0/pcm0c/",
+    }
+}
+
+/// The stream direction whose `sub<n>` directories `path` holds, if it is a PCM directory.
+fn asound_pcm_direction(path: &[u8]) -> Option<crate::audio::Direction> {
+    use crate::audio::Direction;
+    [Direction::Playback, Direction::Capture]
+        .into_iter()
+        .find(|&d| asound_pcm_dir(d) == path)
+}
+
 /// Generates `/proc/asound/*` files when virtual audio is enabled.
 fn asound_content(k: &Kernel, path: &[u8]) -> Result<String, Errno> {
+    use crate::audio::Direction;
     let Some(card) = &k.audio else {
         return Err(Errno::ENOENT);
     };
@@ -5297,52 +5322,67 @@ fn asound_content(k: &Kernel, path: &[u8]) -> Result<String, Errno> {
         b"asound/devices" => concat!(
             "  0: [ 0]   : control\n",
             " 16: [ 0- 0]: digital audio playback\n",
+            " 24: [ 0- 0]: digital audio capture\n",
             " 33:        : timer\n",
         )
         .to_owned(),
         b"asound/pcm" => format!(
-            "00-00: Appine PCM : Appine PCM : playback {}\n",
-            crate::audio::MAX_PLAYBACK_SUBSTREAMS
+            "00-00: Appine PCM : Appine PCM : playback {} : capture {}\n",
+            crate::audio::MAX_PLAYBACK_SUBSTREAMS,
+            crate::audio::MAX_CAPTURE_SUBSTREAMS
         ),
         b"asound/timers" => "G0: system timer : 1000.000us (10000000 ticks)\n".to_owned(),
         b"asound/card0/id" => "Appine\n".to_owned(),
-        b"asound/card0/pcm0p/info" => format!(
-            "card: 0\n\
-             device: 0\n\
-             subdevice: 0\n\
-             stream: PLAYBACK\n\
-             id: Appine PCM\n\
-             name: Appine PCM\n\
-             subname: subdevice #0\n\
-             class: 0\n\
-             subclass: 0\n\
-             subdevices_count: {}\n\
-             subdevices_avail: {}\n",
-            crate::audio::MAX_PLAYBACK_SUBSTREAMS,
-            card.available_substreams()
-        ),
+        b"asound/card0/pcm0p/info" | b"asound/card0/pcm0c/info" => {
+            let d = if path == b"asound/card0/pcm0c/info" {
+                Direction::Capture
+            } else {
+                Direction::Playback
+            };
+            format!(
+                "card: 0\n\
+                 device: 0\n\
+                 subdevice: 0\n\
+                 stream: {}\n\
+                 id: Appine PCM\n\
+                 name: Appine PCM\n\
+                 subname: subdevice #0\n\
+                 class: 0\n\
+                 subclass: 0\n\
+                 subdevices_count: {}\n\
+                 subdevices_avail: {}\n",
+                d.proc_name(),
+                d.max_substreams(),
+                card.available_substreams(d)
+            )
+        }
         p if p.ends_with(b"/") => return Err(Errno::EISDIR),
         _ => return Err(Errno::EINVAL),
     })
 }
 
-/// Generates `/proc/asound/card0/pcm0p/sub<n>/{info,status,hw_params,sw_params}`.
-fn asound_sub_content(k: &Kernel, index: usize, name: &[u8]) -> Result<String, Errno> {
+/// Generates `/proc/asound/card0/pcm0{p,c}/sub<n>/{info,status,hw_params,sw_params}`.
+fn asound_sub_content(
+    k: &Kernel,
+    direction: crate::audio::Direction,
+    index: usize,
+    name: &[u8],
+) -> Result<String, Errno> {
     use std::sync::atomic::Ordering;
     let Some(card) = &k.audio else {
         return Err(Errno::ENOENT);
     };
-    if index >= crate::audio::MAX_PLAYBACK_SUBSTREAMS {
+    if index >= direction.max_substreams() {
         return Err(Errno::ENOENT);
     }
-    let slot = card.substream_snapshot(index);
+    let slot = card.substream_snapshot(direction, index);
     Ok(match name {
         b"" => return Err(Errno::EISDIR),
         b"info" => format!(
             "card: 0\n\
              device: 0\n\
              subdevice: {index}\n\
-             stream: PLAYBACK\n\
+             stream: {}\n\
              id: Appine PCM\n\
              name: Appine PCM\n\
              subname: subdevice #{index}\n\
@@ -5350,6 +5390,7 @@ fn asound_sub_content(k: &Kernel, index: usize, name: &[u8]) -> Result<String, E
              subclass: 0\n\
              subdevices_count: 1\n\
              subdevices_avail: {}\n",
+            direction.proc_name(),
             u32::from(slot.is_none())
         ),
         b"status" => match slot {
@@ -5363,8 +5404,8 @@ fn asound_sub_content(k: &Kernel, index: usize, name: &[u8]) -> Result<String, E
                     let trig_ns = st.trigger_nsec.load(Ordering::Acquire);
                     let ts_s = st.tstamp_sec.load(Ordering::Relaxed);
                     let ts_ns = st.tstamp_nsec.load(Ordering::Acquire);
-                    let delay = ring.playback_delay();
-                    let avail = ring.playback_avail();
+                    let delay = ring.delay();
+                    let avail = ring.avail();
                     let avail_max = st.avail_max.load(Ordering::Relaxed);
                     let hw_ptr = st.hw_ptr.load(Ordering::Acquire);
                     let appl_ptr = st.appl_ptr.load(Ordering::Acquire);

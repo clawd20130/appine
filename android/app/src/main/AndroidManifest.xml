@@ -14,6 +14,12 @@
     <!-- The default network's routes go into the guest's routing table (design doc §10) -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- Guest microphone capture (/dev/snd/pcmC0D0c, docs/audio.md). Never requested at run time:
+         a guest open fails with EACCES until the user allows the microphone in the app's settings -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- RECORD_AUDIO alone would make the microphone a required feature for installation -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:ignore="ForegroundServicesPolicy" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

@@ -562,7 +562,7 @@ impl HwParams {
         Ok(())
     }
 
-    pub(super) fn choose(&mut self) -> Result<(u32, StreamParams), Errno> {
+    pub(super) fn choose(&mut self, direction: Direction) -> Result<(u32, StreamParams), Errno> {
         self.refine()?;
 
         // Choose single access, format, subformat.
@@ -631,7 +631,7 @@ impl HwParams {
         Ok((
             access,
             StreamParams {
-                direction: Direction::Playback,
+                direction,
                 format,
                 channels,
                 rate,

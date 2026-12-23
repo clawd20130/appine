@@ -173,7 +173,7 @@ pub enum FileKind {
         ino: Ino,
         file: Rc<crate::syscall::AlsaControlFile>,
     },
-    /// Virtual ALSA playback PCM substream (`/dev/snd/pcmC0D0p`, 116:16).
+    /// Virtual ALSA PCM substream (`/dev/snd/pcmC0D0p`, 116:16, or `/dev/snd/pcmC0D0c`, 116:24).
     AlsaPcm {
         ino: Ino,
         file: Rc<crate::syscall::AlsaPcmFile>,

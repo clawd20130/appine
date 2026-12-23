@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::*;
-use crate::audio::{AudioCard, ControlEvents, CtlEvent, MAX_PLAYBACK_SUBSTREAMS};
+use crate::audio::{
+    AudioCard, ControlEvents, CtlEvent, Direction, MAX_CAPTURE_SUBSTREAMS, MAX_PLAYBACK_SUBSTREAMS,
+};
 use crate::errno::Errno;
 use crate::kernel::{Cx, wake};
 use crate::syscall::{SysResult, get, put};
@@ -158,11 +160,11 @@ pub(in crate::syscall) fn control_read(
     }
 }
 
-pub(super) fn fill_pcm_info(buf: &mut [u8], subdevice: u32, avail: u32) {
+pub(super) fn fill_pcm_info(buf: &mut [u8], direction: Direction, subdevice: u32, avail: u32) {
     buf.fill(0);
     w_u32(buf, 0, 0); // device 0
     w_u32(buf, 4, subdevice);
-    w_u32(buf, 8, SNDRV_PCM_STREAM_PLAYBACK);
+    w_u32(buf, 8, direction.alsa_stream());
     w_i32(buf, 12, 0); // card 0
     w_cstr(&mut buf[16..80], b"Appine PCM");
     w_cstr(&mut buf[80..160], b"Appine PCM");
@@ -170,7 +172,7 @@ pub(super) fn fill_pcm_info(buf: &mut [u8], subdevice: u32, avail: u32) {
     w_cstr(&mut buf[160..192], subname.as_bytes());
     w_i32(buf, 192, 0); // dev_class: generic
     w_i32(buf, 196, 0); // dev_subclass: generic mix
-    w_u32(buf, 200, MAX_PLAYBACK_SUBSTREAMS as u32);
+    w_u32(buf, 200, direction.max_substreams() as u32);
     w_u32(buf, 204, avail);
 }
 
@@ -212,19 +214,20 @@ pub(in crate::syscall) fn control_ioctl(
             let device = r_u32(&info, 0);
             let subdevice = r_u32(&info, 4);
             let stream = r_u32(&info, 8);
-            if device != 0
-                || stream != SNDRV_PCM_STREAM_PLAYBACK
-                || subdevice as usize >= MAX_PLAYBACK_SUBSTREAMS
-            {
+            let Some(direction) = Direction::from_alsa_stream(stream) else {
+                return Err(Errno::ENOENT);
+            };
+            if device != 0 || subdevice as usize >= direction.max_substreams() {
                 return Err(Errno::ENOENT);
             }
-            fill_pcm_info(&mut info, subdevice, ctl.card.available_substreams());
+            let avail = ctl.card.available_substreams(direction);
+            fill_pcm_info(&mut info, direction, subdevice, avail);
             put(cx, arg, info)?;
             Ok(0)
         }
         SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE => {
             let pref = i32::from_le_bytes(get(cx, arg)?);
-            if pref < -1 || pref >= MAX_PLAYBACK_SUBSTREAMS as i32 {
+            if pref < -1 || pref >= MAX_PLAYBACK_SUBSTREAMS.max(MAX_CAPTURE_SUBSTREAMS) as i32 {
                 return Err(Errno::EINVAL);
             }
             ctl.prefer_subdevice.set(pref);

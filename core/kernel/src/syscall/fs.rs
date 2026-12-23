@@ -1862,10 +1862,17 @@ pub(super) fn open_char_device(
             ino,
             file: super::audio::open_control(cx)?,
         },
-        dev::ALSA_PCM_PLAYBACK_RDEV => FileKind::AlsaPcm {
-            ino,
-            file: super::audio::open_pcm_playback(cx, flags & oflags::O_NONBLOCK != 0)?,
-        },
+        dev::ALSA_PCM_PLAYBACK_RDEV | dev::ALSA_PCM_CAPTURE_RDEV => {
+            let direction = if dev_num == dev::ALSA_PCM_CAPTURE_RDEV {
+                crate::audio::Direction::Capture
+            } else {
+                crate::audio::Direction::Playback
+            };
+            FileKind::AlsaPcm {
+                ino,
+                file: super::audio::open_pcm(cx, direction, flags & oflags::O_NONBLOCK != 0)?,
+            }
+        }
         dev::ALSA_TIMER_RDEV => FileKind::AlsaTimer {
             ino,
             file: super::audio::open_timer(cx)?,
@@ -3269,7 +3276,7 @@ enum IoPath {
     FuseDev,
     /// Virtual ALSA control device (`/dev/snd/controlC0`): reads queued `snd_ctl_event` records.
     AlsaControl(Rc<super::AlsaControlFile>),
-    /// Virtual ALSA playback PCM (`/dev/snd/pcmC0D0p`): writes interleaved PCM frames.
+    /// Virtual ALSA PCM (`/dev/snd/pcmC0D0p` / `pcmC0D0c`): writes or reads interleaved frames.
     AlsaPcm(Rc<super::AlsaPcmFile>),
     /// Virtual ALSA global system timer (`/dev/snd/timer`): reads timer ticks.
     AlsaTimer(Rc<super::AlsaTimerFile>),
@@ -5948,7 +5955,7 @@ fn read_bytes_inner(
             Ok(message.len())
         }
         IoPath::AlsaControl(ctl) => super::audio::control_read(cx, &ctl, nonblock, buf),
-        IoPath::AlsaPcm(_) => Err(Errno::EINVAL),
+        IoPath::AlsaPcm(pcm) => super::audio::pcm_read_slice(cx, &pcm, nonblock, buf),
         IoPath::AlsaTimer(timer) => super::audio::timer_read(cx, &timer, nonblock, buf),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;

@@ -1,7 +1,9 @@
-//! Virtual ALSA syscalls (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/dev/snd/timer`).
+//! Virtual ALSA syscalls (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/dev/snd/pcmC0D0c`,
+//! `/dev/snd/timer`).
 //!
 //! Uses Linux 6.12 aarch64 UAPI layouts (`include/uapi/sound/asound.h`). All host audio backend
-//! calls (`open_playback`, `start`, `stop`, `pause`, `close`) execute outside the BKL.
+//! calls (`capture_access`, `open_playback`, `open_capture`, `start`, `stop`, `pause`, `close`)
+//! execute outside the BKL.
 
 mod control;
 mod hw_params;
@@ -13,7 +15,7 @@ mod timer;
 pub(crate) use control::AlsaControlFile;
 pub(super) use control::{control_ioctl, control_read, open_control};
 pub(crate) use pcm::AlsaPcmFile;
-pub(super) use pcm::{open_pcm_playback, pcm_ioctl, pcm_write_slice};
+pub(super) use pcm::{open_pcm, pcm_ioctl, pcm_read_slice, pcm_write_slice};
 pub(crate) use timer::AlsaTimerFile;
 pub(super) use timer::{open_timer, timer_ioctl, timer_read};
 
@@ -92,7 +94,10 @@ pub(crate) const SNDRV_PCM_MMAP_OFFSET_DATA: u64 = 0x0000_0000;
 pub(crate) const SNDRV_PCM_MMAP_OFFSET_STATUS: u64 = 0x8000_0000;
 pub(crate) const SNDRV_PCM_MMAP_OFFSET_CONTROL: u64 = 0x8100_0000;
 
+#[cfg(test)]
 const SNDRV_PCM_STREAM_PLAYBACK: u32 = 0;
+#[cfg(test)]
+const SNDRV_PCM_STREAM_CAPTURE: u32 = 1;
 
 const SNDRV_PCM_ACCESS_MMAP_INTERLEAVED: u32 = 0;
 const SNDRV_PCM_ACCESS_RW_INTERLEAVED: u32 = 3;
