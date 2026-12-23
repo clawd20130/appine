@@ -118,6 +118,7 @@ pub(crate) fn file_kind(kind: &FileKind) -> &'static str {
         FileKind::FuseDev(_) => "/dev/fuse",
         FileKind::Render { .. } => "virtio_gpu",
         FileKind::GpuFence(_) => "GPU fence",
+        FileKind::DmaBuf(_) => "dma-buf",
         FileKind::AlsaControl { .. } => "ALSA control",
         FileKind::AlsaPcm { .. } => "ALSA PCM",
         FileKind::AlsaTimer { .. } => "ALSA timer",

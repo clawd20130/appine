@@ -1,0 +1,397 @@
+// Runs the Venus worker (worker.c) and its client (client.c) over a socket
+// pair, with the decoder's entry points stubbed and fake AHBs. Checks the
+// requests step 2 added: GPU_CREATE's blob flags, which reach the decoder only
+// with the context's dma-buf switch on, and GPU_IMPORT, the only request that
+// carries an fd (a socket holding an AHB).
+#include "transport.h"
+#include "probe.h"
+#include "vkr_context.h"
+#include "vkr_renderer.h"
+#include <android/hardware_buffer.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+void appine_venus_worker(int fd);
+int appine_gpu_open(int fd, int probe, int dmabuf, struct gpu_route *route);
+int appine_gpu_create(int fd, uint32_t id, uint64_t blob, uint64_t size, uint32_t flags, int *type,
+                      uint8_t uuid[16], uint32_t *index, uint64_t *allocation, int *handle);
+int appine_gpu_import(int fd, uint32_t id, uint64_t size, int ahb);
+void appine_gpu_release(int fd, uint32_t resource);
+
+static int failures;
+#define EXPECT(cond)                                                                  \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            printf("CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
+            failures++;                                                               \
+        }                                                                             \
+    } while (0)
+
+// ---- Fake AHBs: a reference count. A socket carries the pointer; receiving
+// it takes a reference, as the NDK's receive makes a new one.
+
+struct AHardwareBuffer {
+    int refs;
+};
+static int live_ahbs;
+
+static AHardwareBuffer *new_ahb(void) {
+    AHardwareBuffer *b = calloc(1, sizeof(*b));
+    b->refs = 1;
+    __atomic_add_fetch(&live_ahbs, 1, __ATOMIC_SEQ_CST);
+    return b;
+}
+static int refs(AHardwareBuffer *b) {
+    return __atomic_load_n(&b->refs, __ATOMIC_SEQ_CST);
+}
+void AHardwareBuffer_acquire(AHardwareBuffer *b) {
+    __atomic_add_fetch(&b->refs, 1, __ATOMIC_SEQ_CST);
+}
+void AHardwareBuffer_release(AHardwareBuffer *b) {
+    if (!__atomic_sub_fetch(&b->refs, 1, __ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&live_ahbs, 1, __ATOMIC_SEQ_CST);
+        free(b);
+    }
+}
+int AHardwareBuffer_sendHandleToUnixSocket(const AHardwareBuffer *b, int socket) {
+    return write(socket, &b, sizeof(b)) == sizeof(b) ? 0 : -EINVAL;
+}
+int AHardwareBuffer_recvHandleFromUnixSocket(int socket, AHardwareBuffer **out) {
+    AHardwareBuffer *b;
+    if (read(socket, &b, sizeof(b)) != sizeof(b))
+        return -EINVAL;
+    AHardwareBuffer_acquire(b);
+    *out = b;
+    return 0;
+}
+// Like appine_export_ahb (dmabuf_ahb.c).
+static int export_ahb(AHardwareBuffer *b) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair))
+        return -1;
+    int result = AHardwareBuffer_sendHandleToUnixSocket(b, pair[0]);
+    close(pair[0]);
+    return result ? (close(pair[1]), -1) : pair[1];
+}
+
+// ---- The decoder's entry points, recording what the worker asked for.
+
+static struct {
+    int creates;
+    uint32_t flags;
+    int imports;
+    uint32_t id;
+    AHardwareBuffer *buffer;
+    uint64_t size;
+} calls;
+enum { REFUSED_ID = 13, MAX_RESOURCES = 8 };
+static struct {
+    uint32_t id;
+    AHardwareBuffer *buffer;
+} resources[MAX_RESOURCES];
+
+size_t vkr_get_capset(void *capset, uint32_t flags) {
+    (void)capset;
+    (void)flags;
+    return 0;
+}
+bool vkr_renderer_init(uint32_t flags, const struct vkr_renderer_callbacks *cbs) {
+    (void)flags;
+    (void)cbs;
+    return true;
+}
+struct vkr_context *vkr_context_create(uint32_t ctx_id, vkr_renderer_retire_fence_callback_type cb, size_t debug_len,
+                                       const char *debug_name) {
+    (void)ctx_id;
+    (void)cb;
+    (void)debug_len;
+    (void)debug_name;
+    return calloc(1, sizeof(struct vkr_context));
+}
+void vkr_context_destroy(struct vkr_context *ctx) {
+    free(ctx);
+}
+bool vkr_context_submit_fence(struct vkr_context *ctx, uint32_t flags, uint32_t ring_idx, uint64_t fence_id) {
+    (void)ctx;
+    (void)flags;
+    (void)ring_idx;
+    (void)fence_id;
+    return true;
+}
+bool vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size) {
+    (void)ctx;
+    (void)buffer;
+    (void)size;
+    return true;
+}
+bool vkr_context_create_resource(struct vkr_context *ctx, uint32_t res_id, uint64_t blob_id, uint64_t blob_size,
+                                 uint32_t blob_flags, struct virgl_context_blob *out_blob) {
+    (void)ctx;
+    (void)res_id;
+    (void)blob_id;
+    calls.creates++;
+    calls.flags = blob_flags;
+    int pipe_fds[2];
+    if (pipe2(pipe_fds, O_CLOEXEC))
+        return false;
+    close(pipe_fds[1]);
+    *out_blob = (struct virgl_context_blob){
+        .type = VIRGL_RESOURCE_FD_OPAQUE,
+        .u.fd = pipe_fds[0],
+        .vulkan_info = {.allocation_size = blob_size, .memory_type_index = 5, .device_uuid = {7}},
+    };
+    return true;
+}
+bool vkr_context_import_android_resource(struct vkr_context *ctx, uint32_t res_id, struct AHardwareBuffer *buffer,
+                                         uint64_t size) {
+    (void)ctx;
+    calls.imports++;
+    calls.id = res_id;
+    calls.buffer = buffer;
+    calls.size = size;
+    for (int i = 0; res_id != REFUSED_ID && i < MAX_RESOURCES; i++) {
+        if (!resources[i].buffer) {
+            resources[i].id = res_id;
+            resources[i].buffer = buffer;
+            return true;
+        }
+    }
+    AHardwareBuffer_release(buffer);
+    return false;
+}
+void vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id) {
+    (void)ctx;
+    for (int i = 0; i < MAX_RESOURCES; i++) {
+        if (resources[i].buffer && resources[i].id == res_id) {
+            AHardwareBuffer_release(resources[i].buffer);
+            resources[i].buffer = NULL;
+        }
+    }
+}
+bool appine_gpu_probe_forward(FILE *out, struct gpu_route *route) {
+    (void)out;
+    (void)route;
+    return false;
+}
+bool appine_gpu_probe_reverse(FILE *out, struct gpu_route *route) {
+    (void)out;
+    (void)route;
+    return false;
+}
+int __android_log_write(int prio, const char *tag, const char *text) {
+    (void)prio;
+    return fprintf(stderr, "%s: %s\n", tag, text);
+}
+int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    (void)prio;
+    va_list va;
+    va_start(va, fmt);
+    fprintf(stderr, "%s: ", tag);
+    int n = vfprintf(stderr, fmt, va);
+    va_end(va);
+    return n;
+}
+
+// ---- A worker on its own thread, as GpuService runs it.
+
+struct connection {
+    int fd;
+    pthread_t thread;
+};
+static void *serve(void *fd) {
+    appine_venus_worker((int)(intptr_t)fd);
+    return NULL;
+}
+static struct connection connect_worker(void) {
+    int pair[2];
+    struct connection c = {.fd = -1};
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
+        return c;
+    struct timeval timeout = {.tv_sec = 5};
+    setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    if (pthread_create(&c.thread, NULL, serve, (void *)(intptr_t)pair[1])) {
+        close(pair[0]);
+        close(pair[1]);
+        return c;
+    }
+    c.fd = pair[0];
+    return c;
+}
+static void disconnect(struct connection *c) {
+    close(c->fd);
+    pthread_join(c->thread, NULL);
+}
+static bool send_request(int fd, const struct gpu_request *req, int attached);
+// GPU_OPEN with this dmabuf value. appine_gpu_open sends only 0 or 1; the
+// worker takes any value but 1 as off, as the decoder does.
+static struct connection open_worker(uint32_t dmabuf) {
+    struct connection c = connect_worker();
+    struct gpu_route route;
+    if (dmabuf <= 1) {
+        EXPECT(c.fd >= 0 && appine_gpu_open(c.fd, 0, (int)dmabuf, &route) == 0);
+    } else {
+        struct gpu_request req = {.op = GPU_OPEN, .dmabuf = dmabuf};
+        struct gpu_reply reply;
+        EXPECT(c.fd >= 0 && send_request(c.fd, &req, -1) &&
+               recv(c.fd, &reply, sizeof(reply), 0) == sizeof(reply) && !reply.error);
+    }
+    return c;
+}
+// Sends a request as client.c does, with fd attached unless it is -1.
+static bool send_request(int fd, const struct gpu_request *req, int attached) {
+    union {
+        struct cmsghdr alignment;
+        char data[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct iovec head = {.iov_base = (void *)req, .iov_len = sizeof(*req)};
+    struct msghdr msg = {.msg_iov = &head, .msg_iovlen = 1};
+    if (attached >= 0) {
+        msg.msg_control = control.data;
+        msg.msg_controllen = sizeof(control.data);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &attached, sizeof(int));
+    }
+    return sendmsg(fd, &msg, MSG_NOSIGNAL) == sizeof(*req);
+}
+// Whether the worker hung up without a reply.
+static bool hung_up(int fd) {
+    char reply[sizeof(struct gpu_reply)];
+    return recv(fd, reply, sizeof(reply), 0) == 0;
+}
+// Whether the peer of the socket the worker received has been closed there.
+static bool peer_closed(int fd) {
+    char c;
+    return read(fd, &c, 1) == 0;
+}
+
+// ---- Cases.
+
+static uint32_t created_flags(uint32_t dmabuf, uint32_t flags) {
+    struct connection c = open_worker(dmabuf);
+    int type = -1, handle = -1;
+    uint8_t uuid[16];
+    uint32_t index = 0;
+    uint64_t allocation = 0;
+    const int creates = calls.creates;
+    calls.flags = 0xdead;
+    EXPECT(appine_gpu_create(c.fd, 1, 99, 8192, flags, &type, uuid, &index, &allocation, &handle) == 0);
+    EXPECT(calls.creates == creates + 1);
+    EXPECT(type == VIRGL_RESOURCE_FD_OPAQUE && handle >= 0 && index == 5 && allocation == 8192 && uuid[0] == 7);
+    if (handle >= 0)
+        close(handle);
+    disconnect(&c);
+    return calls.flags;
+}
+
+static void flags_reach_the_decoder_only_when_on(void) {
+    for (uint32_t flags = 1; flags <= 3; flags++) {
+        EXPECT(created_flags(1, flags) == flags);
+        // Off (GPU_OPEN dmabuf 0, or any value but 1): MAPPABLE, as on master.
+        EXPECT(created_flags(0, flags) == VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE);
+        EXPECT(created_flags(2, flags) == VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE);
+    }
+    printf("flags: on passes 1, 2, 3; off (0, 2) gives 1\n");
+}
+
+static void import_adds_a_resource_holding_the_ahb(void) {
+    struct connection c = open_worker(1);
+    AHardwareBuffer *ahb = new_ahb();
+    int socket = export_ahb(ahb);
+    const int imports = calls.imports;
+    EXPECT(appine_gpu_import(c.fd, 42, 12288, socket) == 0);
+    close(socket);
+    EXPECT(calls.imports == imports + 1 && calls.id == 42 && calls.size == 12288 && calls.buffer == ahb);
+    EXPECT(refs(ahb) == 2);
+    appine_gpu_release(c.fd, 42);
+    EXPECT(refs(ahb) == 1);
+
+    // The decoder refuses it: the worker's reference is gone and the guest
+    // sees EIO.
+    socket = export_ahb(ahb);
+    EXPECT(appine_gpu_import(c.fd, REFUSED_ID, 4096, socket) == EIO);
+    close(socket);
+    EXPECT(calls.id == REFUSED_ID && refs(ahb) == 1);
+
+    // A socket that carries no AHB.
+    int pair[2];
+    EXPECT(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    close(pair[0]);
+    const int before = calls.imports;
+    EXPECT(appine_gpu_import(c.fd, 43, 4096, pair[1]) == EIO);
+    close(pair[1]);
+    EXPECT(calls.imports == before);
+    disconnect(&c);
+
+    // A context with the switch off imports nothing; the AHB stays unreceived.
+    c = open_worker(0);
+    socket = export_ahb(ahb);
+    EXPECT(appine_gpu_import(c.fd, 44, 4096, socket) == EIO);
+    close(socket);
+    EXPECT(calls.imports == before && refs(ahb) == 1);
+    disconnect(&c);
+    AHardwareBuffer_release(ahb);
+    printf("import: resource holds the AHB until GPU_RELEASE; refused, empty and switch-off imports fail\n");
+}
+
+// Only GPU_IMPORT carries an fd, and always one; anything else ends the
+// connection, and the worker closes what it received.
+static void fds_only_with_import(void) {
+    struct gpu_request create = {.op = GPU_CREATE, .id = 1, .blob = 1, .size = 4096, .flags = 1};
+    struct gpu_request import = {.op = GPU_IMPORT, .id = 1, .size = 4096};
+    struct gpu_request opening = {.op = GPU_OPEN, .dmabuf = 1};
+    const struct {
+        const char *name;
+        bool opened;
+        const struct gpu_request *req;
+        bool fd;
+    } cases[] = {
+        {"GPU_CREATE with an fd", true, &create, true},
+        {"GPU_IMPORT without an fd", true, &import, false},
+        {"GPU_IMPORT before GPU_OPEN", false, &import, true},
+        {"GPU_OPEN with an fd", false, &opening, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct connection c = cases[i].opened ? open_worker(1) : connect_worker();
+        int pair[2] = {-1, -1};
+        if (cases[i].fd)
+            EXPECT(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+        const int imports = calls.imports;
+        EXPECT(send_request(c.fd, cases[i].req, pair[0]));
+        if (pair[0] >= 0)
+            close(pair[0]);
+        const bool ok = hung_up(c.fd) && (pair[1] < 0 || peer_closed(pair[1])) && calls.imports == imports;
+        if (!ok)
+            printf("CHECK FAILED: %s did not end the connection\n", cases[i].name);
+        failures += !ok;
+        if (pair[1] >= 0)
+            close(pair[1]);
+        disconnect(&c);
+    }
+    printf("protocol: an fd on another request, or GPU_IMPORT without one, ends the connection\n");
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    flags_reach_the_decoder_only_when_on();
+    import_adds_a_resource_holding_the_ahb();
+    fds_only_with_import();
+    printf("== live AHBs at exit: %d\n", live_ahbs);
+    if (live_ahbs)
+        failures++;
+    if (failures)
+        printf("worker_test: %d checks failed\n", failures);
+    else
+        printf("worker_test: all checks passed\n");
+    return failures != 0;
+}

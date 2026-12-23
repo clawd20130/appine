@@ -1,6 +1,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <android/hardware_buffer.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,49 @@ static void *map_allocated_memory(VkDevice device, VkDeviceMemory *memory, uint6
     return NULL;
 }
 
+// Whether the blob a forward route exports can be mapped here.
+static bool mappable(const struct gpu_mapper *m, uint64_t size, const uint8_t uuid[16], uint32_t index,
+                     uint64_t allocation) {
+    return !memcmp(uuid, m->uuid, 16) && index < 32 && (m->coherent_types & (1u << index)) && allocation >= size;
+}
+
+// Imports and maps a BLOB AHB. Consumes the caller's reference.
+static void *map_blob(struct gpu_mapper *m, AHardwareBuffer *buffer, uint64_t size, uint32_t index,
+                      VkDeviceMemory *memory) {
+    AHardwareBuffer_Desc desc;
+    AHardwareBuffer_describe(buffer, &desc);
+    if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.layers != 1 || desc.height != 1 ||
+        desc.width < size) {
+        AHardwareBuffer_release(buffer);
+        return NULL;
+    }
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size};
+    if (appine_import_blob(m->device, buffer, index, &alloc, memory) != VK_SUCCESS)
+        return NULL;
+    return map_allocated_memory(m->device, memory, size);
+}
+
+// Receives the AHB a blob's socket carries (2 s timeout); NULL on failure.
+AHardwareBuffer *appine_gpu_receive_ahb(int fd) {
+    struct timeval timeout = {.tv_sec = 2};
+    AHardwareBuffer *buffer;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+        AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer))
+        return NULL;
+    return buffer;
+}
+
+// Like appine_gpu_map for a shareable blob whose AHB the caller already
+// received (and keeps).
+void *appine_gpu_map_ahb(struct gpu_mapper *m, AHardwareBuffer *buffer, uint64_t size, const uint8_t uuid[16],
+                         uint32_t index, uint64_t allocation, VkDeviceMemory *memory) {
+    *memory = VK_NULL_HANDLE;
+    if (!mappable(m, size, uuid, index, allocation))
+        return NULL;
+    AHardwareBuffer_acquire(buffer);
+    return map_blob(m, buffer, size, index, memory);
+}
+
 void *appine_gpu_map(struct gpu_mapper *m, int fd, uint64_t blob, uint64_t size, int type,
                      const uint8_t uuid[16], uint32_t index, uint64_t allocation, VkDeviceMemory *memory) {
     *memory = VK_NULL_HANDLE;
@@ -118,26 +162,10 @@ void *appine_gpu_map(struct gpu_mapper *m, int fd, uint64_t blob, uint64_t size,
         void *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         return base == MAP_FAILED ? NULL : base;
     }
-    if (!blob || type != VIRGL_RESOURCE_FD_OPAQUE || memcmp(uuid, m->uuid, 16) || index >= 32 ||
-        !(m->coherent_types & (1u << index)) || allocation < size)
+    if (!blob || type != VIRGL_RESOURCE_FD_OPAQUE || !mappable(m, size, uuid, index, allocation))
         return NULL;
-    struct timeval timeout = {.tv_sec = 2};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
-        return NULL;
-    AHardwareBuffer *buffer;
-    if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer))
-        return NULL;
-    AHardwareBuffer_Desc desc;
-    AHardwareBuffer_describe(buffer, &desc);
-    if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.layers != 1 || desc.height != 1 ||
-        desc.width < size) {
-        AHardwareBuffer_release(buffer);
-        return NULL;
-    }
-    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size};
-    if (appine_import_blob(m->device, buffer, index, &alloc, memory) != VK_SUCCESS)
-        return NULL;
-    return map_allocated_memory(m->device, memory, size);
+    AHardwareBuffer *buffer = appine_gpu_receive_ahb(fd);
+    return buffer ? map_blob(m, buffer, size, index, memory) : NULL;
 }
 
 void appine_gpu_unmap(struct gpu_mapper *m, VkDeviceMemory memory, void *base, size_t size) {

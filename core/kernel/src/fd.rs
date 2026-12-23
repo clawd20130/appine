@@ -168,6 +168,9 @@ pub enum FileKind {
     },
     /// A pollable, read-only GPU completion notification.
     GpuFence(std::os::fd::OwnedFd),
+    /// A guest dma-buf: a shareable GPU blob exported by `DRM_IOCTL_PRIME_HANDLE_TO_FD`, or
+    /// received over a socket.
+    DmaBuf(std::sync::Arc<crate::dmabuf::DmaBuf>),
     /// Virtual ALSA control device (`/dev/snd/controlC0`, 116:0).
     AlsaControl {
         ino: Ino,
@@ -582,7 +585,7 @@ impl OpenFile {
             | FileKind::AlsaControl { ino, .. }
             | FileKind::AlsaPcm { ino, .. }
             | FileKind::AlsaTimer { ino, .. } => Some(node_of(*ino)),
-            FileKind::GpuFence(_) => None,
+            FileKind::GpuFence(_) | FileKind::DmaBuf(_) => None,
             FileKind::FuseDev(d) => d.ino.map(node_of),
             FileKind::Fuse(h) => Some(Node::Fuse(self.mnt, h.id)),
             FileKind::FuseSnapshot(s) => Some(Node::Fuse(self.mnt, s.id)),

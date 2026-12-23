@@ -802,6 +802,7 @@ type PendingHostPipe = (Rc<RefCell<Pipe>>, OwnedFd);
 /// `F_DUPFD_CLOEXEC` into [`HostFd::Memfd`]. Writable guest `Pipe` ends create a non-blocking host
 /// pipe pair whose write end is passed as [`HostFd::Pipe`] and whose read end is returned in
 /// `pending_pipes` to attach to the guest pipe only after the host backend accepts the send.
+/// Guest dma-bufs pass as the buffer they share ([`HostFd::DmaBuf`]).
 fn translate_host_fds(files: Vec<FileRef>) -> Result<(Vec<HostFd>, Vec<PendingHostPipe>), Errno> {
     let mut host_fds = Vec::with_capacity(files.len());
     let mut pending_pipes = Vec::new();
@@ -833,6 +834,7 @@ fn translate_host_fds(files: Vec<FileRef>) -> Result<(Vec<HostFd>, Vec<PendingHo
                 pending_pipes.push((end.pipe.clone(), host_read));
                 host_fds.push(HostFd::Pipe(host_write));
             }
+            FileKind::DmaBuf(dmabuf) => host_fds.push(HostFd::DmaBuf(dmabuf.clone())),
             _ => return Err(Errno::EOPNOTSUPP),
         }
     }
@@ -849,6 +851,11 @@ fn host_fd_to_file(fd: HostFd) -> FileRef {
         HostFd::Pipe(owned) => OpenFile::new(
             FileKind::HostOwned(owned),
             oflags::O_WRONLY | oflags::O_LARGEFILE,
+        ),
+        // Read-only: the access mode of the file it came from is not known
+        HostFd::DmaBuf(dmabuf) => OpenFile::new(
+            FileKind::DmaBuf(dmabuf),
+            oflags::O_RDONLY | oflags::O_LARGEFILE,
         ),
     }
 }

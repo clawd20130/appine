@@ -373,6 +373,7 @@ impl FuzzClient {
         {
             let owned = match host_fd {
                 HostFd::Pipe(f) | HostFd::Memfd(f) | HostFd::PinnedMemfd(f, _) => f,
+                HostFd::DmaBuf(_) => unreachable!("the compositor sends no dma-bufs"),
             };
             match rng.gen_usize(3) {
                 0 => {

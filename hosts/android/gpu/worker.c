@@ -3,6 +3,7 @@
 #include "render_socket.h"
 #include "vkr_renderer.h"
 #include "vkr_context.h"
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -126,17 +127,40 @@ static int submit_fence(struct worker *w, uint32_t ring) {
     return pair[0];
 }
 
+// GPU_IMPORT: adds a resource for another context's guest dma-buf from the
+// AHB that socket carries. Closes socket.
+static int import_resource(struct vkr_context *ctx, uint32_t id, uint64_t size, int socket) {
+    struct timeval timeout = {.tv_sec = 2};
+    AHardwareBuffer *buffer = NULL;
+    int error = 0;
+    // The guest cannot have a dma-buf with the switch off.
+    if (ctx->appine_dmabuf != 1)
+        error = ENOTSUP;
+    else if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+             AHardwareBuffer_recvHandleFromUnixSocket(socket, &buffer))
+        error = EIO;
+    close(socket);
+    // Takes the reference, also on failure.
+    if (!error && !vkr_context_import_android_resource(ctx, id, buffer, size))
+        error = EINVAL;
+    return error;
+}
+
 static bool run(struct worker *w, struct render_socket *socket) {
     bool initialized = false;
     struct gpu_request req;
     size_t read;
-    while (render_socket_receive_request(socket, &req, sizeof(req), &read)) {
-        if (read != sizeof(req))
+    int in, received;
+    while (render_socket_receive_request_with_fds(socket, &req, sizeof(req), &read, &in, 1, &received)) {
+        // Only GPU_IMPORT carries an fd, and it always does.
+        if (read != sizeof(req) || (!initialized && req.op != GPU_OPEN) ||
+            (received != 0) != (req.op == GPU_IMPORT)) {
+            if (received)
+                close(in);
             return false;
+        }
         struct gpu_reply reply = {0};
         int fd = -1;
-        if (!initialized && req.op != GPU_OPEN)
-            return false;
         switch (req.op) {
         case GPU_OPEN:
             if (initialized)
@@ -165,8 +189,11 @@ static bool run(struct worker *w, struct render_socket *socket) {
             break;
         }
         case GPU_CREATE: {
+            // With the dma-buf switch off every blob is MAPPABLE only, as on master.
+            const uint32_t flags =
+                w->ctx->appine_dmabuf == 1 ? req.flags : VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE;
             struct virgl_context_blob blob;
-            if (!vkr_context_create_resource(w->ctx, req.id, req.blob, req.size, 1, &blob)) {
+            if (!vkr_context_create_resource(w->ctx, req.id, req.blob, req.size, flags, &blob)) {
                 reply.error = ENOMEM;
             } else {
                 fd = blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE ? -1 : blob.u.fd;
@@ -178,6 +205,9 @@ static bool run(struct worker *w, struct render_socket *socket) {
         }
         case GPU_RELEASE:
             vkr_context_destroy_resource(w->ctx, req.id);
+            break;
+        case GPU_IMPORT:
+            reply.error = import_resource(w->ctx, req.id, req.size, in);
             break;
         case GPU_SUBMIT:
             if (req.ring >= GPU_RING_COUNT || req.size > GPU_MAX_COMMAND_SIZE)
