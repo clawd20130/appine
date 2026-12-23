@@ -115,6 +115,15 @@ fn fuzz_layer_b_stateful_protocol() {
 }
 
 #[test]
+fn fuzz_layer_b_stateful_dmabuf() {
+    let seed = parse_seed();
+    let steps = parse_steps(DEFAULT_STATEFUL_STEPS);
+    run_with_repro("fuzz_layer_b_stateful_dmabuf", seed, steps, || {
+        stateful_fuzz::fuzz_stateful_dmabuf(seed, steps);
+    });
+}
+
+#[test]
 fn fuzz_targeted_adversarial_regressions() {
     regressions::run_all();
 }

@@ -15,6 +15,7 @@
 //! - `wp_presentation_feedback` is answered after `eglSwapBuffers` of the VSync frame that contains
 //!   the committed content (`presented`, host `CLOCK_MONOTONIC`), and `discarded` whenever no surface
 //!   is attached (display hidden, in the background or locked).
+//! - Guest dma-buf layers exist only with the GPU's dma-buf switch on; [`import`] shows them.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -26,11 +27,13 @@ use std::thread::{self, JoinHandle};
 use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
 use appine_wayland::{
-    Compositor, DisplaySink, FRect, OutputConfig, PresentTime, Rect, SceneLayer, SceneSnapshot,
-    ShmError, WindowSummary,
+    Compositor, DisplaySink, DmabufPlatform, FRect, OutputConfig, PresentTime, Rect, SceneLayer,
+    SceneSnapshot, ShmError, SurfaceBuffer, WindowSummary,
 };
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
+
+mod import;
 
 // ---- NDK ANativeWindow, EGL 1.4, and GLES 3.0 FFI ----
 
@@ -350,8 +353,18 @@ struct RenderState {
     stop: bool,
 }
 
+/// What the render thread does beyond the `wl_shm` path, fixed at machine start.
+#[derive(Clone, Copy)]
+struct RenderOptions {
+    /// The GPU's dma-buf switch is on and a GPU renderer exists: import dma-buf layers.
+    dmabuf: bool,
+    /// Log the frame-path counters: with `dmabuf`, or `debug.appine.display.stats` = 1.
+    stats: bool,
+}
+
 struct DisplayShared {
     vm: Option<JavaVM>,
+    options: RenderOptions,
     listener: Mutex<Option<GlobalRef>>,
     frame_requested: AtomicBool,
     metrics: Mutex<SurfaceMetrics>,
@@ -486,10 +499,17 @@ pub struct AndroidDisplay {
 }
 
 impl AndroidDisplay {
-    pub fn new(env: &JNIEnv<'_>) -> Arc<Self> {
+    /// `dmabuf`: the GPU's dma-buf switch is on and the machine has a GPU renderer; then the
+    /// compositor offers `zwp_linux_dmabuf_v1` and the renderer imports its buffers.
+    pub fn new(env: &JNIEnv<'_>, dmabuf: bool) -> Arc<Self> {
         let vm = env.get_java_vm().ok();
+        let options = RenderOptions {
+            dmabuf,
+            stats: dmabuf || crate::gpu::property_is_one(c"debug.appine.display.stats"),
+        };
         let shared = Arc::new(DisplayShared {
             vm,
+            options,
             listener: Mutex::new(None),
             frame_requested: AtomicBool::new(false),
             metrics: Mutex::new(SurfaceMetrics::default()),
@@ -499,7 +519,8 @@ impl AndroidDisplay {
         let sink: Arc<dyn DisplaySink> = Arc::new(AndroidDisplaySink {
             shared: Arc::clone(&shared),
         });
-        let compositor = Compositor::new(OutputConfig::default(), sink);
+        let platform = dmabuf.then(|| Arc::new(import::AhbPlatform) as Arc<dyn DmabufPlatform>);
+        let compositor = Compositor::new_with_dmabuf(OutputConfig::default(), sink, platform);
         Arc::new(Self {
             compositor,
             shared,
@@ -835,6 +856,10 @@ struct GlRenderer {
     scratch: Vec<u8>,
     needs_present: bool,
     last_presented: Option<PresentedScene>,
+    /// Only with [`RenderOptions::dmabuf`].
+    import: Option<import::DmabufImport>,
+    /// Only with [`RenderOptions::stats`].
+    stats: Option<import::FrameStats>,
 }
 
 const VERTEX_SHADER_SRC: &str = "#version 300 es\n\
@@ -860,7 +885,7 @@ void main() {\n\
 }\n\0";
 
 impl GlRenderer {
-    fn create(attach: PendingAttach) -> Option<Self> {
+    fn create(attach: PendingAttach, options: RenderOptions) -> Option<Self> {
         unsafe {
             let display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
             if display == EGL_NO_DISPLAY {
@@ -975,6 +1000,7 @@ impl GlRenderer {
             glBindVertexArray(0);
 
             let cursor_tex = create_fallback_cursor_texture();
+            let import = options.dmabuf.then(|| import::DmabufImport::new(display));
 
             Some(Self {
                 display,
@@ -993,6 +1019,8 @@ impl GlRenderer {
                 scratch: Vec::new(),
                 needs_present: true,
                 last_presented: None,
+                import,
+                stats: options.stats.then(import::FrameStats::new),
             })
         }
     }
@@ -1054,10 +1082,19 @@ impl GlRenderer {
         let mut live_uids = HashSet::with_capacity(snapshot.layers.len());
         let mut uploaded: Vec<(u64, u64, appine_wayland::BufferReleaseToken)> =
             Vec::with_capacity(snapshot.layers.len());
+        // dma-buf layers copied on the GPU in this pass, released once a fence signals.
+        let mut copied = Vec::new();
+        if self.import.is_some() {
+            uploaded.extend(self.poll_inflight());
+        }
 
         // 1. Upload dirty wl_shm rectangles into per-surface GL textures.
         for layer in &snapshot.layers {
             live_uids.insert(layer.surface_uid);
+            if let SurfaceBuffer::DmaBuf(buf) = &layer.buffer {
+                self.upload_dmabuf_layer(layer, buf, &mut uploaded, &mut copied);
+                continue;
+            }
             match self.upload_layer(layer) {
                 Ok(did_upload) => {
                     if did_upload || !layer.buffer.release_token().is_released() {
@@ -1081,6 +1118,10 @@ impl GlRenderer {
             }
         }
 
+        if !copied.is_empty() {
+            self.fence_copies(copied, &mut uploaded);
+        }
+
         // Release uploaded wl_shm buffers and (when presenting on VSync) fire visible
         // wl_surface.frame callbacks before glDrawArrays/eglSwapBuffers so guest software
         // rendering overlaps host GPU compositing and swap.
@@ -1097,6 +1138,9 @@ impl GlRenderer {
                 false
             }
         });
+        if self.import.is_some() {
+            self.prune_imports();
+        }
     }
 
     fn prepare_snapshot(&mut self, compositor: &Compositor, snapshot: &SceneSnapshot) {
@@ -1259,12 +1303,19 @@ impl GlRenderer {
                 false
             } else {
                 self.last_presented = Some(scene);
+                if let Some(stats) = &mut self.stats {
+                    stats.presented();
+                }
                 true
             }
         }
     }
 
     fn upload_layer(&mut self, layer: &SceneLayer) -> Result<bool, ShmError> {
+        // Guest dma-bufs are drawn by `import` (GPU copy or CPU read), never uploaded here.
+        if layer.buffer.as_dmabuf().is_some() {
+            return Ok(false);
+        }
         let buf_w = layer.buffer.width();
         let buf_h = layer.buffer.height();
 
@@ -1390,6 +1441,15 @@ impl GlRenderer {
             tex.generation = layer.buffer_generation;
             tex.content_serial = tex.content_serial.wrapping_add(1);
         }
+        if let Some(stats) = &mut self.stats {
+            let frame = stats.frame();
+            frame.copy_layers += 1;
+            frame.upload_bytes += if needs_alloc {
+                (buf_w as u64) * (buf_h as u64) * 4
+            } else {
+                upload_rects.iter().map(|r| r.area() * 4).sum()
+            };
+        }
         Ok(true)
     }
 
@@ -1468,6 +1528,9 @@ impl GlRenderer {
 impl Drop for GlRenderer {
     fn drop(&mut self) {
         unsafe {
+            if let Some(mut import) = self.import.take() {
+                import.destroy(self.display);
+            }
             for tex in self.textures.values() {
                 tex.delete_all();
             }
@@ -1747,6 +1810,8 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
     let mut renderer: Option<GlRenderer> = None;
 
     loop {
+        // Pending dma-buf fences or copies: wake on our own to release or retry them.
+        let poll = renderer.as_ref().is_some_and(GlRenderer::imports_pending);
         let (attach, vsync_ms, dirty, stop) = {
             let mut st = lock_unpoisoned(&shared.render);
             while !st.stop
@@ -1754,6 +1819,17 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                 && st.pending_vsync_ms.is_none()
                 && !(st.dirty && renderer.is_some())
             {
+                if poll {
+                    let (guard, wait) = shared
+                        .render_cv
+                        .wait_timeout(st, import::IMPORT_POLL)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                    if wait.timed_out() {
+                        break;
+                    }
+                    continue;
+                }
                 st = shared
                     .render_cv
                     .wait(st)
@@ -1779,11 +1855,12 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             match &mut renderer {
                 Some(r) => {
                     if !r.update_window(a) {
+                        r.finish_imports(&compositor);
                         renderer = None;
                     }
                 }
                 None => {
-                    renderer = GlRenderer::create(a);
+                    renderer = GlRenderer::create(a, shared.options);
                 }
             }
         }
@@ -1796,6 +1873,9 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             compositor.frame_presented(u64::MAX, None);
             continue;
         };
+        if poll {
+            r.service_imports(&compositor, &shared);
+        }
 
         if force_present || vsync_ms.is_some() {
             // Content waiting for wp_presentation_feedback needs a composed frame even when no
@@ -1817,6 +1897,9 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
         }
     }
 
+    if let Some(r) = &mut renderer {
+        r.finish_imports(&compositor);
+    }
     drop(renderer);
 }
 

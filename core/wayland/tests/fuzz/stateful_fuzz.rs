@@ -14,17 +14,18 @@ use std::sync::Arc;
 
 use appine_kernel::display::{DisplayBackend, DisplayConnection, HostFd};
 use appine_kernel::errno::Errno;
+use appine_wayland::dmabuf::DRM_FORMAT_XRGB8888;
 use appine_wayland::protocol::{
-    GLOBALS, MAX_CLIENT_OBJECT_ID, WL_DISPLAY_ID, wl_compositor, wl_data_device,
+    DMABUF_GLOBAL, GLOBALS, MAX_CLIENT_OBJECT_ID, WL_DISPLAY_ID, wl_compositor, wl_data_device,
     wl_data_device_manager, wl_data_source, wl_display, wl_registry, wl_seat, wl_shm, wl_shm_pool,
     wl_surface, xdg_surface, xdg_wm_base, zwp_text_input_manager_v3,
 };
 use appine_wayland::wire::{HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
-use appine_wayland::{Compositor, OutputConfig, PresentTime, ShmError};
+use appine_wayland::{Compositor, DmabufPlatform, OutputConfig, PresentTime, ShmError};
 
 use crate::harness::{
-    CanaryClient, FuzzSink, make_memfd, open_fd_count, send_best_effort, verify_teardown_and_fds,
-    wl_msg,
+    CanaryClient, FuzzDmabufPlatform, FuzzSink, make_memfd, open_fd_count, send_best_effort,
+    verify_teardown_and_fds, wl_msg,
 };
 use crate::prng::Rng;
 
@@ -77,6 +78,9 @@ pub(crate) struct Objects {
     pub constraints: Vec<(u32, bool)>,
     pub relative_pointer_mgrs: Vec<u32>,
     pub relative_pointers: Vec<u32>,
+    pub dmabufs: Vec<u32>,
+    pub dmabuf_params: Vec<u32>,
+    pub dmabuf_feedbacks: Vec<u32>,
 }
 
 impl Objects {
@@ -115,10 +119,12 @@ pub(crate) struct FuzzClient {
     pub dead: bool,
     pub stalled_reader: bool,
     pub obj: Objects,
+    /// The compositor offers `zwp_linux_dmabuf_v1` (the GPU's dma-buf switch on).
+    pub dmabuf: bool,
 }
 
 impl FuzzClient {
-    fn connect(compositor: &Arc<Compositor>, rng: &mut Rng, pid: i32) -> Self {
+    fn connect(compositor: &Arc<Compositor>, rng: &mut Rng, pid: i32, dmabuf: bool) -> Self {
         let conn = compositor
             .accept(1000, 1000, pid)
             .expect("fuzz client accept failed");
@@ -132,6 +138,7 @@ impl FuzzClient {
             dead: false,
             stalled_reader: rng.chance(1, 10),
             obj: Objects::default(),
+            dmabuf,
         };
         client.bootstrap(rng);
         client
@@ -240,6 +247,12 @@ impl FuzzClient {
             self.send_enc_clean(wl_msg!(reg, wl_registry::REQ_BIND; u32(g.name as u32), string(g.interface), u32(ver), u32(id)));
             self.obj.record_global(g.interface, id, usize::MAX);
         }
+        if self.dmabuf {
+            let ver = 1 + (rng.next_u32() % DMABUF_GLOBAL.version);
+            let id = self.alloc_id(rng);
+            self.send_enc_clean(wl_msg!(reg, wl_registry::REQ_BIND; u32(DMABUF_GLOBAL.name as u32), string(DMABUF_GLOBAL.interface), u32(ver), u32(id)));
+            self.obj.dmabufs.push(id);
+        }
 
         if let (Some(&comp_id), Some(&shm_id), Some(&wm_id)) = (
             self.obj.compositors.first(),
@@ -260,9 +273,17 @@ impl FuzzClient {
                 sealed: seal,
             });
 
-            let buf_id = self.alloc_id(rng);
+            let mut buf_id = self.alloc_id(rng);
             self.send_enc_clean(wl_msg!(pool_id, wl_shm_pool::REQ_CREATE_BUFFER; u32(buf_id), i32(0), i32(w), i32(h), i32(w * 4), u32(wl_shm::FORMAT_ARGB8888)));
             self.obj.buffers.push(buf_id);
+            if let Some(&dmabuf) = self.obj.dmabufs.first()
+                && let Some(id) =
+                    self.create_dmabuf_buffer(dmabuf, w, h, DRM_FORMAT_XRGB8888, true, rng)
+            {
+                // The window shows a dma-buf first.
+                self.obj.buffers.push(id);
+                buf_id = id;
+            }
 
             let (surf, xdg, tl) = (self.alloc_id(rng), self.alloc_id(rng), self.alloc_id(rng));
             self.send_enc_clean(wl_msg!(comp_id, wl_compositor::REQ_CREATE_SURFACE; u32(surf)));
@@ -405,14 +426,24 @@ impl FuzzClient {
     }
 }
 
-/// Runs a host-side compositor operation chosen deterministically by `rng`.
-fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid: u64) {
+/// Runs a host-side compositor operation chosen deterministically by `rng`. With `dmabuf`, a
+/// snapshot may also start a GPU read of a dma-buf layer, whose ack comes with the others.
+fn step_host_op(
+    compositor: &Compositor,
+    rng: &mut Rng,
+    step: usize,
+    canary_wid: u64,
+    dmabuf: bool,
+) {
     let ts = (step as u32).wrapping_mul(16);
     match rng.gen_usize(16) {
         0 | 1 => {
             let snap = compositor.snapshot();
             let mut uploaded = Vec::with_capacity(snap.layers.len());
             for layer in &snap.layers {
+                if dmabuf && layer.buffer.as_dmabuf().is_some() && rng.gen_bool() {
+                    let _ = layer.buffer.release_token().begin_gpu_read();
+                }
                 let _ = layer.damage_bounds();
                 if let Some(&r) = layer.upload_damage_rects().first() {
                     let mut tmp = Vec::new();
@@ -443,6 +474,7 @@ fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid:
                         }
                     }
                 }
+                Err(ShmError::NotMapped) if dmabuf => compositor.release_snapshot_buffers(&snap),
                 Err(other) => panic!("unexpected ShmError in render_rgba: {other}"),
             }
         }
@@ -575,14 +607,26 @@ fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid:
 
 /// Runs Layer B structure-aware stateful fuzzing for `steps` steps with deterministic `seed`.
 pub fn fuzz_stateful_protocol(seed: u64, steps: usize) {
+    fuzz_stateful(seed, steps, false);
+}
+
+/// Layer B with `zwp_linux_dmabuf_v1` offered and fuzzed too, as with the GPU's dma-buf switch
+/// on.
+pub fn fuzz_stateful_dmabuf(seed: u64, steps: usize) {
+    fuzz_stateful(seed ^ 0xD3AB_0F00, steps, true);
+}
+
+fn fuzz_stateful(seed: u64, steps: usize, dmabuf: bool) {
     let mut rng = Rng::new(seed ^ 0xC3C3_C3C3_CAFE_BABE);
-    let compositor = Compositor::new(OutputConfig::new(320, 240, 120), FuzzSink::new());
+    let platform = dmabuf.then(|| Arc::new(FuzzDmabufPlatform) as Arc<dyn DmabufPlatform>);
+    let compositor =
+        Compositor::new_with_dmabuf(OutputConfig::new(320, 240, 120), FuzzSink::new(), platform);
     let mut canary = CanaryClient::connect_and_map(&compositor, 160, 120);
     let baseline_fds = open_fd_count();
 
     let max_clients = 3usize;
     let mut clients: Vec<FuzzClient> = (0..max_clients)
-        .map(|i| FuzzClient::connect(&compositor, &mut rng, 2000 + i as i32))
+        .map(|i| FuzzClient::connect(&compositor, &mut rng, 2000 + i as i32, dmabuf))
         .collect();
 
     let canary_interval = (steps / 6).clamp(32, 500);
@@ -594,6 +638,7 @@ pub fn fuzz_stateful_protocol(seed: u64, steps: usize) {
                 &compositor,
                 &mut rng,
                 3000 + step as i32,
+                dmabuf,
             ));
         }
 
@@ -610,7 +655,7 @@ pub fn fuzz_stateful_protocol(seed: u64, steps: usize) {
                 }
             }
         } else {
-            step_host_op(&compositor, &mut rng, step, canary.window_id);
+            step_host_op(&compositor, &mut rng, step, canary.window_id, dmabuf);
         }
 
         if step % canary_interval == 0 {

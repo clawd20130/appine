@@ -10,14 +10,17 @@ use appine_wayland::protocol::{
     wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_presentation,
     wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_popup, xdg_positioner,
-    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_confined_pointer_v1, zwp_locked_pointer_v1,
+    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_confined_pointer_v1, zwp_linux_buffer_params_v1,
+    zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, zwp_locked_pointer_v1,
     zwp_pointer_constraints_v1, zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
     zwp_text_input_manager_v3, zwp_text_input_v3, zxdg_decoration_manager_v1,
     zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::Fixed;
 
-use crate::harness::{ftruncate_fd, make_fuzz_host_fd, make_memfd, wl_msg};
+use appine_wayland::dmabuf::{DRM_FORMAT_MOD_INVALID, FORMATS};
+
+use crate::harness::{ftruncate_fd, make_fuzz_dmabuf, make_fuzz_host_fd, make_memfd, wl_msg};
 use crate::prng::Rng;
 use crate::stateful_fuzz::{FuzzClient, TrackedPool};
 
@@ -31,7 +34,8 @@ impl FuzzClient {
             self.stalled_reader = !self.stalled_reader;
         }
 
-        match rng.gen_usize(31) {
+        // Without the dma-buf global the draws are exactly those of a compositor without it.
+        match rng.gen_usize(if self.dmabuf { 35 } else { 31 }) {
             0 => self.act_display_or_registry(rng),
             1 => self.act_compositor(rng),
             2..=5 => self.act_surface(rng),
@@ -53,7 +57,139 @@ impl FuzzClient {
             27 => self.act_single_pixel_buffer(rng),
             28 => self.act_presentation(rng),
             29 => self.act_pointer_constraints(rng),
-            _ => self.act_region_subtract_storm(rng),
+            30 => self.act_region_subtract_storm(rng),
+            _ => self.act_dmabuf(rng),
+        }
+    }
+
+    /// A valid dma-buf `wl_buffer` of `w` by `h` (refused by the fuzz platform when `w` is odd);
+    /// the client's id for `create_immed`, none for `create` (the server picks it).
+    pub(crate) fn create_dmabuf_buffer(
+        &mut self,
+        dmabuf: u32,
+        w: i32,
+        h: i32,
+        format: u32,
+        immed: bool,
+        rng: &mut Rng,
+    ) -> Option<u32> {
+        let params = self.create_u32(dmabuf, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS, rng);
+        let d = make_fuzz_dmabuf((w * h * 4) as usize, !rng.chance(1, 6), rng.next_u8());
+        self.send_enc_clean(wl_msg!(params, zwp_linux_buffer_params_v1::REQ_ADD; fd(HostFd::DmaBuf(d)), u32(0), u32(0), u32(w as u32 * 4), u32(0), u32(0)));
+        let bid = immed.then(|| self.alloc_id(rng));
+        match bid {
+            Some(bid) => self.send_enc_clean(wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED; u32(bid), i32(w), i32(h), u32(format), u32(0))),
+            None => self.send_enc_clean(wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE; i32(w), i32(h), u32(format), u32(0))),
+        }
+        self.send0(params, zwp_linux_buffer_params_v1::REQ_DESTROY, rng);
+        bid
+    }
+
+    /// `zwp_linux_dmabuf_v1` params, plane adds of guest dma-bufs or other fds, creates, and
+    /// feedback, mostly valid; created buffers join the ones surfaces attach.
+    fn act_dmabuf(&mut self, rng: &mut Rng) {
+        let Some(&dmabuf) = rng.choose(&self.obj.dmabufs) else {
+            return;
+        };
+        match rng.gen_usize(8) {
+            0..=3 if self.obj.buffers.len() < 16 => {
+                let w = rng.pick(&[2i32, 3, 4, 16, 32, 64]);
+                let h = rng.pick(&[1i32, 4, 16, 32]);
+                let format = rng.pick(&FORMATS);
+                let immed = rng.chance(3, 4);
+                if let Some(bid) = self.create_dmabuf_buffer(dmabuf, w, h, format, immed, rng) {
+                    self.obj.buffers.push(bid);
+                }
+            }
+            0 if self.obj.dmabuf_params.len() < 8 => {
+                let id = self.create_u32(dmabuf, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS, rng);
+                self.obj.dmabuf_params.push(id);
+            }
+            1..=3 => {
+                let Some(params) = self.pick_or_bad(rng, &self.obj.dmabuf_params) else {
+                    return;
+                };
+                let (w, h) = (
+                    rng.pick(&[1u32, 4, 16, 32, 64]),
+                    rng.pick(&[1u32, 4, 16, 32]),
+                );
+                let size = (w * 4 * h) as usize + if rng.gen_bool() { 0 } else { 4096 };
+                let fd = if rng.chance(1, 8) {
+                    make_fuzz_host_fd(rng.gen_usize(6))
+                } else {
+                    HostFd::DmaBuf(make_fuzz_dmabuf(size, !rng.chance(1, 6), rng.next_u8()))
+                };
+                let (plane, offset, stride, modifier) = if rng.chance(1, 10) {
+                    (
+                        rng.boundary_u32() % 5,
+                        rng.boundary_u32(),
+                        rng.boundary_u32(),
+                        rng.pick(&[0u64, DRM_FORMAT_MOD_INVALID, u64::MAX]),
+                    )
+                } else {
+                    (0, 0, w * 4, 0)
+                };
+                self.send_enc(
+                    wl_msg!(params, zwp_linux_buffer_params_v1::REQ_ADD; fd(fd), u32(plane), u32(offset), u32(stride), u32((modifier >> 32) as u32), u32(modifier as u32)),
+                    rng,
+                );
+                if rng.gen_bool() {
+                    let format = if rng.chance(1, 10) {
+                        rng.boundary_u32()
+                    } else {
+                        rng.pick(&FORMATS)
+                    };
+                    let (cw, ch) = if rng.chance(1, 10) {
+                        (rng.boundary_i32(), rng.boundary_i32())
+                    } else {
+                        (w as i32, h as i32)
+                    };
+                    let flags = if rng.chance(1, 10) { 1 } else { 0 };
+                    if rng.gen_bool() {
+                        let bid = self.alloc_id(rng);
+                        self.send_enc(
+                            wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED; u32(bid), i32(cw), i32(ch), u32(format), u32(flags)),
+                            rng,
+                        );
+                        if self.obj.buffers.len() < 16 {
+                            self.obj.buffers.push(bid);
+                        }
+                    } else {
+                        self.send_enc(
+                            wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE; i32(cw), i32(ch), u32(format), u32(flags)),
+                            rng,
+                        );
+                    }
+                }
+            }
+            4 if !self.obj.dmabuf_params.is_empty() => {
+                let idx = rng.gen_usize(self.obj.dmabuf_params.len());
+                let id = self.obj.dmabuf_params.remove(idx);
+                self.send0(id, zwp_linux_buffer_params_v1::REQ_DESTROY, rng);
+            }
+            5 if self.obj.dmabuf_feedbacks.len() < 4 => {
+                let id = if let Some(&sid) = rng.choose(&self.obj.surfaces)
+                    && rng.gen_bool()
+                {
+                    self.create_u32_arg(
+                        dmabuf,
+                        zwp_linux_dmabuf_v1::REQ_GET_SURFACE_FEEDBACK,
+                        sid,
+                        rng,
+                    )
+                } else {
+                    self.create_u32(dmabuf, zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK, rng)
+                };
+                self.obj.dmabuf_feedbacks.push(id);
+            }
+            _ => {
+                if let Some(id) = self.obj.dmabuf_feedbacks.pop() {
+                    self.send0(id, zwp_linux_dmabuf_feedback_v1::REQ_DESTROY, rng);
+                } else if rng.chance(1, 20) {
+                    self.send0(dmabuf, zwp_linux_dmabuf_v1::REQ_DESTROY, rng);
+                    self.obj.dmabufs.retain(|&x| x != dmabuf);
+                }
+            }
         }
     }
 
