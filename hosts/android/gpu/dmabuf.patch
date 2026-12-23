@@ -199,7 +199,7 @@
  #include "vkr_physical_device.h"
  
  static bool
-@@ -228,6 +230,146 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
+@@ -228,6 +230,173 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
  
  #endif /* ENABLE_GBM_ALLOCATION */
  
@@ -309,6 +309,32 @@
 +      return vkr_appine_dmabuf_fail(ctx, dev, args, export, buffer,
 +                                    VK_ERROR_INVALID_EXTERNAL_HANDLE, "AHB check");
 +
++   /* VUID-VkMemoryAllocateInfo-memoryTypeIndex-02385: the AHB may not allow the guest's
++    * memory type (on the X70 a BLOB allows types 1 and 4, not the guest's 0). Another
++    * type with the same flags and heap stands in for it; without one the import fails.
++    */
++   uint32_t host_index = index;
++   VkDeviceSize ahb_size;
++   uint32_t ahb_types;
++   if (appine_ahb_memory_properties(dev->base.handle.device, buffer, &ahb_size, &ahb_types) ==
++          VK_SUCCESS &&
++       !(ahb_types & (1u << index))) {
++      struct vkr_physical_device *physical_dev = dev->physical_device;
++      VkPhysicalDeviceMemoryProperties host;
++      physical_dev->proc_table.GetPhysicalDeviceMemoryProperties(
++         physical_dev->base.handle.physical_device, &host);
++      const uint32_t other = appine_dmabuf_import_memory_type(
++         index, ahb_types, &physical_dev->memory_properties, &host);
++      if (other != UINT32_MAX) {
++         vkr_log("appine dma-buf: memory %" PRIu64 " imports its AHB with type %u, not the "
++                 "guest's %u: flags 0x%x, heap %u, AHB types 0x%x",
++                 vkr_cs_handle_load_id((const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY),
++                 other, index, physical_dev->memory_properties.memoryTypes[index].propertyFlags,
++                 physical_dev->memory_properties.memoryTypes[index].heapIndex, ahb_types);
++         host_index = other;
++      }
++   }
++
 +   struct vkr_device_memory *mem =
 +      vkr_context_alloc_object(ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY, args->pMemory);
 +   if (!mem) {
@@ -319,7 +345,7 @@
 +   appine_dmabuf_strip_allocate_info(alloc_info);
 +   vn_replace_vkAllocateMemory_args_handle(args);
 +   VkDeviceSize size;
-+   const VkResult ret = appine_dmabuf_import(dev->base.handle.device, buffer, index, alloc_info,
++   const VkResult ret = appine_dmabuf_import(dev->base.handle.device, buffer, host_index, alloc_info,
 +                                             &mem->base.handle.device_memory, &size);
 +   if (ret != VK_SUCCESS) {
 +      free(mem);
@@ -335,10 +361,11 @@
 +
 +   mem->device = dev;
 +   mem->appine_ahb = buffer;
++   /* The same flags as the guest's type; the blob's vulkan_info names the host's. */
 +   mem->property_flags = dev->physical_device->memory_properties.memoryTypes[index].propertyFlags;
 +   mem->udmabuf_fd = -1;
 +   mem->allocation_size = size;
-+   mem->memory_type_index = index;
++   mem->memory_type_index = host_index;
 +   vkr_device_add_object(ctx, dev, &mem->base);
 +   return true;
 +}
@@ -346,7 +373,7 @@
  static void
  vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkAllocateMemory *args)
-@@ -243,6 +385,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -243,6 +412,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
        args->ret = VK_ERROR_UNKNOWN;
        return;
     }
@@ -355,7 +382,7 @@
  
     /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
     VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
-@@ -447,6 +591,13 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+@@ -447,6 +618,13 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkFreeMemory *args)
  {
     TRACE_FUNC();
@@ -369,7 +396,7 @@
     struct vkr_device_memory *mem = vkr_device_memory_from_handle(args->memory);
     if (!mem)
        return;
-@@ -496,6 +647,20 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+@@ -496,6 +674,20 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
        return;
     }
  
@@ -390,7 +417,7 @@
     if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
        args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
        return;
-@@ -548,6 +713,8 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
+@@ -548,6 +740,8 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
  {
     if (mem->appine_allocator)
        appine_release_blob(mem->appine_allocator, mem->base.id);
@@ -399,7 +426,7 @@
     if (mem->gbm_bo)
        vkr_gbm_bo_destroy(mem->gbm_bo);
     if (mem->udmabuf_fd >= 0)
-@@ -562,6 +729,12 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+@@ -562,6 +756,12 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
  {
     TRACE_FUNC();
  
@@ -412,7 +439,7 @@
     /* a memory can only be exported once; we don't want two resources to point
      * to the same storage.
      */
-@@ -585,6 +758,36 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+@@ -585,6 +785,36 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
                                        : VIRGL_RENDERER_MAP_CACHE_WC;
     }
  

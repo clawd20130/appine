@@ -98,9 +98,14 @@ static AHardwareBuffer *ahb_new(const AHardwareBuffer_Desc *desc) {
 }
 
 static int failing_allocations, failing_imports;
+static uint32_t blob_memory_types;
 
 void fake_host_fail_allocations(int count) {
     failing_allocations = count;
+}
+
+void fake_host_blob_memory_types(uint32_t types) {
+    blob_memory_types = types;
 }
 
 void fake_host_fail_imports(int count) {
@@ -480,6 +485,17 @@ static VkDeviceSize ahb_size(const AHardwareBuffer *b) {
     return (VkDeviceSize)b->desc.stride * b->desc.height * 4 + 64;
 }
 
+// BLOBs can be host-visible; images only device-local or visible+coherent.
+static uint32_t ahb_memory_types(const AHardwareBuffer *b) {
+    if (b->desc.format == AHARDWAREBUFFER_FORMAT_BLOB)
+        return blob_memory_types ? blob_memory_types : 0x3f8;
+    return 0x0f7;
+}
+
+uint32_t fake_host_last_memory_type(void) {
+    return memories[memory_count].type;
+}
+
 VkResult VKAPI_CALL vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *alloc,
                                      VkDeviceMemory *out) {
     (void)d;
@@ -489,10 +505,19 @@ VkResult VKAPI_CALL vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *inf
     chain(info->pNext);
     if (memory_count + 1 >= MAX_MEMORY)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    for (const VkBaseInStructure *s = info->pNext; failing_imports > 0 && s; s = s->pNext) {
-        if (s->sType == VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID) {
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID)
+            continue;
+        const AHardwareBuffer *b = ((const VkImportAndroidHardwareBufferInfoANDROID *)s)->buffer;
+        if (failing_imports > 0) {
             failing_imports--;
-            HOST("  refuses ahb#%d (forced)\n", ((const VkImportAndroidHardwareBufferInfoANDROID *)s)->buffer->id);
+            HOST("  refuses ahb#%d (forced)\n", b->id);
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+        // VUID-VkMemoryAllocateInfo-memoryTypeIndex-02385
+        if (info->memoryTypeIndex >= 32 || !(ahb_memory_types(b) & (1u << info->memoryTypeIndex))) {
+            HOST("  refuses ahb#%d: type %u is not in its types 0x%x\n", b->id, info->memoryTypeIndex,
+                 ahb_memory_types(b));
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
     }
@@ -594,8 +619,7 @@ static VkResult VKAPI_CALL GetAndroidHardwareBufferPropertiesANDROID(VkDevice d,
     (void)d;
     HOST("vkGetAndroidHardwareBufferPropertiesANDROID ahb#%d\n", b->id);
     props->allocationSize = ahb_size(b);
-    // BLOBs can be host-visible; images only device-local or visible+coherent.
-    props->memoryTypeBits = b->desc.format == AHARDWAREBUFFER_FORMAT_BLOB ? 0x3f8 : 0x0f7;
+    props->memoryTypeBits = ahb_memory_types(b);
     for (VkBaseOutStructure *s = props->pNext; s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID)
             ((VkAndroidHardwareBufferFormatPropertiesANDROID *)s)->format = ahb_vk_format(b->desc.format);
