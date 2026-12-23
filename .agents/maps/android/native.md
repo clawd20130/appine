@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 3 confirmed bugs, 3 hardware/device residuals)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `AndroidAudioStream::pause` stops capture streams via `AAudioStream_requestStop` and `PermissionBridge` logs once on JNI failure)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: decoder dma-buf emulation over AHB, off unless `debug.appine.venus.dmabuf` is 1)
 
 ## Responsibilities
 
@@ -95,7 +95,7 @@ Browse opens a fresh `Store` per call (live kernels commit on open and suspend d
 
 ### Renderer binding and capability probe (`gpu.rs`, `GpuService.kt`, `hosts/android/gpu/`)
 
-- `Service::connect` creates a `SOCK_SEQPACKET | SOCK_CLOEXEC` pair (10 s timeouts on app end), passes worker fd to `GpuService.connect` (direct executor, `BIND_AUTO_CREATE | BIND_IMPORTANT`, 3 s wait on `false`, one-way `FIRST_CALL_TRANSACTION` via `AtomicReference.getAndSet(null)` to `"appine-venus"` -> `runWorker`), and issues `GPU_OPEN`.
+- `Service::connect` creates a `SOCK_SEQPACKET | SOCK_CLOEXEC` pair (10 s timeouts on app end), passes worker fd to `GpuService.connect` (direct executor, `BIND_AUTO_CREATE | BIND_IMPORTANT`, 3 s wait on `false`, one-way `FIRST_CALL_TRANSACTION` via `AtomicReference.getAndSet(null)` to `"appine-venus"` -> `runWorker`), and issues `GPU_OPEN` (`probe`, and `dmabuf`: `Service.dmabuf`, the dma-buf switch).
 - `worker.c` runs `appine_gpu_probe_forward` (`ANDROID_BLOB`), falling back to `appine_gpu_probe_reverse` (`CPU_EXPORT_BLOB` for Mali) on `probe.c`'s two-device non-dedicated AHB copy test (5 s fence wait). `gpu.rs` passes `mapper_route` (`Forward` or `Reverse`) to `appine_mapper_create` (verifying UUID and `coherent_types` pre-`vkCreateDevice`), keeps `reverse = None` in forward mode (`CpuExports` runs only in reverse mode), and reads `vkr_get_capset`.
 
 ### Commands, shared memory, fences and teardown (`gpu.rs`, `hosts/android/gpu/`)
@@ -103,6 +103,16 @@ Browse opens a fresh `Store` per call (live kernels commit on open and suspend d
 - Contexts open off-BKL (`VIRTGPU_CONTEXT_INIT`) with a service thread, seqpacket stream, context mutex, `SIGPIPE` blocked, and threaded virglrenderer callbacks. `GPU_SUBMIT` accepts up to 1 MiB in 16 KiB chunks (rings 0–63). `GPU_REVERSE_ALLOCATOR` (5 s timeouts, `"venus-allocate"` thread) allocates coherent pages by Venus memory ID.
 - `mapper.c` verifies `F_SEAL_SHRINK | F_SEAL_GROW` for `SHM` and passes gralloc handles over an auxiliary Unix stream socket with a 2 s `SO_RCVTIMEO` (`appine_gpu_map`); `android-blob.patch` exports page-rounded AHB blobs (`<= UINT32_MAX - page_size`); `android_blob.c` performs single-layer height-1 AHB checks; `gpu.rs` verifies a 4096-aligned `backing.base` and `size <= backing.size`. Reverse clears host-visible/coherent/cached flags on all types and assigns the CPU type's bits to the GPU import index.
 - `"venus-retire"` polls fence pipe writers indefinitely (`EINTR` retried), sending `GPU_RELEASE` under context lock on mapping drop. Context drop shuts command IPC immediately and queues `Deferred::Disconnect`; `venus-teardown.patch` finalizes `ring_monitor` before ring teardown and preserves `dev->object_mutex`.
+
+### dma-buf emulation over AHB (`dmabuf.{c,h}`, `dmabuf_ahb.{c,h}`, `dmabuf.patch`)
+
+- Off by default. `Native.start` reads `debug.appine.venus.dmabuf` once per machine start (`gpu::dmabuf_switch`, on only for `"1"`) and stores it in `Service.dmabuf`; every context's `GPU_OPEN` carries it in `gpu_request.dmabuf` and `worker.c` copies it to `vkr_context.appine_dmabuf`, so a change (`adb shell setprop debug.appine.venus.dmabuf 1`) takes effect after Appine restarts. The worker reads no properties.
+- `vkr_physical_device_init_extensions` sets `appine_dmabuf` when `vkr_context.appine_dmabuf == 1` and the host has `VK_ANDROID_external_memory_android_hardware_buffer` but neither `VK_EXT_external_memory_dma_buf` nor `VK_EXT_image_drm_format_modifier`, logs one `appine-venus` line with the received value and whether the host qualifies, then advertises those two (the guest also exposes `VK_KHR_external_memory_fd` once it sees dma-buf); `vkCreateDevice` drops them from the host's extension list again. Every other hook is keyed on `physical_dev->appine_dmabuf`, `image->appine_dmabuf`, `mem->appine_ahb` or `res->appine_ahb`, so with the switch off the decoder takes the same paths as without `dmabuf.patch`. Only `DRM_FORMAT_MOD_LINEAR` is offered, for six single-plane formats plus `R8G8B8A8_SRGB` and `B8G8R8A8_SRGB` on the UNORM AHB formats 1 and 5 (`appine_dmabuf_format`).
+- `dmabuf.c` is plain C over the Vulkan headers: before a host call it turns DMA_BUF handle types into AHB and `DRM_FORMAT_MODIFIER` tiling into `OPTIMAL` (removing the modifier structs), restores the guest's chain after it, and translates image, format and external-buffer properties back. An SRGB image's host image takes the UNORM format (VUID-VkMemoryAllocateInfo-pNext-02387) with `MUTABLE_FORMAT` and a `VkImageFormatListCreateInfo` of UNORM, SRGB and the guest's view formats (`srgb_views`, at most 64; a mutable guest image without a list keeps none); image format queries ask the host about that image. `dmabuf_ahb.c` holds the NDK and AHB calls.
+- `gpu/tests/run` (host `cc`; `android.yml` runs it) builds `dmabuf_test` against fake host functions, then builds the vkr sources twice against `decoder/fake_host.c` (an Adreno-like driver and fake AHBs): with the two base patches and with `dmabuf.patch` too. `decoder_test` drives both through the dispatch table like a guest; with `GPU_OPEN` `dmabuf` absent, 0 or 2 its output must equal the base build's, with 1 it must differ and pass its own checks (SRGB images, page-rounded export, blob flags, `vkr_context_import_android_resource`).
+- A modifier-list image gets a decoder-owned AHB in `vkCreateImage` (`appine_dmabuf_allocate_image`; usage always includes `GPU_SAMPLED_IMAGE | CPU_{READ,WRITE}_OFTEN`, plus framebuffer/data-buffer/cube/protected bits from the image's usage). Its memory requirements (dedicated, 4096 alignment, the AHB's `allocationSize` rounded up to 4096 because the kernel's `VIRTGPU_RESOURCE_CREATE_BLOB` refuses other sizes, its memory types minus host-visible ones while others remain), plane-0 `vkGetImageSubresourceLayout` (offset 0, `stride * bpp` pitch) and `vkGetImageDrmFormatModifierPropertiesEXT` (LINEAR) come from that AHB. An explicit-modifier image (import) has no AHB until memory is bound and answers from its plane layout; `vkGetDevice*` queries use a short-lived AHB.
+- `vkr_appine_dmabuf_allocate` (`vkAllocateMemory`): a dedicated allocation for such an image imports the image's AHB; an exportable DMA_BUF allocation of a buffer gets a page-rounded BLOB AHB; `VkImportMemoryResourceInfoMESA` naming a resource that carries an AHB imports that AHB, after `AHardwareBuffer_describe` matches it against the image (or BLOB). All three go through `VkImportAndroidHardwareBufferInfoANDROID` at the AHB's own `allocationSize` (the guest's may be that rounded up to 4096); the memory keeps one reference (`mem->appine_ahb`).
+- `vkr_device_memory_export_blob` exports such memory like a forward BLOB (`VIRGL_RESOURCE_FD_OPAQUE` socket plus `vulkan_info`), refusing `CROSS_DEVICE`, `MAPPABLE` on a non-coherent type and blobs larger than `allocation_size` rounded up to 4096; the new `vkr_resource` keeps its own reference (`res->appine_ahb`) for imports and `vkGetMemoryResourcePropertiesMESA`. `vkr_context_import_android_resource` adds such a resource for a dma-buf from another context: only a BLOB or a linear AHB in the format table (`appine_dmabuf_ahb_size` from `AHardwareBuffer_describe`, which also gives the resource size) whose size rounded up to 4096 covers the caller's; nothing calls it yet.
 
 ### In-process AAudio playback and capture (`audio.rs`)
 
@@ -138,11 +148,18 @@ Validates `http://` or `https://` URL `<= 8192` B (excluding `<= 0x20` and `0x7f
 - `bug::host_call` catches kernel panics (`APPINE_ON_BUG=kill`, or `!cfg!(debug_assertions)` — true in both APK builds); `guarded!` catches JNI panics (throwing `IOException` only on `throws env` calls without a pending exception, returning `-1`/`-9`/`0`/`false`/`null`/`Unit` otherwise). `"venus-allocate"` runs outside `guarded!`.
 - `strings`/`string_array`/`set_raw_object_slot` delete temporary local refs; `DisplayShared::with_listener` attaches under `GlobalRef` and clears exceptions; void methods like `writeFile` return silently if arg conversion fails without a pending Java exception.
 
+### dma-buf emulation
+
+- An AHB image is bound before its requirements or layout may be queried (VUID-VkImageMemoryRequirementsInfo2-image-01897, VUID-vkGetImageSubresourceLayout-image-09432) and needs a dedicated allocation, so the decoder answers those queries for emulated images itself and never forwards them; the host never sees `DRM_FORMAT_MODIFIER` tiling while `appine_dmabuf` is set.
+- The emulation is keyed on the switch and the host's extensions, not on the AHB route: a host with a native dma-buf extension (and either route) is left alone.
+- The host image behind a guest SRGB image is UNORM with SRGB views. Commands that take the image's own format rather than a view's (`vkCmdBlitImage`, `vkCmdClearColorImage`) therefore see UNORM and do no sRGB conversion; copies are unaffected.
+
 ## Confirmed bugs / technical debt
 
 - `browseSearch` clamps nonpositive limits to 0, but `browse::search` checks the limit after pushing a match (0 yields 1 row; `Documents` passes 200).
 - Socket timeouts do not bound fence retirement or driver idle; an unsignaled fence retains mappings and delays disconnect/unbind, and probe cleanup can outlive its client.
 - Void JNI methods (e.g. `writeFile`) return silently if arg conversion fails without a pending Java exception.
+- dma-buf emulation is decoder-only: the worker creates every `GPU_CREATE` blob with `MAPPABLE` only, so exports of device-local dma-buf memory fail, the machine mapper rejects non-BLOB AHBs, and no guest PRIME import calls `vkr_context_import_android_resource`. Guests see the extensions before those paths exist.
 
 ## Open questions
 
@@ -154,3 +171,4 @@ Validates `http://` or `https://` URL `<= 8192` B (excluding `<= 0x20` and `0x7f
 - Packaged browser client on Debian and 16 KiB-page Android; AAudio route-change reconnect, background playback, and Debian audio on 16 KiB-page hardware.
 - Microphone capture on hardware: `MicrophonePermission.granted()` JNI check across `pm grant`/revoke (incl. R8 release APK), stereo and non-48 kHz `VOICE_RECOGNITION` input, `LOW_LATENCY` input, capture delay accuracy, background silence, and route-change reconnect of input streams.
 - `AndroidDisplay` / `appine-gles` on Mali GPUs, physical 16 KiB-page devices, and physical-device scroll/fling feel.
+- dma-buf emulation on Adreno: that gralloc gives a linear layout for the image usages plus `CPU_*_OFTEN`, that `vkGetAndroidHardwareBufferPropertiesANDROID` reports the image's format (including HAL BGRA `5`) and a memory type the guest picks, that the driver accepts mutable UNORM AHB images with SRGB views, that an untrusted app can read `debug.appine.venus.dmabuf`, and that guest `vulkaninfo` lists the three extensions.

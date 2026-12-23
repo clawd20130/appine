@@ -21,7 +21,7 @@ struct GpuRoute {
 unsafe extern "C" {
     fn appine_gpu_capset(caps: *mut u8) -> usize;
     fn appine_venus_worker(fd: i32);
-    fn appine_gpu_open(fd: i32, probe: i32, route: *mut GpuRoute) -> i32;
+    fn appine_gpu_open(fd: i32, probe: i32, dmabuf: i32, route: *mut GpuRoute) -> i32;
     fn appine_gpu_reverse_allocator(fd: i32, route: *const GpuRoute) -> i32;
     fn appine_gpu_allocate_export(
         mapper: *mut c_void,
@@ -74,6 +74,8 @@ pub extern "system" fn Java_io_github_mthli_appine_GpuService_runWorker(
 struct Service {
     vm: JavaVM,
     class: GlobalRef,
+    /// The dma-buf emulation switch every context's GPU_OPEN carries.
+    dmabuf: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -149,7 +151,10 @@ impl Service {
             probe: None,
         };
         let mut route = GpuRoute::default();
-        match unsafe { appine_gpu_open(channel.fd.as_raw_fd(), i32::from(probe), &mut route) } {
+        let dmabuf = i32::from(self.dmabuf);
+        match unsafe {
+            appine_gpu_open(channel.fd.as_raw_fd(), i32::from(probe), dmabuf, &mut route)
+        } {
             0 if probe && route.uuid != [0; 16] && route.cpu_type < 32 => {
                 channel.probe = Some(ProbeRoute::Forward(route));
             }
@@ -196,11 +201,23 @@ struct AndroidRenderer {
     reverse: Option<GpuRoute>,
 }
 
-pub(super) fn renderer(env: &mut JNIEnv) -> Option<Arc<dyn Renderer>> {
+/// The decoder's dma-buf emulation switch (gpu/dmabuf.h), off unless
+/// `debug.appine.venus.dmabuf` is "1". Read once per machine start.
+pub(super) fn dmabuf_switch() -> bool {
+    let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: the name is NUL-terminated and value holds PROP_VALUE_MAX bytes.
+    let len = unsafe {
+        libc::__system_property_get(c"debug.appine.venus.dmabuf".as_ptr(), value.as_mut_ptr())
+    };
+    len == 1 && value[0] == b'1' as libc::c_char
+}
+
+pub(super) fn renderer(env: &mut JNIEnv, dmabuf: bool) -> Option<Arc<dyn Renderer>> {
     let class = env.find_class("io/github/mthli/appine/GpuService").ok()?;
     let service = Arc::new(Service {
         vm: env.get_java_vm().ok()?,
         class: env.new_global_ref(class).ok()?,
+        dmabuf,
     });
     // The probe runs in the private renderer process. The socket deadline also
     // bounds a driver stall during probe cleanup.

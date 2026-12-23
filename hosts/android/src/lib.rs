@@ -1129,8 +1129,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             // Guest crashes are reported in the kernel log, which the app's bug reports carry
             exception_trace: true,
         };
+        // Read once per machine start: every GPU context sees the same switch.
+        let dmabuf = gpu != 0 && gpu::dmabuf_switch();
         let renderer = if gpu != 0 {
-            gpu::renderer(&mut env)
+            gpu::renderer(&mut env, dmabuf)
         } else {
             None
         };

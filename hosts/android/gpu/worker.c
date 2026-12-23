@@ -143,6 +143,7 @@ static bool run(struct worker *w, struct render_socket *socket) {
                 return false;
             if (req.probe)
                 reply.error = probe_hardware(&reply);
+            w->ctx->appine_dmabuf = req.dmabuf;
             initialized = true;
             break;
         case GPU_REVERSE_ALLOCATOR: {

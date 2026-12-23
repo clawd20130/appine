@@ -12,6 +12,8 @@ For a short command that requires the hardware GPU, prefix the command with `app
 
 The tested workload uses ordinary storage buffers, a compute shader and a fence. Window presentation, OpenGL, OpenCL, external image sharing and PRIME fd exchange require additional interfaces.
 
+The decoder can emulate `VK_EXT_external_memory_dma_buf`, `VK_KHR_external_memory_fd` and `VK_EXT_image_drm_format_modifier` (linear images only) on Android Hardware Buffers for GPUs without native dma-buf support, such as Adreno. This experimental emulation is off by default. Run `adb shell setprop debug.appine.venus.dmabuf 1` to turn it on and `adb shell setprop debug.appine.venus.dmabuf 0` to turn it off. Appine reads the property once when it starts a machine, so the change takes effect after Appine restarts. The kernel and compositor parts that would use it for window presentation do not exist yet. [Decoder patch](../hosts/android/gpu/dmabuf.patch)
+
 ## How a submission reaches the phone
 
 1. When Vulkan GPU is enabled in Settings, the private Android `:venus` service tests Vulkan export, reimport, GPU copy, fence completion and CPU readback at machine startup. Appine registers `/dev/dri/renderD128` (226:128, mode 0666) and the platform device in sysfs when the probe and mapper initialization succeed. When the toggle is off (the default) or in the CLI, Appine starts without a renderer and skips the `:venus` probe. Both packaged libdrm versions inspect `/sys/dev/char/226:128/device/drm`, its sibling `subsystem` link and the device's `uevent`.

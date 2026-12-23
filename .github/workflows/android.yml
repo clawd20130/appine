@@ -122,6 +122,11 @@ jobs:
       - name: Fetch Venus decoder
         run: scripts/fetch-virglrenderer
 
+      # The decoder's dma-buf emulation keeps its Vulkan translation in plain C (gpu/dmabuf.c);
+      # these checks run it against fake host dispatch functions with the runner's compiler
+      - name: Venus dma-buf translation tests
+        run: hosts/android/gpu/tests/run
+
       # The NDK's clang also compiles the C engine here, so clang-specific warnings show up too
       - name: Clippy for Android
         env:

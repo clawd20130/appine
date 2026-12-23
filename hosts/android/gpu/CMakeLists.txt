@@ -15,7 +15,7 @@ list(REMOVE_ITEM venus_sources "${src}/venus/vkr_allocator.c")
 file(GLOB venus_headers CONFIGURE_DEPENDS "${src}/venus/vkr_*.h")
 list(SORT venus_sources)
 list(SORT venus_headers)
-set(patch_files android-blob.patch venus-teardown.patch)
+set(patch_files android-blob.patch venus-teardown.patch dmabuf.patch)
 set(patch_stamp_input "")
 foreach(source IN LISTS venus_sources venus_headers)
     file(SHA256 "${source}" digest)
@@ -79,7 +79,7 @@ set(mesa_sources bitscan hash_table os_file ralloc u_debug anon_file)
 list(TRANSFORM mesa_sources PREPEND "${src}/mesa/util/")
 list(TRANSFORM mesa_sources APPEND ".c")
 add_library(appine_venus STATIC ${venus_sources} ${mesa_sources} "${src}/virgl_util.c" android_os.c android_blob.c
-    worker.c client.c probe.c mapper.c "${VIRGL_ROOT}/server/render_socket.c" "${VIRGL_ROOT}/server/render_common.c")
+    dmabuf.c dmabuf_ahb.c worker.c client.c probe.c mapper.c "${VIRGL_ROOT}/server/render_socket.c" "${VIRGL_ROOT}/server/render_common.c")
 target_include_directories(appine_venus PUBLIC "${gen}" "${src}" "${src}/venus"
     "${src}/gallium/include" "${src}/gallium/auxiliary" "${src}/mesa" "${src}/mesa/compat"
     "${src}/mesa/pipe" "${src}/mesa/util" "${src}/drm/drm-uapi" "${CMAKE_CURRENT_SOURCE_DIR}" "${VIRGL_ROOT}/server")
