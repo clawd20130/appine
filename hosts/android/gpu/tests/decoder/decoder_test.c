@@ -271,6 +271,20 @@ static void free_memory(vkr_object_id id) {
     DISPATCH_VOID(vkFreeMemory, .device = device, .memory = memory_handle(id));
 }
 
+#ifdef APPINE_DMABUF_PATCH
+// vkFreeMemory as the guest encodes it, through the decoder, whose lookup of
+// an unknown memory is fatal to the context. True if the context survives.
+static bool decode_free_memory(vkr_object_id id) {
+    printf("== decoded vkFreeMemory id=%llu\n", (unsigned long long)id);
+    // Command type and flags, then the ids of the device (create_device's 3)
+    // and the memory, then a NULL pAllocator.
+    const uint32_t cmd[] = {VK_COMMAND_TYPE_vkFreeMemory_EXT, 0, 3, 0, (uint32_t)id, (uint32_t)(id >> 32), 0, 0};
+    const bool ok = vkr_context_submit_cmd(ctx, cmd, sizeof(cmd));
+    printf("ok=%d fatal=%d\n", ok, ctx->cs_fatal_error);
+    return ok && !ctx->cs_fatal_error;
+}
+#endif
+
 static const char *fd_type(enum virgl_resource_fd_type type) {
     switch (type) {
     case VIRGL_RESOURCE_FD_SHM: return "SHM";
@@ -513,6 +527,34 @@ static void dmabuf_scenarios(vkr_object_id *id) {
     EXPECT(import_android(533, 1080, 2400, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, 1088ull * 2400 * 4));
     EXPECT(!import_android(534, 1080, 2400, 0x23 /* Y8Cb8Cr8_420 */, 4096));
     EXPECT(!import_android(530, 4096, 1, AHARDWAREBUFFER_FORMAT_BLOB, 4096));
+
+    // Failed exports, sent as Mesa's Venus sends them (vn_device_memory_alloc_export):
+    // without asking for a reply, then the blob, whose failure the guest's
+    // vkAllocateMemory returns, then vkFreeMemory through the decoder. A phone
+    // (Adreno 829) lost its context to that vkFreeMemory ("failed to look up
+    // object 43 of type 8") when the memory had no object.
+    // A WSI swapchain image whose AHB the host refuses to import:
+    EXPECT(create_modifier_image(502, VK_FORMAT_B8G8R8A8_UNORM) == VK_SUCCESS);
+    const VkMemoryRequirements wsi = image_requirements(502);
+    const vkr_object_id refused = (*id)++;
+    fake_host_fail_imports(1);
+    EXPECT(!allocate_dedicated(refused, lowest_type(wsi.memoryTypeBits), wsi.size, DMA_BUF, 0, false, 502));
+    EXPECT(!export_blob(540, refused, wsi.size, VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
+    EXPECT(decode_free_memory(refused));
+    EXPECT(!vkr_context_get_object(ctx, refused));
+    // A buffer export whose BLOB AHB cannot be allocated:
+    const vkr_object_id no_blob = (*id)++;
+    fake_host_fail_allocations(1);
+    EXPECT(!allocate(no_blob, 4, 65536, DMA_BUF, 0, false));
+    EXPECT(!export_blob(541, no_blob, 65536, VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
+    EXPECT(decode_free_memory(no_blob));
+    // A failed import has no export step to report it, and no object, as upstream.
+    const vkr_object_id no_import = (*id)++;
+    fake_host_fail_imports(1);
+    EXPECT(!allocate(no_import, 4, 65536, 0, 530, true));
+    EXPECT(!vkr_context_get_object(ctx, no_import));
+    printf("== vkDestroyImage id=502\n");
+    DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(502));
 
     for (size_t i = 0; i < 2; i++) {
         printf("== vkDestroyImage id=%llu\n", (unsigned long long)(500 + i));

@@ -199,10 +199,58 @@
  #include "vkr_physical_device.h"
  
  static bool
-@@ -228,6 +230,99 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
+@@ -228,6 +230,146 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
  
  #endif /* ENABLE_GBM_ALLOCATION */
  
++/* Fails a guest dma-buf allocation (dmabuf.h) with ret and takes the
++ * reference to buffer, if any. Mesa's Venus sends vkAllocateMemory without
++ * asking for a reply (vn_device_memory_alloc_simple), so ret may never reach
++ * the guest. An export still gets its object, with no host memory: the guest
++ * then creates the memory's blob, which fails (vkr_device_memory_export_blob)
++ * and is what its vkAllocateMemory returns, and its vkFreeMemory finds the
++ * object. Any other failed allocation has no object, as upstream.
++ */
++static bool
++vkr_appine_dmabuf_fail(struct vkr_context *ctx,
++                       struct vkr_device *dev,
++                       struct vn_command_vkAllocateMemory *args,
++                       bool export,
++                       struct AHardwareBuffer *buffer,
++                       VkResult ret,
++                       const char *step)
++{
++   const VkMemoryAllocateInfo *alloc_info = args->pAllocateInfo;
++   struct appine_ahb_desc desc = { 0 };
++   VkDeviceSize ahb_size = 0;
++   uint32_t ahb_types = 0;
++   if (buffer) {
++      appine_ahb_describe(buffer, &desc);
++      appine_ahb_memory_properties(dev->base.handle.device, buffer, &ahb_size, &ahb_types);
++      appine_ahb_release(buffer);
++   }
++   vkr_log("appine dma-buf: memory %" PRIu64 " (%s) failed at %s with %d: size %" PRIu64
++           " type %u; AHB %ux%u format 0x%x stride %u size %" PRIu64 " types 0x%x",
++           vkr_cs_handle_load_id((const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY),
++           export ? "export" : "no export", step, ret, alloc_info->allocationSize,
++           alloc_info->memoryTypeIndex, desc.width, desc.height, desc.format, desc.stride, ahb_size,
++           ahb_types);
++   args->ret = ret;
++
++   struct vkr_device_memory *mem =
++      export ? vkr_context_alloc_object(ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY,
++                                        args->pMemory)
++             : NULL;
++   if (mem) {
++      mem->device = dev;
++      mem->appine_error = ret;
++      mem->udmabuf_fd = -1;
++      mem->memory_type_index = alloc_info->memoryTypeIndex;
++      vkr_device_add_object(ctx, dev, &mem->base);
++   }
++   return true;
++}
++
 +/* Allocates or imports guest dma-buf memory as an AHB this decoder owns
 + * (dmabuf.h). Returns false for other allocations.
 + */
@@ -221,21 +269,23 @@
 +      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
 +   struct vkr_image *image = dedicated ? vkr_image_from_handle(dedicated->image) : NULL;
 +   struct appine_dmabuf_image *img = image ? image->appine_dmabuf : NULL;
++   const bool export =
++      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) != NULL;
 +
 +   struct AHardwareBuffer *buffer = NULL;
 +   switch (appine_dmabuf_classify(alloc_info, res && res->appine_ahb, image != NULL, img)) {
 +   case APPINE_DMABUF_NONE:
 +      return false;
 +   case APPINE_DMABUF_INVALID:
-+      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-+      return true;
++      return vkr_appine_dmabuf_fail(ctx, dev, args, export, NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                                    "dma-buf memory for an image without a modifier");
 +   case APPINE_DMABUF_IMAGE:
 +      /* An explicit-modifier image only imports. */
 +      buffer = img->ahb;
-+      if (!buffer) {
-+         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-+         return true;
-+      }
++      if (!buffer)
++         return vkr_appine_dmabuf_fail(ctx, dev, args, export, NULL,
++                                       VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                                       "explicit-modifier image without an import");
 +      appine_ahb_acquire(buffer);
 +      break;
 +   case APPINE_DMABUF_IMPORT:
@@ -245,10 +295,9 @@
 +   case APPINE_DMABUF_BUFFER: {
 +      const uint64_t page = getpagesize();
 +      if (alloc_info->allocationSize > UINT32_MAX - page ||
-+          !(buffer = appine_dmabuf_allocate_buffer(align64(alloc_info->allocationSize, page)))) {
-+         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-+         return true;
-+      }
++          !(buffer = appine_dmabuf_allocate_buffer(align64(alloc_info->allocationSize, page))))
++         return vkr_appine_dmabuf_fail(ctx, dev, args, export, NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                                       "BLOB allocation");
 +      break;
 +   }
 +   }
@@ -256,11 +305,9 @@
 +   /* VUID-VkMemoryAllocateInfo-pNext-02384, 02387 and 02388 */
 +   struct appine_ahb_desc desc;
 +   appine_ahb_describe(buffer, &desc);
-+   if (img ? !appine_dmabuf_matches(img, &desc) : desc.format != APPINE_AHB_BLOB) {
-+      appine_ahb_release(buffer);
-+      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-+      return true;
-+   }
++   if (img ? !appine_dmabuf_matches(img, &desc) : desc.format != APPINE_AHB_BLOB)
++      return vkr_appine_dmabuf_fail(ctx, dev, args, export, buffer,
++                                    VK_ERROR_INVALID_EXTERNAL_HANDLE, "AHB check");
 +
 +   struct vkr_device_memory *mem =
 +      vkr_context_alloc_object(ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY, args->pMemory);
@@ -272,13 +319,13 @@
 +   appine_dmabuf_strip_allocate_info(alloc_info);
 +   vn_replace_vkAllocateMemory_args_handle(args);
 +   VkDeviceSize size;
-+   args->ret = appine_dmabuf_import(dev->base.handle.device, buffer, index, alloc_info,
-+                                    &mem->base.handle.device_memory, &size);
-+   if (args->ret != VK_SUCCESS) {
-+      appine_ahb_release(buffer);
++   const VkResult ret = appine_dmabuf_import(dev->base.handle.device, buffer, index, alloc_info,
++                                             &mem->base.handle.device_memory, &size);
++   if (ret != VK_SUCCESS) {
 +      free(mem);
-+      return true;
++      return vkr_appine_dmabuf_fail(ctx, dev, args, export, buffer, ret, "AHB import");
 +   }
++   args->ret = VK_SUCCESS;
 +   if (img && img->ahb != buffer) {
 +      /* The bound AHB answers vkGetImageSubresourceLayout from now on. */
 +      appine_ahb_acquire(buffer);
@@ -299,7 +346,7 @@
  static void
  vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkAllocateMemory *args)
-@@ -243,6 +338,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -243,6 +385,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
        args->ret = VK_ERROR_UNKNOWN;
        return;
     }
@@ -308,7 +355,21 @@
  
     /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
     VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
-@@ -496,6 +593,20 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+@@ -447,6 +591,13 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+                           struct vn_command_vkFreeMemory *args)
+ {
+    TRACE_FUNC();
++   /* A failed guest dma-buf export has no host memory (vkr_appine_dmabuf_fail). */
++   struct vkr_device_memory *failed = (struct vkr_device_memory *)(uintptr_t)args->memory;
++   if (failed && failed->appine_error != VK_SUCCESS) {
++      vkr_device_remove_object(dispatch->data, failed->device, &failed->base);
++      return;
++   }
++
+    struct vkr_device_memory *mem = vkr_device_memory_from_handle(args->memory);
+    if (!mem)
+       return;
+@@ -496,6 +647,20 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
        return;
     }
  
@@ -329,7 +390,7 @@
     if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
        args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
        return;
-@@ -548,6 +659,8 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
+@@ -548,6 +713,8 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
  {
     if (mem->appine_allocator)
        appine_release_blob(mem->appine_allocator, mem->base.id);
@@ -338,7 +399,20 @@
     if (mem->gbm_bo)
        vkr_gbm_bo_destroy(mem->gbm_bo);
     if (mem->udmabuf_fd >= 0)
-@@ -585,6 +698,36 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+@@ -562,6 +729,12 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+ {
+    TRACE_FUNC();
+ 
++   if (mem->appine_error != VK_SUCCESS) {
++      vkr_log("appine dma-buf: memory %" PRIu64 " has no blob: its allocation failed with %d",
++              mem->base.id, mem->appine_error);
++      return false;
++   }
++
+    /* a memory can only be exported once; we don't want two resources to point
+     * to the same storage.
+     */
+@@ -585,6 +758,36 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
                                        : VIRGL_RENDERER_MAP_CACHE_WC;
     }
  
@@ -377,12 +451,14 @@
            (blob_flags & (VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE | VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
 --- a/vkr_device_memory.h
 +++ b/vkr_device_memory.h
-@@ -17,6 +17,8 @@ struct vkr_device_memory {
+@@ -17,6 +17,10 @@ struct vkr_device_memory {
  
     bool android_blob;
     struct appine_allocator *appine_allocator;
 +   /* The AHB behind a guest dma-buf allocation (dmabuf.h). */
 +   struct AHardwareBuffer *appine_ahb;
++   /* Set for a failed guest dma-buf export: no host memory (VK_NULL_HANDLE), no blob. */
++   VkResult appine_error;
     bool might_export;
  
     uint32_t property_flags;

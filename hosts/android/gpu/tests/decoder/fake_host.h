@@ -5,6 +5,10 @@
 #include "venus-protocol/vulkan_core.h"
 
 int fake_host_live_ahbs(void);
+// The next count AHardwareBuffer_allocate calls fail, or the next count AHB
+// imports (vkAllocateMemory with VkImportAndroidHardwareBufferInfoANDROID).
+void fake_host_fail_allocations(int count);
+void fake_host_fail_imports(int count);
 
 // The last vkCreateImage the host saw.
 struct fake_host_image {
