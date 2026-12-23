@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/build.md` for the paired decision history (pre-split decisions D2–D7, D10, D12–D14, D20–D22, D24–D26 and D28 stay in `.agents/decisions/android/native.md`).
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 2 refuted counts corrected, 1 device-test residual)
+>
+> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: the Venus patch list and `dmabuf{,_ahb}.c`)
 
 ## Responsibilities
 
@@ -31,7 +33,7 @@ Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libgh
 
 ### Native build (`hosts/android/build.rs`, `gpu/CMakeLists.txt`)
 
-- **Venus (`build_venus`)**: uses NDK's CMake 3.22.1/Ninja (`arm64-v8a`, `ANDROID_PLATFORM=30`, `Release`). `.appine-cmake-stamp` (`ANDROID_NDK_HOME`) + mtime checks gate configure (`CMakeLists.txt`, `*.patch`, `build.rs`, `vkr_renderer.c`) and `cmake --build` (`gpu/` files, `build.ninja`). `CMakeLists.txt` uses SHA-256 `.patch-stamp` over `vkr_*.{c,h}`, patches, and `vkr_device_object.{py,json}`, compiles `-Oz -flto=full -fvisibility=hidden`, and links `static=appine_venus`, `vulkan`, `EGL`, `GLESv3`, `android`, `aaudio`, `log`, `dl`, `m`.
+- **Venus (`build_venus`)**: uses NDK's CMake 3.22.1/Ninja (`arm64-v8a`, `ANDROID_PLATFORM=30`, `Release`). `.appine-cmake-stamp` (`ANDROID_NDK_HOME`) + mtime checks gate configure (`CMakeLists.txt`, `*.patch`, `build.rs`, `vkr_renderer.c`) and `cmake --build` (`gpu/` files, `build.ninja`). `CMakeLists.txt` applies `android-blob.patch`, `venus-teardown.patch` and `dmabuf.patch` in order to copies of `vkr_*.{c,h}`, uses SHA-256 `.patch-stamp` over `vkr_*.{c,h}`, patches, and `vkr_device_object.{py,json}`, adds `android_blob.c`, `dmabuf.c`, `dmabuf_ahb.c`, `worker.c`, `client.c`, `probe.c` and `mapper.c`, compiles `-Oz -flto=full -fvisibility=hidden`, and links `static=appine_venus`, `vulkan`, `EGL`, `GLESv3`, `android`, `aaudio`, `log`, `dl`, `m`.
 - **`libghostty-vt` & `vt.c`**: requires `target/ghostty/libghostty-vt-1.1.0` (or `APPINE_GHOSTTY_SRC`) + `<src>-deps`. `.appine-zig-stamp` + mtime checks gate `$ZIG build -Demit-lib-vt -Dcpu=baseline -Doptimize=ReleaseFast -Dtarget=aarch64-linux-android --system <deps>` with `ZIG_GLOBAL_CACHE_DIR=<src>/.zig-global-cache` and unset `GIT_DIR`/`GIT_WORK_TREE` + `GIT_CEILING_DIRECTORIES`. Compiles `src/vt.c` (`-std=c11`, Wuffs hash from `pkg/wuffs/build.zig.zon`, checking `wuffs-v0.4.c`) and links `static=ghostty-vt`.
 
 ### Packaging, manifest, notices and source releases

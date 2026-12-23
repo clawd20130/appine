@@ -62,9 +62,10 @@ broken:
     return EIO;
 }
 
-int appine_gpu_open(int fd, int probe, struct gpu_route *route) {
+int appine_gpu_open(int fd, int probe, int dmabuf, struct gpu_route *route) {
     struct gpu_reply reply;
-    int error = request(fd, &(struct gpu_request){.op = GPU_OPEN, .probe = probe != 0}, NULL, &reply, NULL);
+    struct gpu_request req = {.op = GPU_OPEN, .probe = probe != 0, .dmabuf = dmabuf != 0};
+    int error = request(fd, &req, NULL, &reply, NULL);
     if (error)
         return -1;
     *route = reply.route;

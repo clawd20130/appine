@@ -17,6 +17,9 @@ struct gpu_request {
     uint64_t size;
     uint32_t ring;
     uint32_t fence;
+    // GPU_OPEN: the dma-buf emulation switch (dmabuf.h), 1 = on. The machine
+    // reads debug.appine.venus.dmabuf once at start.
+    uint32_t dmabuf;
     struct gpu_route route;
 };
 struct gpu_reply {

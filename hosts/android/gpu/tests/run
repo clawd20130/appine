@@ -1,0 +1,117 @@
+#!/bin/sh
+# Builds and runs the decoder's dma-buf checks with the host C compiler:
+# 1. dmabuf_test checks the translation in dmabuf.c against fake host functions.
+# 2. decoder/decoder_test drives the Venus decoder against a fake Adreno-like
+#    host (decoder/fake_host.c). It is built twice, with master's patches
+#    (android-blob.patch, venus-teardown.patch) and with dmabuf.patch too. With
+#    the dma-buf switch off (GPU_OPEN's dmabuf absent, 0 or 2) both builds must
+#    print the same; with it on (1) the output must differ and the emulation's
+#    own checks must pass.
+# Usage: hosts/android/gpu/tests/run [<virglrenderer source>]
+# CC and CFLAGS override the compiler and flags (for example
+# CFLAGS='-O1 -g -fsanitize=address,undefined'). KEEP=1 keeps the outputs.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+gpu=$(dirname -- "$here")
+virgl=${1:-"$gpu/../../../target/virglrenderer/virglrenderer-1.3.0"}
+src=$virgl/src
+if [ ! -f "$src/venus/vkr_renderer.c" ]; then
+    echo "no virglrenderer source at $virgl: run scripts/fetch-virglrenderer" >&2
+    exit 1
+fi
+cc=${CC:-cc}
+cflags=${CFLAGS:--O1 -g}
+out=$(mktemp -d "${TMPDIR:-/tmp}/appine-dmabuf.XXXXXX")
+if [ "${KEEP:-}" = 1 ]; then
+    echo "outputs in $out"
+else
+    trap 'rm -rf "$out"' EXIT
+fi
+
+# shellcheck disable=SC2086 # cflags holds several flags
+$cc -std=c11 -Wall -Wextra -Werror $cflags -I"$gpu" -I"$src/venus" \
+    -o "$out/dmabuf_test" "$here/dmabuf_test.c" "$gpu/dmabuf.c"
+"$out/dmabuf_test"
+
+# The CMakeLists.txt build, for the host: config.h without the Vulkan loader
+# (fake_host.c provides vkGetInstanceProcAddr) or the Android architecture.
+# Usage: build <name> <with dmabuf.c: yes|no> <patch>...
+build() {
+    name=$1
+    dmabuf=$2
+    shift 2
+    gen=$out/$name
+    mkdir -p "$gen"
+    for f in "$src"/venus/vkr_*.c "$src"/venus/vkr_*.h; do
+        cp "$f" "$gen/"
+    done
+    rm "$gen/vkr_allocator.c"
+    for patch in "$@"; do
+        (cd "$gen" && patch -s -p1 -i "$gpu/$patch")
+    done
+    python3 "$src/venus/vkr_device_object.py" -o "$gen" "$src/venus/vkr_device_object.json"
+    sed -e 's/@VIRGL_MAJOR_VERSION@/1/;s/@VIRGL_MINOR_VERSION@/3/;s/@VIRGL_MICRO_VERSION@/0/' \
+        "$src/virgl-version.h.meson" >"$gen/virgl-version.h"
+    {
+        grep -E '^#mesondefine HAVE_(__BUILTIN|FUNC_ATTRIBUTE)_' "$virgl/config.h.meson" |
+            sed 's/#mesondefine /#define /;s/$/ 1/'
+        for macro in HAVE_MEMFD_CREATE HAVE_STRTOK_R HAVE_TIMESPEC_GET HAVE_SYS_UIO_H HAVE_PTHREAD \
+            ENABLE_RENDER_SERVER_WORKER_THREAD ENABLE_VENUS HAVE_EVENTFD_H HAVE_DMABUF_H HAVE_DLFCN_H \
+            UTIL_ARCH_LITTLE_ENDIAN; do
+            echo "#define $macro 1"
+        done
+        echo "#define UTIL_ARCH_BIG_ENDIAN 0"
+    } >"$gen/config.h"
+    sources="$gen/vkr_*.c $src/mesa/util/bitscan.c $src/mesa/util/hash_table.c $src/mesa/util/os_file.c"
+    sources="$sources $src/mesa/util/ralloc.c $src/mesa/util/u_debug.c $src/mesa/util/anon_file.c"
+    sources="$sources $src/virgl_util.c $gpu/android_blob.c"
+    defines=
+    if [ "$dmabuf" = yes ]; then
+        sources="$sources $gpu/dmabuf.c $gpu/dmabuf_ahb.c"
+        defines=-DAPPINE_DMABUF_PATCH
+    fi
+    flags="-std=gnu11 $cflags $defines -D_GNU_SOURCE -include $gen/config.h -I$here/decoder/include -I$gen"
+    flags="$flags -I$src -I$src/venus -I$src/gallium/include -I$src/gallium/auxiliary -I$src/mesa"
+    flags="$flags -I$src/mesa/compat -I$src/mesa/pipe -I$src/mesa/util -I$src/drm/drm-uapi -I$gpu"
+    # Only the test's own sources must build without warnings.
+    # shellcheck disable=SC2086 # flags and sources hold several words
+    for f in fake_host decoder_test; do
+        $cc $flags -Wall -Wextra -Werror -c -o "$gen/$f.o" "$here/decoder/$f.c"
+    done
+    # shellcheck disable=SC2086
+    $cc $flags -w -o "$gen/decoder_test" $sources "$gen/fake_host.o" "$gen/decoder_test.o" -lpthread -lm
+}
+build master no android-blob.patch venus-teardown.patch
+build dmabuf yes android-blob.patch venus-teardown.patch dmabuf.patch
+
+# Usage: decode <output name> <build> [<GPU_OPEN dmabuf>]
+decode() {
+    name=$1
+    build=$2
+    shift 2
+    if ! "$out/$build/decoder_test" "$@" >"$out/$name.txt" 2>"$out/$name.log" ||
+        ! grep -q '^== live AHBs at exit: 0$' "$out/$name.txt" ||
+        grep -q 'CHECK FAILED' "$out/$name.txt"; then
+        echo "decoder_test ($name) failed:" >&2
+        grep 'CHECK FAILED' "$out/$name.txt" >&2 || true
+        tail -n 20 "$out/$name.txt" "$out/$name.log" >&2
+        exit 1
+    fi
+}
+decode master master
+for mode in absent 0 2 1; do
+    decode "dmabuf=$mode" dmabuf "$mode"
+    grep -h 'appine dma-buf emulation' "$out/dmabuf=$mode.log"
+done
+for mode in absent 0 2; do
+    if ! diff -u "$out/master.txt" "$out/dmabuf=$mode.txt"; then
+        echo "decoder_test: with GPU_OPEN dmabuf=$mode the decoder differs from master" >&2
+        exit 1
+    fi
+done
+echo "decoder_test: switch off (dmabuf absent, 0, 2) matches master ($(wc -l <"$out/master.txt") lines)"
+if diff -u "$out/master.txt" "$out/dmabuf=1.txt" >"$out/on.diff"; then
+    echo "decoder_test: with the switch on the decoder still matches master" >&2
+    exit 1
+fi
+echo "decoder_test: switch on differs from master in $(grep -c '^[-+][^-+]' "$out/on.diff") lines, checks passed"
