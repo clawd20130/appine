@@ -10,6 +10,8 @@
 //! - Fractional Scale v1: `wp_fractional_scale_manager_v1`, `wp_fractional_scale_v1`
 //! - Data Device v3: `wl_data_device_manager`, `wl_data_device`, `wl_data_source`, `wl_data_offer`
 //! - Text Input v3: `zwp_text_input_manager_v3`, `zwp_text_input_v3`
+//! - Linux DMA-BUF v4, only with the GPU's dma-buf switch on ([`DMABUF_GLOBAL`]):
+//!   `zwp_linux_dmabuf_v1`, `zwp_linux_buffer_params_v1`, `zwp_linux_dmabuf_feedback_v1`
 
 /// Reserved object ID of `wl_display`.
 pub const WL_DISPLAY_ID: u32 = 1;
@@ -34,6 +36,8 @@ pub enum GlobalName {
     FractionalScaleManager = 9,
     DataDeviceManager = 10,
     TextInputManagerV3 = 11,
+    /// [`DMABUF_GLOBAL`], never in [`GLOBALS`].
+    LinuxDmabuf = 12,
 }
 
 /// Metadata for each advertised global.
@@ -100,6 +104,14 @@ pub const GLOBALS: &[GlobalDef] = &[
         version: 1,
     },
 ];
+
+/// Advertised after [`GLOBALS`] only by a compositor made with a dma-buf platform
+/// (`Compositor::new_with_dmabuf`): with the GPU's dma-buf switch off, no client sees it.
+pub const DMABUF_GLOBAL: GlobalDef = GlobalDef {
+    name: GlobalName::LinuxDmabuf,
+    interface: "zwp_linux_dmabuf_v1",
+    version: 4,
+};
 
 // ---- wl_display ----
 pub mod wl_display {
@@ -536,4 +548,49 @@ pub mod zwp_text_input_v3 {
     pub const EVT_COMMIT_STRING: u16 = 3;
     pub const EVT_DELETE_SURROUNDING_TEXT: u16 = 4;
     pub const EVT_DONE: u16 = 5;
+}
+
+// ---- zwp_linux_dmabuf_v1 / zwp_linux_buffer_params_v1 / zwp_linux_dmabuf_feedback_v1 ----
+pub mod zwp_linux_dmabuf_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_CREATE_PARAMS: u16 = 1;
+    pub const REQ_GET_DEFAULT_FEEDBACK: u16 = 2;
+    pub const REQ_GET_SURFACE_FEEDBACK: u16 = 3;
+
+    pub const EVT_FORMAT: u16 = 0;
+    pub const EVT_MODIFIER: u16 = 1;
+
+    pub const MODIFIER_SINCE_VERSION: u32 = 3;
+    pub const FEEDBACK_SINCE_VERSION: u32 = 4;
+}
+
+pub mod zwp_linux_buffer_params_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_ADD: u16 = 1;
+    pub const REQ_CREATE: u16 = 2;
+    pub const REQ_CREATE_IMMED: u16 = 3;
+
+    pub const EVT_CREATED: u16 = 0;
+    pub const EVT_FAILED: u16 = 1;
+
+    pub const ERR_ALREADY_USED: u32 = 0;
+    pub const ERR_PLANE_IDX: u32 = 1;
+    pub const ERR_PLANE_SET: u32 = 2;
+    pub const ERR_INCOMPLETE: u32 = 3;
+    pub const ERR_INVALID_FORMAT: u32 = 4;
+    pub const ERR_INVALID_DIMENSIONS: u32 = 5;
+    pub const ERR_OUT_OF_BOUNDS: u32 = 6;
+    pub const ERR_INVALID_WL_BUFFER: u32 = 7;
+}
+
+pub mod zwp_linux_dmabuf_feedback_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+
+    pub const EVT_DONE: u16 = 0;
+    pub const EVT_FORMAT_TABLE: u16 = 1;
+    pub const EVT_MAIN_DEVICE: u16 = 2;
+    pub const EVT_TRANCHE_DONE: u16 = 3;
+    pub const EVT_TRANCHE_TARGET_DEVICE: u16 = 4;
+    pub const EVT_TRANCHE_FORMATS: u16 = 5;
+    pub const EVT_TRANCHE_FLAGS: u16 = 6;
 }

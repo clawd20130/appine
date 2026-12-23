@@ -391,10 +391,9 @@ impl SceneSnapshot {
 
         for &idx in &plan.layer_indices {
             let layer = &self.layers[idx];
-            let shm = layer.buffer.as_shm();
-            let src_rgba = shm.read_full_rgba()?;
-            let buf_w = shm.width();
-            let buf_h = shm.height();
+            let src_rgba = layer.buffer.read_full_rgba()?;
+            let buf_w = layer.buffer.width();
+            let buf_h = layer.buffer.height();
             let src_rect = layer
                 .src_rect
                 .unwrap_or_else(|| FRect::new(0.0, 0.0, buf_w as f64, buf_h as f64));

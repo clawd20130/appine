@@ -6,6 +6,7 @@
 //!
 //! XKB evdev keycodes equal `linux_evdev_scancode + 8`.
 
+use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use appine_kernel::errno::Errno;
@@ -352,8 +353,17 @@ xkb_symbols "pc+us+inet(evdev)" {
 /// Creates a fresh read-only sealed `memfd` containing `EVDEV_US_KEYMAP` plus a trailing NUL byte,
 /// rewound to offset 0, returning `(fd, size_including_nul)`.
 pub fn create_keymap_memfd() -> Result<(OwnedFd, u32), Errno> {
+    let mut payload = Vec::with_capacity(EVDEV_US_KEYMAP.len() + 1);
+    payload.extend_from_slice(EVDEV_US_KEYMAP.as_bytes());
+    payload.push(0);
+    let owned = sealed_memfd(c"appine-xkb-keymap", &payload)?;
+    Ok((owned, payload.len() as u32))
+}
+
+/// Creates a `memfd` named `name` holding `payload`, rewound to offset 0 and sealed against
+/// writes and resizing where the host allows sealing.
+pub(crate) fn sealed_memfd(name: &CStr, payload: &[u8]) -> Result<OwnedFd, Errno> {
     const MFD_NOEXEC_SEAL: u32 = 0x0008;
-    let name = c"appine-xkb-keymap";
 
     let (raw_fd, can_seal) = unsafe {
         let fd = libc::memfd_create(
@@ -391,10 +401,6 @@ pub fn create_keymap_memfd() -> Result<(OwnedFd, u32), Errno> {
 
     // SAFETY: `raw_fd` was just created by `memfd_create` and has no other owner.
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let mut payload = Vec::with_capacity(EVDEV_US_KEYMAP.len() + 1);
-    payload.extend_from_slice(EVDEV_US_KEYMAP.as_bytes());
-    payload.push(0);
-
     let mut written = 0;
     while written < payload.len() {
         let n = appine_hal::write(owned.as_raw_fd(), &payload[written..]).map_err(Errno)?;
@@ -408,7 +414,7 @@ pub fn create_keymap_memfd() -> Result<(OwnedFd, u32), Errno> {
         let _ = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_ADD_SEALS, seals) };
     }
 
-    Ok((owned, payload.len() as u32))
+    Ok(owned)
 }
 
 // ---- XKB modifier bits matching EVDEV_US_KEYMAP ----

@@ -7,13 +7,13 @@ use std::sync::{Arc, RwLock};
 use appine_kernel::display::HostFd;
 
 use crate::protocol::{
-    GLOBALS, GlobalName, WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_display,
-    wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+    DMABUF_GLOBAL, GLOBALS, GlobalName, WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor,
+    wl_display, wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport,
     wp_viewporter, xdg_surface,
 };
 use crate::scene::{FRect, Rect};
-use crate::shm::{BufferReleaseToken, ShmBuffer, ShmError, ShmPool};
+use crate::shm::{BufferReleaseToken, ShmBuffer, ShmError, ShmPool, SurfaceBuffer};
 use crate::wire::{Fixed, WireEncoder};
 
 use super::commit::{
@@ -52,13 +52,15 @@ impl CompositorState {
                 Ok(())
             }
             wl_display::REQ_GET_REGISTRY => {
+                let dmabuf = self.dmabuf.is_some();
                 let client = self.client_mut(client_id);
                 let mut msg = Msg::new(WL_DISPLAY_ID, payload, &mut client.rx_fds);
                 let reg_id = msg.new_id()?;
                 msg.finish()?;
 
                 if client.alloc_object(reg_id, ObjectKind::Registry) {
-                    for g in GLOBALS {
+                    let extra = dmabuf.then_some(&DMABUF_GLOBAL);
+                    for g in GLOBALS.iter().chain(extra) {
                         let mut ev = WireEncoder::new(reg_id, wl_registry::EVT_GLOBAL);
                         ev.u32(g.name as u32).string(g.interface).u32(g.version);
                         client.send(ev);
@@ -85,13 +87,14 @@ impl CompositorState {
             return Err(ProtoError::unknown_opcode(object_id, "wl_registry", opcode));
         }
         let output_cfg = self.output;
+        let extra = self.dmabuf.is_some().then_some(&DMABUF_GLOBAL);
         let client = self.client_mut(client_id);
         let mut msg = Msg::new(object_id, payload, &mut client.rx_fds);
         let (name, interface, version, new_id) =
             (msg.u32()?, msg.string()?, msg.u32()?, msg.new_id()?);
         msg.finish()?;
 
-        let Some(def) = GLOBALS.iter().find(|g| g.name as u32 == name) else {
+        let Some(def) = GLOBALS.iter().chain(extra).find(|g| g.name as u32 == name) else {
             return Err(ProtoError::new(
                 WL_DISPLAY_ID,
                 wl_display::ERR_INVALID_OBJECT,
@@ -121,6 +124,7 @@ impl CompositorState {
             GlobalName::FractionalScaleManager => ObjectKind::FractionalScaleManager,
             GlobalName::DataDeviceManager => ObjectKind::DataDeviceManager,
             GlobalName::TextInputManagerV3 => ObjectKind::TextInputManagerV3,
+            GlobalName::LinuxDmabuf => ObjectKind::LinuxDmabuf { version },
         };
         if !client.alloc_object(new_id, kind) {
             return Ok(());
@@ -148,6 +152,7 @@ impl CompositorState {
                     client.send(name_ev);
                 }
             }
+            GlobalName::LinuxDmabuf => client.send_dmabuf_formats(new_id, version),
             _ => {}
         }
         Ok(())
@@ -280,7 +285,7 @@ impl CompositorState {
                             .buffers
                             .get(&buf_id)
                             .ok_or_else(|| ProtoError::invalid_object("wl_buffer", buf_id))?;
-                        Some(Arc::new(b.clone_for_attach()))
+                        Some(b.clone_for_attach())
                     };
                 let replaced = client.surfaces.get_mut(&surface_id).and_then(|surf| {
                     let prev = surf.pending.buffer.replace(buf);
@@ -723,7 +728,7 @@ impl CompositorState {
                     .ok_or_else(|| ProtoError::invalid_object("wl_shm_pool", pool_id))?;
                 let token = BufferReleaseToken::new(client_id, buf_id);
                 let buf = match ShmBuffer::new(pool, offset, width, height, stride, format, token) {
-                    Ok(b) => Arc::new(b),
+                    Ok(b) => SurfaceBuffer::Shm(Arc::new(b)),
                     Err(ShmError::InvalidFormat(f)) => {
                         return Err(ProtoError::new(
                             pool_id,
@@ -789,7 +794,7 @@ impl CompositorState {
         }
         let client = self.client_mut(client_id);
         Msg::new(buf_id, payload, &mut client.rx_fds).finish()?;
-        // Committed `Arc<ShmBuffer>` stays valid until replaced; removing from `client.buffers`
+        // A committed buffer stays valid until replaced; removing from `client.buffers`
         // prevents new attaches and suppresses future `wl_buffer.release` on this destroyed ID.
         client.buffers.remove(&buf_id);
         client.destroy_object(buf_id);

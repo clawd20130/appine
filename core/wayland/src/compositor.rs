@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
 
+use crate::dmabuf::DmabufPlatform;
 use crate::scene::{DisplaySink, OutputConfig, SceneSnapshot, WindowSummary};
 use crate::state::data_device::{
     block_sigpipe_on_thread, finish_write_clipboard_pipe, read_guest_clipboard_pipe,
@@ -125,6 +126,16 @@ impl Compositor {
     /// Creates a compositor with the given virtual output configuration and host [`DisplaySink`],
     /// spawning the off-BKL `appine-wayland` worker thread.
     pub fn new(output: OutputConfig, sink: Arc<dyn DisplaySink>) -> Arc<Self> {
+        Self::new_with_dmabuf(output, sink, None)
+    }
+
+    /// Like [`Self::new`], and with a `dmabuf` platform also advertises `zwp_linux_dmabuf_v1`
+    /// (the host passes one only with the GPU's dma-buf switch on and a GPU renderer).
+    pub fn new_with_dmabuf(
+        output: OutputConfig,
+        sink: Arc<dyn DisplaySink>,
+        dmabuf: Option<Arc<dyn DmabufPlatform>>,
+    ) -> Arc<Self> {
         let worker_wake = WorkerWake::new();
         let guest_clipboard_gen = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -132,6 +143,7 @@ impl Compositor {
             state: Mutex::new(CompositorState::new(
                 output,
                 Arc::clone(&guest_clipboard_gen),
+                dmabuf,
             )),
             pending_accepts: Mutex::new(Vec::new()),
             next_client_id: AtomicU64::new(1),

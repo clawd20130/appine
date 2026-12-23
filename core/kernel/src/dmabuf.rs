@@ -42,7 +42,7 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl DmaBuf {
-    pub(crate) fn new(buffer: Arc<dyn SharedBuffer>) -> Arc<Self> {
+    pub fn new(buffer: Arc<dyn SharedBuffer>) -> Arc<Self> {
         // Inode 1 is every other anonymous inode's (fs.rs `file_stat_attrs`).
         static NEXT: AtomicU64 = AtomicU64::new(2);
         Arc::new(Self {
@@ -69,14 +69,15 @@ impl DmaBuf {
     }
 
     /// The fence to export: a duplicate of the attached one, if any.
-    pub(crate) fn fence(&self) -> Result<Option<OwnedFd>, Errno> {
+    pub fn fence(&self) -> Result<Option<OwnedFd>, Errno> {
         locked(&self.fence)
             .as_ref()
             .map(|f| f.try_clone().map_err(host_errno))
             .transpose()
     }
 
-    pub(crate) fn set_fence(&self, fence: OwnedFd) {
+    /// Attaches `fence` as the latest one (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`).
+    pub fn set_fence(&self, fence: OwnedFd) {
         *locked(&self.fence) = Some(fence);
     }
 

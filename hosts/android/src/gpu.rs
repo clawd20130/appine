@@ -1,7 +1,7 @@
 //! Android Hardware Buffer mapping and private Venus worker connections.
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, mpsc};
@@ -224,12 +224,22 @@ struct AndroidRenderer {
 /// The decoder's dma-buf emulation switch (gpu/dmabuf.h), off unless
 /// `debug.appine.venus.dmabuf` is "1". Read once per machine start.
 pub(super) fn dmabuf_switch() -> bool {
+    property_is_one(c"debug.appine.venus.dmabuf")
+}
+
+/// Whether the Android system property `name` is "1".
+pub(super) fn property_is_one(name: &CStr) -> bool {
     let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
     // SAFETY: the name is NUL-terminated and value holds PROP_VALUE_MAX bytes.
-    let len = unsafe {
-        libc::__system_property_get(c"debug.appine.venus.dmabuf".as_ptr(), value.as_mut_ptr())
-    };
+    let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
     len == 1 && value[0] == b'1' as libc::c_char
+}
+
+/// The AHB behind a guest dma-buf's buffer, which the display imports; `None` for a buffer
+/// that is not this renderer's. It lives as long as the buffer.
+pub(super) fn ahb_of(buffer: &Arc<dyn SharedBuffer>) -> Option<NonNull<c_void>> {
+    let buffer: &dyn Any = &**buffer;
+    buffer.downcast_ref::<AhbBuffer>().map(|b| b.ahb)
 }
 
 pub(super) fn renderer(env: &mut JNIEnv, dmabuf: bool) -> Option<Arc<dyn Renderer>> {

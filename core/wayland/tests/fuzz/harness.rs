@@ -3,18 +3,21 @@
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use appine_kernel::display::{DisplayBackend, DisplayConnection, HostFd};
+use appine_kernel::dmabuf::DmaBuf;
 use appine_kernel::errno::Errno;
+use appine_kernel::gpu::{Mapping, SharedBuffer};
 use appine_wayland::protocol::{
     WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_display, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use appine_wayland::wire::{HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
-use appine_wayland::{Compositor, DisplaySink, Rect, WindowSummary};
+use appine_wayland::{Compositor, DisplaySink, DmabufPlatform, Rect, WindowSummary};
 
 /// Builds a [`WireEncoder`] with optional chained argument calls.
 macro_rules! wl_msg {
@@ -105,6 +108,76 @@ pub fn ftruncate_fd(fd: &OwnedFd, new_size: usize) {
     // SAFETY: `fd` is a valid open file descriptor.
     let rc = unsafe { libc::ftruncate(fd.as_raw_fd(), new_size as libc::off_t) };
     assert_eq!(rc, 0, "ftruncate({new_size}) failed");
+}
+
+/// Anonymous page-aligned memory standing in for a guest dma-buf's host mapping.
+struct AnonMapping {
+    base: NonNull<u8>,
+    size: usize,
+}
+unsafe impl Send for AnonMapping {}
+unsafe impl Sync for AnonMapping {}
+unsafe impl Mapping for AnonMapping {
+    fn base(&self) -> NonNull<u8> {
+        self.base
+    }
+    fn size(&self) -> usize {
+        self.size
+    }
+}
+impl Drop for AnonMapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+    }
+}
+
+struct FuzzBuffer {
+    size: u64,
+    mapping: Option<Arc<AnonMapping>>,
+}
+impl SharedBuffer for FuzzBuffer {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn mapping(&self) -> Option<Arc<dyn Mapping>> {
+        self.mapping.clone().map(|m| m as Arc<dyn Mapping>)
+    }
+}
+
+/// A guest dma-buf of `size` bytes filled with `byte`, CPU-mapped only if `mapped`.
+pub fn make_fuzz_dmabuf(size: usize, mapped: bool, byte: u8) -> Arc<DmaBuf> {
+    let mapping = mapped.then(|| {
+        let len = size.max(1).next_multiple_of(4096);
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        unsafe { base.cast::<u8>().write_bytes(byte, len) };
+        Arc::new(AnonMapping {
+            base: NonNull::new(base.cast()).unwrap(),
+            size: len,
+        })
+    });
+    DmaBuf::new(Arc::new(FuzzBuffer {
+        size: size as u64,
+        mapping,
+    }))
+}
+
+/// Accepts every import whose width is even, as a host might refuse some layouts.
+pub struct FuzzDmabufPlatform;
+
+impl DmabufPlatform for FuzzDmabufPlatform {
+    fn accepts(&self, _: &DmaBuf, _: u32, width: i32, _: i32, _: u32) -> bool {
+        width % 2 == 0
+    }
 }
 
 /// Counts open file descriptors in `/proc/self/fd` on Linux (returns `None` if unavailable).

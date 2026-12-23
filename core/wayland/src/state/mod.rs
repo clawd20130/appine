@@ -10,10 +10,12 @@
 //! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`) protocol & host input injection
 //! - [`text_input`]: `zwp_text_input_manager_v3` / `zwp_text_input_v3` IME protocol & fallback
 //! - [`data_device`]: `wl_data_device_manager` clipboard selection & off-lock pipe I/O
+//! - [`linux_dmabuf`]: `zwp_linux_dmabuf_v1` (only with a dma-buf platform), params, feedback
 
 mod commit;
 mod core_proto;
 pub(crate) mod data_device;
+mod linux_dmabuf;
 mod scene_build;
 mod seat;
 mod text_input;
@@ -25,17 +27,19 @@ use std::sync::{Arc, RwLock};
 
 use appine_kernel::display::HostFd;
 
+use crate::dmabuf::DmabufPlatform;
 use crate::protocol::{
     MAX_CLIENT_OBJECT_ID, MIN_SERVER_OBJECT_ID, WL_DISPLAY_ID, wl_buffer, wl_display, wl_output,
 };
 use crate::scene::{FRect, OutputConfig, Rect, WindowSummary};
-use crate::shm::{BufferReleaseToken, ShmBuffer, ShmPool};
+use crate::shm::{BufferReleaseToken, ShmPool, SurfaceBuffer};
 use crate::transport::ClientTransport;
 use crate::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, WireError, peek_message};
 
 use self::data_device::{
     ClipboardSelection, DataOfferState, DataSourceState, GuestClipboardRead, HostClipboardWrite,
 };
+use self::linux_dmabuf::DmabufParamsState;
 use self::text_input::TextInputState;
 use self::xdg::{PopupState, PositionerState, ToplevelState, XdgSurfaceState};
 
@@ -222,6 +226,9 @@ enum ObjectKind {
     DataOffer,
     TextInputManagerV3,
     TextInputV3,
+    LinuxDmabuf { version: u32 },
+    DmabufParams { version: u32 },
+    DmabufFeedback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +258,7 @@ enum SubsurfaceOrderOp {
 #[derive(Default, Clone)]
 struct SurfacePending {
     /// `None` = no `attach` since last commit; `Some(None)` = detach; `Some(Some(buf))` = attach.
-    buffer: Option<Option<Arc<ShmBuffer>>>,
+    buffer: Option<Option<SurfaceBuffer>>,
     offset: (i32, i32),
     damage_surface: Vec<Rect>,
     damage_buffer: Vec<Rect>,
@@ -286,7 +293,7 @@ impl SurfacePending {
 
 #[derive(Clone)]
 struct SurfaceCommitted {
-    buffer: Option<Arc<ShmBuffer>>,
+    buffer: Option<SurfaceBuffer>,
     buffer_scale: i32,
     buffer_transform: i32,
     opaque_region: Option<Vec<Rect>>,
@@ -380,7 +387,7 @@ impl SurfaceState {
         let Some(buf) = &self.committed.buffer else {
             return false;
         };
-        if buf.format().is_opaque() {
+        if buf.is_opaque_format() {
             return true;
         }
         let Some(rects) = &self.committed.opaque_region else {
@@ -460,7 +467,8 @@ struct ClientState {
     surfaces: HashMap<u32, SurfaceState>,
     regions: HashMap<u32, Vec<Rect>>,
     shm_pools: HashMap<u32, Arc<RwLock<ShmPool>>>,
-    buffers: HashMap<u32, Arc<ShmBuffer>>,
+    buffers: HashMap<u32, SurfaceBuffer>,
+    dmabuf_params: HashMap<u32, DmabufParamsState>,
     positioners: HashMap<u32, PositionerState>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevels: HashMap<u32, ToplevelState>,
@@ -491,6 +499,7 @@ impl ClientState {
             regions: HashMap::new(),
             shm_pools: HashMap::new(),
             buffers: HashMap::new(),
+            dmabuf_params: HashMap::new(),
             positioners: HashMap::new(),
             xdg_surfaces: HashMap::new(),
             toplevels: HashMap::new(),
@@ -643,6 +652,17 @@ impl ClientState {
         }
     }
 
+    /// `wl_buffer.release` for a buffer a commit replaced, unless the host GPU still reads it:
+    /// the renderer's upload ack releases that one ([`BufferReleaseToken::begin_gpu_read`]).
+    fn emit_superseded_release(&self, token: &BufferReleaseToken) {
+        if token.client_id == self.id
+            && token.claim_release_unless_reading()
+            && self.objects.contains_key(&token.object_id)
+        {
+            self.send(WireEncoder::new(token.object_id, wl_buffer::EVT_RELEASE));
+        }
+    }
+
     fn remove_subsurface_from_parent(&mut self, parent_id: u32, child_id: u32) {
         if let Some(parent) = self.surfaces.get_mut(&parent_id) {
             parent.subsurfaces_below.retain(|&c| c != child_id);
@@ -675,10 +695,16 @@ pub(crate) struct CompositorState {
     guest_clipboard_gen: Arc<AtomicU64>,
     last_windows: (Vec<WindowSummary>, Option<u64>),
     last_ime_state: (bool, Option<Rect>),
+    /// Set only with the GPU's dma-buf switch on: then `zwp_linux_dmabuf_v1` is advertised.
+    dmabuf: Option<Arc<dyn DmabufPlatform>>,
 }
 
 impl CompositorState {
-    pub(crate) fn new(output: OutputConfig, guest_clipboard_gen: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(
+        output: OutputConfig,
+        guest_clipboard_gen: Arc<AtomicU64>,
+        dmabuf: Option<Arc<dyn DmabufPlatform>>,
+    ) -> Self {
         Self {
             output,
             next_serial: 1,
@@ -703,6 +729,7 @@ impl CompositorState {
             guest_clipboard_gen,
             last_windows: (Vec::new(), None),
             last_ime_state: (false, None),
+            dmabuf,
         }
     }
 
@@ -973,6 +1000,15 @@ impl CompositorState {
             }
             ObjectKind::TextInputV3 => {
                 self.handle_text_input(client_id, object_id, opcode, payload, &mut effects)
+            }
+            ObjectKind::LinuxDmabuf { version } => {
+                self.handle_linux_dmabuf(client_id, object_id, version, opcode, payload)
+            }
+            ObjectKind::DmabufParams { version } => {
+                self.handle_dmabuf_params(client_id, object_id, version, opcode, payload)
+            }
+            ObjectKind::DmabufFeedback => {
+                self.handle_dmabuf_feedback(client_id, object_id, opcode, payload)
             }
         };
 

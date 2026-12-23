@@ -11,11 +11,12 @@
 use std::fmt;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use appine_kernel::display::ShmGuard;
 
+use crate::dmabuf::DmaBufBuffer;
 use crate::protocol::wl_shm;
 use crate::scene::Rect;
 
@@ -51,6 +52,8 @@ pub enum ShmError {
     OutOfBounds,
     Truncated,
     Io(i32),
+    /// A dma-buf buffer whose memory the host cannot map.
+    NotMapped,
 }
 
 impl fmt::Display for ShmError {
@@ -62,6 +65,7 @@ impl fmt::Display for ShmError {
             Self::OutOfBounds => write!(f, "wl_shm buffer exceeds pool bounds"),
             Self::Truncated => write!(f, "wl_shm backing file was truncated"),
             Self::Io(e) => write!(f, "wl_shm host I/O error {e}"),
+            Self::NotMapped => write!(f, "dma-buf buffer is not CPU-readable"),
         }
     }
 }
@@ -266,13 +270,18 @@ impl ShmPool {
     }
 }
 
+/// [`BufferReleaseToken`] states: not released yet, being read by the host GPU, released.
+const TOKEN_PENDING: u8 = 0;
+const TOKEN_READING: u8 = 1;
+const TOKEN_RELEASED: u8 = 2;
+
 /// Identifies a client's `wl_buffer` object so the compositor can emit `wl_buffer.release` once
 /// the host renderer has uploaded its pixels.
 #[derive(Debug, Clone)]
 pub struct BufferReleaseToken {
     pub(crate) client_id: u64,
     pub(crate) object_id: u32,
-    pub(crate) released: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 impl BufferReleaseToken {
@@ -280,17 +289,50 @@ impl BufferReleaseToken {
         Self {
             client_id,
             object_id,
-            released: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(AtomicU8::new(TOKEN_PENDING)),
         }
     }
 
     /// Marks this token released, returning `true` only on the first transition.
     pub(crate) fn claim_release(&self) -> bool {
-        !self.released.swap(true, Ordering::AcqRel)
+        self.state.swap(TOKEN_RELEASED, Ordering::AcqRel) != TOKEN_RELEASED
+    }
+
+    /// Like [`Self::claim_release`] for a buffer a commit replaced, but leaves one the host GPU
+    /// still reads ([`Self::begin_gpu_read`]) to the renderer's upload ack.
+    pub(crate) fn claim_release_unless_reading(&self) -> bool {
+        self.state
+            .compare_exchange(
+                TOKEN_PENDING,
+                TOKEN_RELEASED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     pub fn is_released(&self) -> bool {
-        self.released.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == TOKEN_RELEASED
+    }
+
+    /// Marks the buffer as read by GPU work that has not finished yet (a dma-buf copy), so that
+    /// a commit replacing it does not release it: the renderer's upload ack does, once that work
+    /// is done. Returns `false` if the buffer was released already; it must not be read then.
+    pub fn begin_gpu_read(&self) -> bool {
+        match self.state.compare_exchange(
+            TOKEN_PENDING,
+            TOKEN_READING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == TOKEN_READING,
+        }
+    }
+
+    /// Whether GPU work started by [`Self::begin_gpu_read`] still awaits its upload ack.
+    pub fn is_gpu_reading(&self) -> bool {
+        self.state.load(Ordering::Acquire) == TOKEN_READING
     }
 }
 
@@ -554,43 +596,80 @@ pub fn bgra_to_rgba_in_place(pixels: &mut [u8], force_opaque: bool) {
     }
 }
 
-/// Host-visible committed surface buffer.
-///
-/// Leaves an enum slot for future `zwp_linux_dmabuf_v1` / Venus AHB buffers without changing the
-/// scene snapshot abstraction.
+/// Host-visible committed surface buffer: `wl_shm` memory, or a guest dma-buf
+/// (`zwp_linux_dmabuf_v1`, only with the GPU's dma-buf switch on).
 #[derive(Debug, Clone)]
 pub enum SurfaceBuffer {
     Shm(Arc<ShmBuffer>),
+    DmaBuf(Arc<DmaBufBuffer>),
 }
 
 impl SurfaceBuffer {
     pub fn width(&self) -> i32 {
         match self {
             Self::Shm(b) => b.width(),
+            Self::DmaBuf(b) => b.width(),
         }
     }
 
     pub fn height(&self) -> i32 {
         match self {
             Self::Shm(b) => b.height(),
+            Self::DmaBuf(b) => b.height(),
         }
     }
 
     pub fn is_opaque_format(&self) -> bool {
         match self {
             Self::Shm(b) => b.format().is_opaque(),
+            Self::DmaBuf(b) => b.is_opaque_format(),
         }
     }
 
-    pub fn as_shm(&self) -> &Arc<ShmBuffer> {
+    /// The `wl_shm` buffer, or `None` for a dma-buf.
+    pub fn as_shm(&self) -> Option<&Arc<ShmBuffer>> {
         match self {
-            Self::Shm(b) => b,
+            Self::Shm(b) => Some(b),
+            Self::DmaBuf(_) => None,
+        }
+    }
+
+    /// The dma-buf buffer, or `None` for `wl_shm`.
+    pub fn as_dmabuf(&self) -> Option<&Arc<DmaBufBuffer>> {
+        match self {
+            Self::Shm(_) => None,
+            Self::DmaBuf(b) => Some(b),
         }
     }
 
     pub fn release_token(&self) -> &BufferReleaseToken {
         match self {
             Self::Shm(b) => b.release_token(),
+            Self::DmaBuf(b) => b.release_token(),
+        }
+    }
+
+    /// A copy with a fresh release token, made by each `wl_surface.attach`.
+    pub(crate) fn clone_for_attach(&self) -> Self {
+        match self {
+            Self::Shm(b) => Self::Shm(Arc::new(b.clone_for_attach())),
+            Self::DmaBuf(b) => Self::DmaBuf(Arc::new(b.clone_for_attach())),
+        }
+    }
+
+    /// See [`ShmBuffer::validate_backing_size`]. A dma-buf's size cannot change.
+    pub(crate) fn validate_backing_size(&self) -> Result<(), ShmError> {
+        match self {
+            Self::Shm(b) => b.validate_backing_size(),
+            Self::DmaBuf(_) => Ok(()),
+        }
+    }
+
+    /// The whole buffer as tightly packed RGBA8888 (alpha `0xff` for opaque formats).
+    pub fn read_full_rgba(&self) -> Result<Vec<u8>, ShmError> {
+        match self {
+            Self::Shm(b) => b.read_full_rgba(),
+            Self::DmaBuf(b) => b.read_full_rgba(),
         }
     }
 }

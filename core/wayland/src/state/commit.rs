@@ -1,11 +1,9 @@
 //! Double-buffered `wl_surface.commit`, synchronized subsurface caching, damage transformation,
 //! and region geometry helpers.
 
-use std::sync::Arc;
-
 use crate::protocol::{wl_shm, wl_surface, wp_viewport, xdg_surface};
 use crate::scene::{FRect, Rect};
-use crate::shm::ShmBuffer;
+use crate::shm::SurfaceBuffer;
 use crate::wire::WireEncoder;
 
 use super::{
@@ -34,7 +32,7 @@ impl CompositorState {
             let superseded = merge_pending(&mut surf.cached, pending);
             surf.has_cached = true;
             if let Some(buf) = superseded {
-                client.emit_buffer_release(buf.release_token());
+                client.emit_superseded_release(buf.release_token());
             }
             return Ok(());
         }
@@ -329,7 +327,7 @@ impl CompositorState {
             let children = surf.direct_subsurfaces();
 
             if let Some(old_buf) = superseded_buffer {
-                client.emit_buffer_release(old_buf.release_token());
+                client.emit_superseded_release(old_buf.release_token());
             }
 
             // Apply pending subsurface position changes on parent commit.
@@ -466,7 +464,7 @@ fn apply_change<T: PartialEq>(dst: &mut T, pending: Option<T>, changed: &mut boo
 
 /// Merges a new pending commit into cached state for a synchronized subsurface, returning any
 /// superseded buffer so the caller can release it immediately.
-fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<Arc<ShmBuffer>> {
+fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<SurfaceBuffer> {
     let mut superseded = None;
     if let Some(opt_buf) = src.buffer {
         if let Some(Some(old)) = dst.buffer.replace(opt_buf) {

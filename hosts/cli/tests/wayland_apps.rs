@@ -582,7 +582,7 @@ fn weston_simple_shm_renders_and_animates() {
         let snap1 = session.comp.snapshot();
         assert_eq!(snap1.layers.len(), 1, "tier {tier:?}: expected 1 layer");
         assert!(
-            snap1.layers[0].buffer.as_shm().is_zero_copy(),
+            snap1.layers[0].buffer.as_shm().unwrap().is_zero_copy(),
             "tier {tier:?}: weston-simple-shm wl_shm pool should use zero-copy MAP_SHARED"
         );
         let mut last_gen = snap1.layers[0].buffer_generation;

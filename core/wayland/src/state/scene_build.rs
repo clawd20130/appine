@@ -1,11 +1,9 @@
 //! Window stack focus management, virtual output reconfiguration, VSync frame callbacks,
 //! buffer upload acknowledgement, scene snapshot assembly, and hit-testing.
 
-use std::sync::Arc;
-
 use crate::protocol::{wl_callback, wl_keyboard, wl_shm, wp_fractional_scale_v1, xdg_toplevel};
 use crate::scene::{LayerKind, OutputConfig, Rect, SceneLayer, SceneSnapshot, WindowSummary};
-use crate::shm::{BufferReleaseToken, SurfaceBuffer};
+use crate::shm::BufferReleaseToken;
 use crate::wire::WireEncoder;
 
 use super::{
@@ -448,7 +446,7 @@ impl CompositorState {
                     src_rect: surf.committed.src_rect_buf,
                     buffer_scale: surf.committed.buffer_scale,
                     buffer_transform: surf.committed.buffer_transform,
-                    buffer: SurfaceBuffer::Shm(Arc::clone(buf)),
+                    buffer: buf.clone(),
                     buffer_generation: surf.committed.generation,
                     damage_buffer: surf.committed.damage_buffer.clone(),
                     opaque: surf.is_opaque(),
