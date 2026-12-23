@@ -97,7 +97,23 @@ static AHardwareBuffer *ahb_new(const AHardwareBuffer_Desc *desc) {
     return b;
 }
 
+static int failing_allocations, failing_imports;
+
+void fake_host_fail_allocations(int count) {
+    failing_allocations = count;
+}
+
+void fake_host_fail_imports(int count) {
+    failing_imports = count;
+}
+
 int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *desc, AHardwareBuffer **out) {
+    if (failing_allocations > 0) {
+        failing_allocations--;
+        HOST("AHardwareBuffer_allocate %ux%ux%u format=0x%x -> forced failure\n", desc->width, desc->height,
+             desc->layers, desc->format);
+        return -12; // -ENOMEM
+    }
     *out = ahb_new(desc);
     HOST("AHardwareBuffer_allocate %ux%ux%u format=0x%x usage=0x%llx -> ahb#%d\n", desc->width, desc->height,
          desc->layers, desc->format, (unsigned long long)desc->usage, (*out)->id);
@@ -473,6 +489,13 @@ VkResult VKAPI_CALL vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *inf
     chain(info->pNext);
     if (memory_count + 1 >= MAX_MEMORY)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (const VkBaseInStructure *s = info->pNext; failing_imports > 0 && s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID) {
+            failing_imports--;
+            HOST("  refuses ahb#%d (forced)\n", ((const VkImportAndroidHardwareBufferInfoANDROID *)s)->buffer->id);
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+    }
     uint64_t id = ++memory_count;
     memories[id].size = info->allocationSize;
     memories[id].type = info->memoryTypeIndex;
