@@ -350,6 +350,7 @@ fn classify_received_fd(fd: OwnedFd) -> HostFd {
 fn unwrap_host_fd(fd: HostFd) -> OwnedFd {
     match fd {
         HostFd::Memfd(owned) | HostFd::PinnedMemfd(owned, _) | HostFd::Pipe(owned) => owned,
+        HostFd::DmaBuf(_) => unreachable!("the compositor sends no dma-bufs"),
     }
 }
 
