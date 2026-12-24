@@ -7,6 +7,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use appine_engine::PAGE_SIZE;
+
 use super::{SysResult, get, put};
 use crate::cell::RefCell;
 use crate::dmabuf::{DmaBuf, NAME_LEN, SYNC_RW, host_errno, poll_fence};
@@ -125,7 +127,7 @@ impl RenderFile {
             return Err(Errno::EINVAL);
         }
         let aligned = len
-            .checked_next_multiple_of(appine_engine::PAGE_SIZE)
+            .checked_next_multiple_of(PAGE_SIZE)
             .ok_or(Errno::EINVAL)?;
         self.gems
             .borrow()
@@ -268,7 +270,12 @@ fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
 fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     let mut req: [u8; 48] = arg.get(cx)?;
     let flags = u32_at(&req, 4);
-    let size = u64_at(&req, 16);
+    // Whole pages, as Linux's virtio_gpu_vram_create rounds the size: the host blob,
+    // RESOURCE_INFO, dma-bufs and mmap see the rounded size, and the caller's struct keeps
+    // its own.
+    let size = u64_at(&req, 16)
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(Errno::EINVAL)?;
     let blob = u64_at(&req, 40);
     // MAPPABLE alone unless the dma-buf switch is on; CROSS_DEVICE never.
     let allowed = if file.dmabuf {
@@ -281,7 +288,6 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
         || flags & !allowed != 0
         || size == 0
         || size > u32::MAX as u64
-        || size & 4095 != 0
         || u64_at(&req, 24) != 0
         || u64_at(&req, 32) != 0
     {

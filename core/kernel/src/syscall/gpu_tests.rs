@@ -1346,6 +1346,10 @@ fn u32_in(bytes: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
 }
 
+fn u64_in(bytes: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
+}
+
 /// `cmd` with another `_IOC_SIZE`.
 fn sized(cmd: u32, size: u32) -> u32 {
     (cmd & !0x3fff_0000) | (size << 16)
@@ -1489,5 +1493,93 @@ fn unknown_types_and_numbers_stay_enotty() {
         let imported = guest_bytes(cx, io, 16);
         assert_eq!(u32_in(&imported, 0), handle);
         assert_eq!(imported[12..], [0x5a; 4]);
+    });
+}
+
+/// RESOURCE_CREATE_BLOB of a mappable host-3D blob of `size` bytes with blob id 0, the way Venus
+/// creates its shared memory: the result and the struct as the kernel left it.
+fn create_with_size(
+    cx: &mut Cx<'_>,
+    io: u64,
+    render: i32,
+    size: u64,
+) -> (Result<u64, Errno>, Vec<u8>) {
+    let mut req = [0u8; 48];
+    req[..4].copy_from_slice(&2u32.to_le_bytes());
+    req[4..8].copy_from_slice(&BLOB_MAPPABLE.to_le_bytes());
+    req[16..24].copy_from_slice(&size.to_le_bytes());
+    write(cx, io, &req);
+    let result = fs::ioctl(cx, render, VIRTGPU_RESOURCE_CREATE_BLOB, io);
+    (result, guest_bytes(cx, io, 48))
+}
+
+/// Mesa 26.2's Venus no longer rounds blob sizes itself: it leaves that to the kernel unless
+/// VIRTGPU_PARAM_BLOB_ALIGNMENT names an alignment, and asks for its instance ring at the ring's
+/// own size, 192 + 128 KiB + 4 bytes. Linux rounds the blob up to whole pages: the host blob,
+/// RESOURCE_INFO, dma-bufs and the bound on mmap use the rounded size, and the caller's struct
+/// keeps its own. Venus then maps the ring at its own size.
+#[test]
+fn create_blob_rounds_the_size_up_to_whole_pages() {
+    const RING: u64 = 192 + (128 << 10) + 4;
+    const ROUNDED: u64 = 33 * PAGE;
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let (result, out) = create_with_size(cx, io, render, RING);
+        assert_eq!(result, Ok(0));
+        let handle = u32_in(&out, 8);
+        assert_eq!((handle, u64_in(&out, 16)), (1, RING));
+
+        // res_handle, size, blob_mem (HOST3D)
+        assert_eq!(info(cx, io, render, handle), (handle, ROUNDED as u32, 2));
+
+        let offset = map_offset(cx, io, render, handle).unwrap();
+        let ring = mem::mmap(cx, 0, RING, READ | WRITE, MAP_SHARED, render, offset).unwrap();
+        // The ring's last word, the seqno Venus keeps after the buffer.
+        write(cx, ring + RING - 4, &[1, 2, 3, 4]);
+        assert_eq!(guest_bytes(cx, ring + RING - 4, 4), [1, 2, 3, 4]);
+        // Past the rounded size there is nothing to map.
+        let whole = mem::mmap(cx, 0, ROUNDED, READ, MAP_SHARED, render, offset);
+        assert!(whole.is_ok());
+        let more = mem::mmap(cx, 0, ROUNDED + 1, READ, MAP_SHARED, render, offset);
+        assert_eq!(more, Err(Errno::EINVAL));
+
+        // One byte is one page.
+        let (result, _) = create_with_size(cx, io, render, 1);
+        assert_eq!(result, Ok(0));
+
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Create(1, 0, ROUNDED), Call::Create(2, 0, PAGE)]
+        );
+    });
+
+    // Shareable blobs also expose the page-rounded size through RESOURCE_INFO, fstat and lseek.
+    with_guest(true, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE | BLOB_MAPPABLE, PAGE + 1).unwrap();
+        assert_eq!(info(cx, io, render, handle), (handle, (2 * PAGE) as u32, 2));
+        let dmabuf_fd = export(cx, io, render, handle, DRM_CLOEXEC).unwrap();
+        assert_eq!(stat(cx, io, dmabuf_fd).1, 2 * PAGE);
+        assert_eq!(fs::lseek(cx, dmabuf_fd, 0, SEEK_END), Ok(2 * PAGE));
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Create(1, 7, 2 * PAGE)]
+        );
+    });
+}
+
+/// The size limits apply to the rounded size: an empty blob, one that only rounding takes past
+/// this kernel's u32 limit, a larger one, and one whose rounding overflows are EINVAL, and the
+/// host is asked for nothing.
+#[test]
+fn create_blob_rejects_empty_and_oversized_blobs() {
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        for size in [0, u32::MAX as u64 - PAGE + 2, 1 << 40, u64::MAX] {
+            let (result, out) = create_with_size(cx, io, render, size);
+            assert_eq!(result, Err(Errno::EINVAL), "{size:#x}");
+            assert_eq!(u64_in(&out, 8), 0, "{size:#x}: no handles written");
+        }
+        assert!(guests.log().calls.lock().unwrap().is_empty());
     });
 }
