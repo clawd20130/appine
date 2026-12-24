@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 3 confirmed bugs, 3 hardware/device residuals)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: switched guest `RECORD_AUDIO` check to JNI `MicrophonePermission.granted()`)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `AndroidAudioStream::pause` stops capture streams via `AAudioStream_requestStop` and `PermissionBridge` logs once on JNI failure)
 
 ## Responsibilities
 
@@ -108,7 +108,7 @@ Browse opens a fresh `Store` per call (live kernels commit on open and suspend d
 
 `open_playback` and `open_capture` share `open_stream`, which lazily spawns `"audio-reconnect"` and eagerly opens `NativeStream` (`SHARED`, `USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, float preferred with `i16` fallback, adaptive `NONE`/`LOW_LATENCY`); `start()` opens only if `slot.native` is `None`. RT `data_callback` estimates delay and renders from `SharedRing` lock-free; `error_callback` / `AAUDIO_ERROR_DISCONNECTED` retry 5 times (`20..200 ms`, `Condvar`-interruptible) before marking `DISCONNECTED`. `shutdown` joins `"audio-reconnect"` and stops/closes all weak-upgraded streams before freeing `CallbackCtx`.
 
-Capture streams use `AAUDIO_DIRECTION_INPUT` with `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (no usage/content type); `data_callback` hands each input burst to `SharedRing::capture_f32` / `capture_i16` with `getFramesWritten - getFramesRead` as the host delay, and reconnect restarts a capture stream only when it was `RUNNING`. `capture_access` (called by the kernel before a capture slot is taken) returns `ENODEV` after `shutdown` and `EACCES` when `PermissionBridge` calling `MicrophonePermission.granted()` (`Context.checkSelfPermission(RECORD_AUDIO)`, preserved in `proguard-rules.pro`) reports `RECORD_AUDIO` denied across API 30+, logging once; on unexpected JNI failure the open proceeds and AAudio's own check decides at `NativeStream::open` (`ENODEV`).
+Capture streams use `AAUDIO_DIRECTION_INPUT` with `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (no usage/content type); `data_callback` hands each input burst to `SharedRing::capture_f32` / `capture_i16` with `getFramesWritten - getFramesRead` as the host delay, `pause(true)` calls `AAudioStream_requestStop` (since AAudio input returns `AAUDIO_ERROR_UNIMPLEMENTED` from `requestPause`), and reconnect restarts a capture stream only when it was `RUNNING`. `capture_access` (called by the kernel before a capture slot is taken) returns `ENODEV` after `shutdown` and `EACCES` when `PermissionBridge` calling `MicrophonePermission.granted()` (`Context.checkSelfPermission(RECORD_AUDIO)`, preserved in `proguard-rules.pro`) reports `RECORD_AUDIO` denied across API 30+, logging once; on unexpected JNI failure `PermissionBridge` logs once and lets the open proceed so AAudio's own check decides at `NativeStream::open` (`ENODEV`).
 
 ### Lazy EGL/GLES 3.0 Wayland display (`display.rs`)
 

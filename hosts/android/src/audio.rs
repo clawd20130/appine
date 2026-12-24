@@ -160,19 +160,34 @@ struct PermissionBridge {
 }
 
 impl PermissionBridge {
+    fn log_failure_once(stage: &str) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "appine-audio: MicrophonePermission JNI bridge failed during {stage}; \
+                 falling back to AAudio permission enforcement"
+            );
+        }
+    }
+
     fn new(env: &mut JNIEnv<'_>) -> Option<Self> {
         let class = match env.find_class("io/github/mthli/appine/MicrophonePermission") {
             Ok(c) => c,
             Err(_) => {
                 let _ = env.exception_clear();
+                Self::log_failure_once("find_class");
                 return None;
             }
         };
-        let vm = env.get_java_vm().ok()?;
+        let Ok(vm) = env.get_java_vm() else {
+            Self::log_failure_once("get_java_vm");
+            return None;
+        };
         let class = match env.new_global_ref(class) {
             Ok(r) => r,
             Err(_) => {
                 let _ = env.exception_clear();
+                Self::log_failure_once("new_global_ref");
                 return None;
             }
         };
@@ -184,7 +199,10 @@ impl PermissionBridge {
     /// and Settings changes at once on every supported Android version (API 30+). `None` only on
     /// an unexpected JNI failure, in which case AAudio's own check decides when the stream opens.
     fn record_audio_granted(&self) -> Option<bool> {
-        let mut env = self.vm.attach_current_thread().ok()?;
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            Self::log_failure_once("attach_current_thread");
+            return None;
+        };
         let class: &JClass = self.class.as_obj().into();
         match env
             .call_static_method(class, "granted", "()Z", &[])
@@ -193,6 +211,7 @@ impl PermissionBridge {
             Ok(granted) => Some(granted),
             Err(_) => {
                 let _ = env.exception_clear();
+                Self::log_failure_once("call_static_method(granted)");
                 None
             }
         }
@@ -603,7 +622,12 @@ impl AudioStream for AndroidAudioStream {
         };
         let rc = unsafe {
             if paused {
-                AAudioStream_requestPause(native.raw)
+                match self.params.direction {
+                    Direction::Playback => AAudioStream_requestPause(native.raw),
+                    // AAudio input streams return AAUDIO_ERROR_UNIMPLEMENTED from requestPause;
+                    // NDK AAudio.h directs input callers to stop and re-start on resume.
+                    Direction::Capture => AAudioStream_requestStop(native.raw),
+                }
             } else {
                 AAudioStream_requestStart(native.raw)
             }

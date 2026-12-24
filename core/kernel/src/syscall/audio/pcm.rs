@@ -122,13 +122,19 @@ impl AlsaPcmFile {
         }
     }
 
-    pub(crate) fn wake_gen(&self) -> u64 {
+    /// Per-direction arrival generations (`[read, write]`) for `EPOLLET`, nested epoll, and
+    /// `FASYNC`: capture wakes arrive on the read side, playback wakes on the write side.
+    pub(crate) fn arrivals(&self) -> [u64; 2] {
         let inner = self.inner.borrow();
         let ring_gen = inner
             .ring
             .as_ref()
             .map_or(0, |r| r.state().wake_gen.load(Ordering::Acquire));
-        inner.wake_gen.wrapping_add(ring_gen)
+        let generation = inner.wake_gen.wrapping_add(ring_gen);
+        match self.direction {
+            Direction::Playback => [0, generation],
+            Direction::Capture => [generation, 0],
+        }
     }
 
     fn note_guest_change(&self) {
@@ -993,47 +999,58 @@ pub(in crate::syscall) fn pcm_ioctl(
             // Linux ALSA passes pause enable (0/1) directly by value in `arg`.
             let enable = arg != 0;
             let (ring, stream) = pcm.ring_and_stream()?;
-            let st = ring.state().state.load(Ordering::Acquire);
-            if enable {
-                if st != pcm_state::RUNNING {
-                    return Err(Errno::EBADFD);
-                }
-                ring.state()
-                    .state
-                    .store(pcm_state::PAUSED, Ordering::Release);
-                ring.state().record_trigger_tstamp();
-                ring.state().update_tstamp();
-                if let Some(s) = stream {
-                    cx.unlocked(|| s.pause(true))?;
-                }
+            let (expected, target) = if enable {
+                (pcm_state::RUNNING, pcm_state::PAUSED)
             } else {
-                if st != pcm_state::PAUSED {
-                    return Err(Errno::EBADFD);
-                }
-                ring.state()
-                    .state
-                    .store(pcm_state::RUNNING, Ordering::Release);
-                ring.state().record_trigger_tstamp();
-                ring.state().update_tstamp();
-                if let Some(s) = stream {
-                    cx.unlocked(|| s.pause(false))?;
-                }
+                (pcm_state::PAUSED, pcm_state::RUNNING)
+            };
+            let st = ring.state();
+            if st
+                .state
+                .compare_exchange(expected, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(Errno::EBADFD);
             }
+            if let Some(s) = stream
+                && let Err(e) = cx.unlocked(|| s.pause(enable))
+            {
+                let _ = st.state.compare_exchange(
+                    target,
+                    expected,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                return Err(e);
+            }
+            st.record_trigger_tstamp();
+            st.update_tstamp();
             pcm.note_guest_change();
             Ok(0)
         }
         SNDRV_PCM_IOCTL_RESUME => {
             let (ring, stream) = pcm.ring_and_stream()?;
-            let st = ring.state().state.load(Ordering::Acquire);
-            if st == pcm_state::SUSPENDED || st == pcm_state::PAUSED {
-                ring.state()
+            let st = ring.state();
+            let cur = st.state.load(Ordering::Acquire);
+            if matches!(cur, pcm_state::SUSPENDED | pcm_state::PAUSED)
+                && st
                     .state
-                    .store(pcm_state::RUNNING, Ordering::Release);
-                ring.state().record_trigger_tstamp();
-                ring.state().update_tstamp();
-                if let Some(s) = stream {
-                    cx.unlocked(|| s.pause(false))?;
+                    .compare_exchange(cur, pcm_state::RUNNING, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                if let Some(s) = stream
+                    && let Err(e) = cx.unlocked(|| s.pause(false))
+                {
+                    let _ = st.state.compare_exchange(
+                        pcm_state::RUNNING,
+                        cur,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    return Err(e);
                 }
+                st.record_trigger_tstamp();
+                st.update_tstamp();
                 pcm.note_guest_change();
             }
             Ok(0)

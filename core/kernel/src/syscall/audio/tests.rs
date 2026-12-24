@@ -25,6 +25,7 @@ struct MockAudioStream {
     paused: AtomicBool,
     stopped: AtomicBool,
     closed: AtomicBool,
+    pause_err: AtomicI32,
     closed_counter: Arc<AtomicUsize>,
     captured_f32: Mutex<Vec<f32>>,
     captured_i16: Mutex<Vec<i16>>,
@@ -71,6 +72,10 @@ impl AudioStream for MockAudioStream {
     }
 
     fn pause(&self, paused: bool) -> Result<(), Errno> {
+        let err = self.pause_err.load(Ordering::SeqCst);
+        if err != 0 {
+            return Err(Errno(err));
+        }
         self.paused.store(paused, Ordering::SeqCst);
         Ok(())
     }
@@ -111,6 +116,7 @@ impl MockAudioBackend {
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            pause_err: AtomicI32::new(0),
             closed_counter: self.closed_count.clone(),
             captured_f32: Mutex::new(Vec::new()),
             captured_i16: Mutex::new(Vec::new()),
@@ -1771,6 +1777,15 @@ fn capture_xrun_freewheel_rewind_forward_pause_drain_and_drop() {
         let (_, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
         assert_eq!((appl, hw, avail), (500, 600, 100));
 
+        // PAUSE/RESUME backend errors must roll back the ring state instead of leaving it stuck.
+        stream.pause_err.store(Errno::EIO.0, Ordering::SeqCst);
+        assert_eq!(
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 1),
+            Err(Errno::EIO)
+        );
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::RUNNING);
+        stream.pause_err.store(0, Ordering::SeqCst);
+
         // PAUSE: the producer is refused, frames captured before stay readable (Linux).
         fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 1).unwrap();
         assert!(stream.paused.load(Ordering::SeqCst));
@@ -1780,6 +1795,21 @@ fn capture_xrun_freewheel_rewind_forward_pause_drain_and_drop() {
             POLLIN | POLLRDNORM
         );
         assert_eq!(readi(cx, addr, pcm, addr + 4096, 50), Ok(50));
+
+        // Unpause / RESUME error keeps the stream PAUSED.
+        stream.pause_err.store(Errno::EIO.0, Ordering::SeqCst);
+        assert_eq!(
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 0),
+            Err(Errno::EIO)
+        );
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::PAUSED);
+        assert_eq!(
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_RESUME, 0),
+            Err(Errno::EIO)
+        );
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::PAUSED);
+        stream.pause_err.store(0, Ordering::SeqCst);
+
         fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 0).unwrap();
         assert!(!stream.paused.load(Ordering::SeqCst));
         assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::RUNNING);
@@ -1944,6 +1974,68 @@ fn capture_mmap_sync_ptr_and_pollin_epoll() {
             0
         );
 
+        // Edge-triggered epoll (`EPOLLIN | EPOLLET`) and nested epoll on capture must count
+        // arrivals in the read direction (`arrivals()[0]`), so new captured frames re-arm the edge
+        // even while the ring stays above `avail_min` (e.g. partial SYNC_PTR consumption).
+        const EPOLLET: u32 = 1 << 31;
+        let ep_et = poll::epoll_create1(cx, 0).unwrap() as i32;
+        let mut ev = [0u8; 16];
+        w_u32(&mut ev, 0, (POLLIN as u32) | EPOLLET);
+        w_u64(&mut ev, 8, 0xbeef);
+        put(cx, addr, ev).unwrap();
+        poll::epoll_ctl(cx, ep_et, 1, pcm, addr).unwrap();
+
+        let ep_outer = poll::epoll_create1(cx, 0).unwrap() as i32;
+        w_u32(&mut ev, 0, (POLLIN as u32) | EPOLLET);
+        w_u64(&mut ev, 8, 0xfeed);
+        put(cx, addr, ev).unwrap();
+        poll::epoll_ctl(cx, ep_outer, 1, ep, addr).unwrap();
+
+        // First burst brings avail to 300 (>= avail_min 256): both ET and nested ET fire once.
+        assert_eq!(stream.produce_f32(&input, 0), RenderStatus::Continue);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_et, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_outer, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        // Consume only 10 frames via SYNC_PTR (avail = 290 >= 256, no read(2) drain): quiet.
+        let mut sp = [0u8; 136];
+        w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN);
+        w_u64(&mut sp, 72, 310);
+        put(cx, addr, sp).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_et, addr + 256, 4, now(), 0, 0).unwrap(),
+            0
+        );
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_outer, addr + 256, 4, now(), 0, 0).unwrap(),
+            0
+        );
+
+        // Second burst while still readable must re-trigger both ET and nested ET.
+        let more: Vec<f32> = (0..100).flat_map(|_| [0.25f32, -0.25]).collect();
+        assert_eq!(stream.produce_f32(&more, 0), RenderStatus::Continue);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_et, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        let out_ev: [u8; 16] = get(cx, addr + 256).unwrap();
+        assert_eq!(r_u32(&out_ev, 0), POLLIN as u32);
+        assert_eq!(r_u64(&out_ev, 8), 0xbeef);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_outer, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        let out_ev: [u8; 16] = get(cx, addr + 256).unwrap();
+        assert_eq!(r_u32(&out_ev, 0), POLLIN as u32);
+        assert_eq!(r_u64(&out_ev, 8), 0xfeed);
+
+        fs::close(cx, ep_outer).unwrap();
+        fs::close(cx, ep_et).unwrap();
         fs::close(cx, ep).unwrap();
         mem::munmap(cx, ring_va, 4096).unwrap();
         fs::close(cx, pcm).unwrap();

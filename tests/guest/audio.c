@@ -1,17 +1,20 @@
 // End-to-end guest integration test suite for Appine's virtual ALSA subsystem
-// (/dev/snd/{controlC0,pcmC0D0p,timer}, /proc/asound/*, /sys/class/sound/*).
+// (/dev/snd/{controlC0,pcmC0D0p,pcmC0D0c,timer}, /proc/asound/*, /sys/class/sound/*).
 //
 // Self-contained Linux 6.12 aarch64 ALSA UAPI structs so `musl-gcc -static`
 // builds cleanly without kernel sound headers installed in the musl sysroot.
 //
 // Modes (argv[1], default "all"):
-//   all       - discovery, mixer-test style control conformance, RW formats,
-//               MMAP + SYNC_PTR + poll/epoll + pause/drop, XRUN + freewheeling
-//               + rewind/forward, 16-stream concurrency + fork/SIGKILL, timer
-//   waveform  - plays three S16_LE streams (full volume, attenuated, muted) so
-//               the host PacedNullAudioBackend can assert rendered amplitudes
-//   absent    - verifies /dev/snd, /proc/asound, /sys/class/sound are absent
-//               when no AudioBackend is attached
+//   all            - discovery, mixer-test style control conformance, RW formats,
+//                    MMAP + SYNC_PTR + poll/epoll + pause/drop, XRUN + freewheeling
+//                    + rewind/forward, 16-stream concurrency + fork/SIGKILL,
+//                    capture (RW/MMAP/EPOLLET/pause/drain/drop), timer
+//   waveform       - plays three S16_LE streams (full volume, attenuated, muted) so
+//                    the host PacedNullAudioBackend can assert rendered amplitudes
+//   capture_denied - verifies /dev/snd/pcmC0D0c fails with EACCES when host
+//                    capture_access refuses recording while playback stays openable
+//   absent         - verifies /dev/snd, /proc/asound, /sys/class/sound are absent
+//                    when no AudioBackend is attached
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -109,6 +112,7 @@
 #define SNDRV_PCM_IOCTL_REWIND        0x40084146U
 #define SNDRV_PCM_IOCTL_FORWARD       0x40084149U
 #define SNDRV_PCM_IOCTL_WRITEI_FRAMES 0x40184150U
+#define SNDRV_PCM_IOCTL_READI_FRAMES  0x80184151U
 
 #define SNDRV_PCM_MMAP_OFFSET_DATA    0x00000000ULL
 #define SNDRV_PCM_MMAP_OFFSET_STATUS  0x80000000ULL
@@ -129,6 +133,7 @@
 #define SNDRV_PCM_STATE_PREPARED 2U
 #define SNDRV_PCM_STATE_RUNNING  3U
 #define SNDRV_PCM_STATE_XRUN     4U
+#define SNDRV_PCM_STATE_DRAINING 5U
 #define SNDRV_PCM_STATE_PAUSED   6U
 
 #define SNDRV_PCM_TSTAMP_ENABLE       1U
@@ -552,6 +557,12 @@ static void test_discovery(void) {
     CHECK_EQ(minor(st.st_rdev), 16);
     CHECK_EQ(st.st_mode & 0777, 0666);
 
+    CHECK_EQ(stat("/dev/snd/pcmC0D0c", &st), 0);
+    CHECK(S_ISCHR(st.st_mode));
+    CHECK_EQ(major(st.st_rdev), 116);
+    CHECK_EQ(minor(st.st_rdev), 24);
+    CHECK_EQ(st.st_mode & 0777, 0666);
+
     CHECK_EQ(stat("/dev/snd/timer", &st), 0);
     CHECK(S_ISCHR(st.st_mode));
     CHECK_EQ(major(st.st_rdev), 116);
@@ -561,12 +572,20 @@ static void test_discovery(void) {
     char buf[512];
     read_file_str("/proc/asound/cards", buf, sizeof(buf));
     CHECK(strstr(buf, "Appine") != NULL);
+    read_file_str("/proc/asound/devices", buf, sizeof(buf));
+    CHECK(strstr(buf, "24: [ 0- 0]: digital audio capture") != NULL);
     read_file_str("/proc/asound/pcm", buf, sizeof(buf));
     CHECK(strstr(buf, "00-00:") != NULL);
     CHECK(strstr(buf, "playback 16") != NULL);
+    CHECK(strstr(buf, "capture 16") != NULL);
     read_file_str("/proc/asound/card0/id", buf, sizeof(buf));
     CHECK_EQ(strcmp(buf, "Appine\n"), 0);
     read_file_str("/proc/asound/card0/pcm0p/sub0/status", buf, sizeof(buf));
+    CHECK_EQ(strcmp(buf, "closed\n"), 0);
+    read_file_str("/proc/asound/card0/pcm0c/info", buf, sizeof(buf));
+    CHECK(strstr(buf, "stream: CAPTURE") != NULL);
+    CHECK(strstr(buf, "subdevices_avail: 16") != NULL);
+    read_file_str("/proc/asound/card0/pcm0c/sub0/status", buf, sizeof(buf));
     CHECK_EQ(strcmp(buf, "closed\n"), 0);
 
     char linkbuf[128];
@@ -581,6 +600,10 @@ static void test_discovery(void) {
     CHECK_EQ(strcmp(buf, "116:0\n"), 0);
     read_file_str("/sys/class/sound/pcmC0D0p/dev", buf, sizeof(buf));
     CHECK_EQ(strcmp(buf, "116:16\n"), 0);
+    read_file_str("/sys/class/sound/pcmC0D0c/dev", buf, sizeof(buf));
+    CHECK_EQ(strcmp(buf, "116:24\n"), 0);
+    read_file_str("/sys/dev/char/116:24/dev", buf, sizeof(buf));
+    CHECK_EQ(strcmp(buf, "116:24\n"), 0);
     read_file_str("/sys/dev/char/116:33/dev", buf, sizeof(buf));
     CHECK_EQ(strcmp(buf, "116:33\n"), 0);
 
@@ -610,6 +633,14 @@ static void test_discovery(void) {
     pi.subdevice = 0;
     pi.stream = 0; /* playback */
     CHECK_EQ(ioctl(ctl, SNDRV_CTL_IOCTL_PCM_INFO, &pi), 0);
+    CHECK_EQ(pi.subdevices_count, 16);
+
+    memset(&pi, 0, sizeof(pi));
+    pi.device = 0;
+    pi.subdevice = 0;
+    pi.stream = 1; /* capture */
+    CHECK_EQ(ioctl(ctl, SNDRV_CTL_IOCTL_PCM_INFO, &pi), 0);
+    CHECK_EQ(pi.stream, 1);
     CHECK_EQ(pi.subdevices_count, 16);
     close(ctl);
 }
@@ -1206,6 +1237,115 @@ static void play_one_waveform(int ctl_fd, int64_t vol, int64_t unmuted) {
     close(fd);
 }
 
+static void test_pcm_capture(void) {
+    /* 1. RW capture: READI_FRAMES, POLLIN, PAUSE/RESUME, DRAIN, DROP, wrong-direction EINVAL. */
+    int fd = open("/dev/snd/pcmC0D0c", O_RDWR);
+    CHECK(fd >= 0);
+
+    struct snd_pcm_info pi;
+    memset(&pi, 0, sizeof(pi));
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_INFO, &pi), 0);
+    CHECK_EQ(pi.stream, 1);
+
+    uint8_t dummy[64] = {0};
+    CHECK_ERR(write(fd, dummy, sizeof(dummy)), EINVAL);
+
+    const uint32_t rate = 48000;
+    const uint32_t period = 480; /* 10 ms */
+    uint32_t b = 0;
+    configure_pcm(fd, SNDRV_PCM_ACCESS_RW_INTERLEAVED, SNDRV_PCM_FORMAT_S16_LE,
+                  2, rate, period, 4, NULL, &b, NULL);
+
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_START), 0);
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    CHECK_EQ(poll(&pfd, 1, 1000), 1);
+    CHECK((pfd.revents & POLLIN) != 0);
+
+    int16_t samples[480 * 2];
+    memset(samples, 0, sizeof(samples));
+    struct snd_xferi xfer = {.result = 0, .buf = samples, .frames = period};
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer), 0);
+    CHECK_EQ(xfer.result, period);
+    int nonzero = 0;
+    for (uint32_t i = 0; i < period * 2; i++) {
+        if (samples[i] != 0) nonzero++;
+    }
+    CHECK(nonzero > 0);
+
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_PAUSE, 1), 0);
+    struct snd_pcm_status st;
+    memset(&st, 0, sizeof(st));
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &st), 0);
+    CHECK_EQ(st.state, SNDRV_PCM_STATE_PAUSED);
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_PAUSE, 0), 0);
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &st), 0);
+    CHECK_EQ(st.state, SNDRV_PCM_STATE_RUNNING);
+
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_DRAIN), 0);
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &st), 0);
+    CHECK(st.state == SNDRV_PCM_STATE_DRAINING || st.state == SNDRV_PCM_STATE_SETUP);
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_DROP), 0);
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &st), 0);
+    CHECK_EQ(st.state, SNDRV_PCM_STATE_SETUP);
+    close(fd);
+
+    /* 2. MMAP capture + SYNC_PTR + EPOLLIN | EPOLLET re-triggering while still readable. */
+    fd = open("/dev/snd/pcmC0D0c", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0);
+    configure_pcm(fd, SNDRV_PCM_ACCESS_MMAP_INTERLEAVED, SNDRV_PCM_FORMAT_S16_LE,
+                  2, rate, period, 4, NULL, &b, NULL);
+    /* Lower avail_min to half a period so advancing appl_ptr slightly keeps avail >= avail_min. */
+    struct snd_pcm_sync_ptr sp;
+    sync_ptr_write(fd, 0, period / 2, &sp);
+
+    size_t ring_bytes = (size_t)b * 4;
+    void *ring = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                      SNDRV_PCM_MMAP_OFFSET_DATA);
+    CHECK(ring != MAP_FAILED);
+
+    int ep = epoll_create1(0);
+    CHECK(ep >= 0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.u64 = 0x5150ULL};
+    CHECK_EQ(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev), 0);
+
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_START), 0);
+    struct epoll_event out_ev;
+    CHECK_EQ(epoll_wait(ep, &out_ev, 1, 1000), 1);
+    CHECK((out_ev.events & EPOLLIN) != 0);
+    CHECK_EQ(out_ev.data.u64, 0x5150ULL);
+
+    /* Wait until at least one full period is buffered, consume 10 frames via SYNC_PTR (so avail
+       stays well above avail_min = period / 2 and read(2) is never called), then confirm a later
+       capture burst re-triggers EPOLLIN | EPOLLET. */
+    sync_ptr_read(fd, &sp);
+    while (sp.s.status.hw_ptr < period) {
+        sleep_ms(2);
+        sync_ptr_read(fd, &sp);
+    }
+    sync_ptr_write(fd, 10, period / 2, &sp);
+    /* Drain any edge that arrived during the wait above while keeping avail >= avail_min. */
+    (void)epoll_wait(ep, &out_ev, 1, 0);
+    CHECK_EQ(epoll_wait(ep, &out_ev, 1, 1000), 1);
+    CHECK((out_ev.events & EPOLLIN) != 0);
+    CHECK_EQ(out_ev.data.u64, 0x5150ULL);
+
+    CHECK_EQ(ioctl(fd, SNDRV_PCM_IOCTL_DROP), 0);
+    close(ep);
+    CHECK_EQ(munmap(ring, ring_bytes), 0);
+    close(fd);
+}
+
+static void test_capture_denied(void) {
+    CHECK_ERR(open("/dev/snd/pcmC0D0c", O_RDWR), EACCES);
+    char buf[512];
+    read_file_str("/proc/asound/card0/pcm0c/info", buf, sizeof(buf));
+    CHECK(strstr(buf, "subdevices_avail: 16") != NULL);
+
+    int play = open("/dev/snd/pcmC0D0p", O_RDWR);
+    CHECK(play >= 0);
+    close(play);
+}
+
 static void test_waveform(void) {
     int ctl = open("/dev/snd/controlC0", O_RDWR);
     CHECK(ctl >= 0);
@@ -1226,6 +1366,8 @@ int main(int argc, char **argv) {
         test_absent();
     } else if (strcmp(mode, "waveform") == 0) {
         test_waveform();
+    } else if (strcmp(mode, "capture_denied") == 0) {
+        test_capture_denied();
     } else if (strcmp(mode, "all") == 0) {
         test_discovery();
         test_mixer_conformance();
@@ -1233,6 +1375,7 @@ int main(int argc, char **argv) {
         test_pcm_mmap_poll_pause();
         test_xrun_freewheel_rewind();
         test_concurrency_fork_sigkill();
+        test_pcm_capture();
         test_timer();
     } else {
         fprintf(stderr, "unknown mode: %s\n", mode);

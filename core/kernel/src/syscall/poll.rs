@@ -3272,7 +3272,7 @@ fn arrivals_with(f: &OpenFile, host: fn(&HostEdges) -> [u64; 2], depth: u32) -> 
         FileKind::MessageQueue(q) => q.borrow().arrivals(),
         FileKind::SeccompNotify(l) => l.arrivals(),
         FileKind::AlsaControl { file, .. } => [file.generation(), 0],
-        FileKind::AlsaPcm { file, .. } => [0, file.wake_gen()],
+        FileKind::AlsaPcm { file, .. } => file.arrivals(),
         FileKind::AlsaTimer { file, .. } => [file.wake_gen(), 0],
         FileKind::Device {
             kmsg: Some(user), ..
