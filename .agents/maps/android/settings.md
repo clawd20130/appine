@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full refresh; latest change: added `settings_gpu_dmabuf` switch in Debugging under Vulkan GPU, disabled with `gpu_dmabuf_requires_gpu` while Vulkan GPU is off)
+> Maintained: 2026-12-24 (targeted verification only since the full refresh; latest change: disabled `settings_gpu_dmabuf` with `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`, with matching change-listener guard)
 
 ## Responsibilities
 
@@ -68,7 +68,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
   - Execution mode (`settings_tier`): single-choice Tier 1 / Tier 0 dialog followed by restart confirmation calling `s.setTier`.
   - Graphical display (`settings_gui`): placed above Vulkan GPU; toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGui`.
   - Vulkan GPU (`settings_gpu`): toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpu`; summary switches to `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`.
-  - GPU dma-buf (`settings_gpu_dmabuf`): placed below Vulkan GPU; enabled only when `idle && s.gpu` (shows `gpu_dmabuf_requires_gpu` while `Vulkan GPU` is off, preserving the saved toggle state), and toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpuDmabuf`.
+  - GPU dma-buf (`settings_gpu_dmabuf`): placed below Vulkan GPU; enabled only when `idle && s.gpu && s.gpuAvailable` via shared `gpuDmabufEnabled`/`gpuDmabufSummary` helpers (showing `gpu_dmabuf_requires_gpu` while `Vulkan GPU` is off and `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`, preserving the saved toggle state); the change listener enforces the same guard, and toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpuDmabuf`.
 - When unbound (`service == null`), the 19 service-owned preferences and `privacy` (20 rows total) are disabled; permission rows, diagnostic export, and About rows remain active.
 
 ### About and presentation
