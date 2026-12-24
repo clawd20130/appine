@@ -210,7 +210,7 @@ pub mod pcm_state {
     pub const SUSPENDED: u32 = 7;
     pub const DISCONNECTED: u32 = 8;
 
-    /// Name printed in `/proc/asound/card0/pcm0p/subN/status`.
+    /// Name printed in `/proc/asound/card0/pcm0{p,c}/subN/status`.
     pub const fn name(state: u32) -> &'static str {
         match state {
             OPEN => "OPEN",
@@ -588,27 +588,34 @@ impl SharedRing {
         unsafe { (*self.byte_ptr(offset)).store(val, Ordering::Relaxed) }
     }
 
+    /// Computes `(first_off, first_bytes, rem_bytes)` for a circular ring transfer of up to
+    /// `buffer_frames` frames starting at `start_frame`.
+    fn ring_spans(&self, start_frame: u64, byte_len: usize) -> Option<(usize, usize, usize)> {
+        let fb = self.frame_bytes();
+        let buf_frames = self.params.buffer_frames as usize;
+        if fb == 0 || buf_frames == 0 || byte_len < fb {
+            return None;
+        }
+        let frames = (byte_len / fb).min(buf_frames);
+        let start = (start_frame % buf_frames as u64) as usize;
+        let first_frames = frames.min(buf_frames - start);
+        let first_bytes = first_frames * fb;
+        let rem_bytes = frames * fb - first_bytes;
+        Some((start * fb, first_bytes, rem_bytes))
+    }
+
     /// Copies `src` (whose length must be a multiple of `frame_bytes`) into the ring starting at
     /// `start_frame` (wrapping modulo `buffer_frames`).
     pub fn write_frames(&self, start_frame: u64, src: &[u8]) {
-        let fb = self.frame_bytes();
-        if fb == 0 || src.is_empty() {
+        let Some((first_off, first_bytes, rem_bytes)) = self.ring_spans(start_frame, src.len())
+        else {
             return;
-        }
-        let buf_frames = self.params.buffer_frames as usize;
-        let frames = src.len() / fb;
-        let start = (start_frame % self.params.buffer_frames as u64) as usize;
-        let first_frames = frames.min(buf_frames - start);
-        let first_bytes = first_frames * fb;
-        let first_off = start * fb;
+        };
         for (i, &b) in src[..first_bytes].iter().enumerate() {
             self.store_byte(first_off + i, b);
         }
-        let rem_bytes = frames * fb - first_bytes;
-        if rem_bytes > 0 {
-            for (i, &b) in src[first_bytes..first_bytes + rem_bytes].iter().enumerate() {
-                self.store_byte(i, b);
-            }
+        for (i, &b) in src[first_bytes..first_bytes + rem_bytes].iter().enumerate() {
+            self.store_byte(i, b);
         }
     }
 
@@ -616,20 +623,13 @@ impl SharedRing {
     /// `start_frame` (wrapping modulo `buffer_frames`); the capture counterpart of
     /// [`Self::write_frames`].
     pub fn read_frames(&self, start_frame: u64, dst: &mut [u8]) {
-        let fb = self.frame_bytes();
-        if fb == 0 || dst.is_empty() {
+        let Some((first_off, first_bytes, rem_bytes)) = self.ring_spans(start_frame, dst.len())
+        else {
             return;
-        }
-        let buf_frames = self.params.buffer_frames as usize;
-        let frames = dst.len() / fb;
-        let start = (start_frame % self.params.buffer_frames as u64) as usize;
-        let first_frames = frames.min(buf_frames - start);
-        let first_bytes = first_frames * fb;
-        let first_off = start * fb;
+        };
         for (i, b) in dst[..first_bytes].iter_mut().enumerate() {
             *b = self.load_byte(first_off + i);
         }
-        let rem_bytes = frames * fb - first_bytes;
         for (i, b) in dst[first_bytes..first_bytes + rem_bytes]
             .iter_mut()
             .enumerate()
@@ -675,6 +675,14 @@ impl SharedRing {
         buffered_frames(appl, hw, self.params.buffer_frames as u64, boundary)
     }
 
+    fn running_extra_delay(&self) -> i64 {
+        if self.state.state.load(Ordering::Acquire) == pcm_state::RUNNING {
+            self.state.delay_frames.load(Ordering::Relaxed) as i64
+        } else {
+            0
+        }
+    }
+
     /// Current playback delay in frames (buffered ring frames plus extra host pipeline latency).
     pub fn playback_delay(&self) -> i64 {
         let boundary = self.state.boundary.load(Ordering::Relaxed);
@@ -682,13 +690,7 @@ impl SharedRing {
         let appl = self.state.appl_ptr.load(Ordering::Acquire);
         let hw = self.state.hw_ptr.load(Ordering::Acquire);
         let avail = avail_frames(appl, hw, buf, boundary);
-        let ring_delay = buf as i64 - avail as i64;
-        let extra = if self.state.state.load(Ordering::Acquire) == pcm_state::RUNNING {
-            self.state.delay_frames.load(Ordering::Relaxed) as i64
-        } else {
-            0
-        };
-        ring_delay + extra
+        (buf as i64 - avail as i64) + self.running_extra_delay()
     }
 
     /// Captured frames waiting for the guest to read.
@@ -702,12 +704,7 @@ impl SharedRing {
     /// Current capture delay in frames (unread ring frames plus extra host pipeline latency,
     /// Linux `snd_pcm_delay` for capture).
     pub fn capture_delay(&self) -> i64 {
-        let extra = if self.state.state.load(Ordering::Acquire) == pcm_state::RUNNING {
-            self.state.delay_frames.load(Ordering::Relaxed) as i64
-        } else {
-            0
-        };
-        self.capture_avail().min(i64::MAX as u64) as i64 + extra
+        self.capture_avail().min(i64::MAX as u64) as i64 + self.running_extra_delay()
     }
 
     /// ALSA `avail` for this ring's direction: free frames for playback, unread frames for capture.
@@ -882,51 +879,31 @@ impl SharedRing {
         }
 
         let stop_threshold = self.state.stop_threshold.load(Ordering::Relaxed);
-        let mut status = RenderStatus::Continue;
-        let mut force_wake = false;
-        let new_hw;
-
-        if state == pcm_state::DRAINING {
-            new_hw = add_ptr(hw, to_play as u64, boundary);
-            if (to_play as u64) == avail_to_read {
-                let _ = self.state.state.compare_exchange(
-                    pcm_state::DRAINING,
-                    pcm_state::SETUP,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                force_wake = true;
-                status = RenderStatus::Stop;
-            }
-        } else if to_play < num_frames {
-            // Underrun: either freewheel (PulseAudio/PipeWire: stop_threshold >= boundary) or XRUN.
-            if stop_threshold >= boundary {
-                new_hw = add_ptr(hw, num_frames as u64, boundary);
-            } else {
-                new_hw = add_ptr(hw, to_play as u64, boundary);
-                let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
-                if post_avail >= stop_threshold {
-                    self.state.enter_xrun();
-                    force_wake = true;
-                    status = RenderStatus::Stop;
-                }
-            }
+        let new_hw = if state == pcm_state::DRAINING
+            || (to_play < num_frames && stop_threshold < boundary)
+        {
+            add_ptr(hw, to_play as u64, boundary)
         } else {
-            new_hw = add_ptr(hw, num_frames as u64, boundary);
-            let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
-            if stop_threshold < buf_frames && post_avail >= stop_threshold {
-                self.state.enter_xrun();
-                force_wake = true;
-                status = RenderStatus::Stop;
-            }
-        }
+            add_ptr(hw, num_frames as u64, boundary)
+        };
+        let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
+        let drain_done = state == pcm_state::DRAINING && (to_play as u64) == avail_to_read;
+        let xrun = state != pcm_state::DRAINING
+            && post_avail >= stop_threshold
+            && if to_play < num_frames {
+                stop_threshold < boundary
+            } else {
+                stop_threshold < buf_frames
+            };
+        let stop = drain_done || xrun;
 
-        // Handle finite silence_threshold / silence_size (fill ahead of appl_ptr when low).
-        if silence_size > 0 && silence_size < boundary && status == RenderStatus::Continue {
+        // Handle finite silence_threshold / silence_size (fill ahead of appl_ptr when low,
+        // before publishing `new_hw` so the guest cannot overwrite the same slots concurrently).
+        if silence_size > 0 && silence_size < boundary && !stop {
             let silence_threshold = self.state.silence_threshold.load(Ordering::Relaxed);
             let rem_buffered = buffered_frames(appl, new_hw, buf_frames, boundary);
             if silence_threshold > 0 && rem_buffered < silence_threshold {
-                let free = avail_frames(appl, new_hw, buf_frames, boundary).min(buf_frames);
+                let free = post_avail.min(buf_frames);
                 let to_zero = silence_size.min(free);
                 if to_zero > 0 {
                     self.zero_frames(appl, to_zero);
@@ -935,12 +912,40 @@ impl SharedRing {
         }
 
         self.state.hw_ptr.store(new_hw, Ordering::Release);
+        if drain_done {
+            let _ = self.state.state.compare_exchange(
+                pcm_state::DRAINING,
+                pcm_state::SETUP,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        } else if xrun {
+            self.state.enter_xrun();
+        }
+        self.finish_hw_update(hw, new_hw, post_avail, extra_delay_frames, stop);
+
+        if stop {
+            RenderStatus::Stop
+        } else {
+            RenderStatus::Continue
+        }
+    }
+
+    /// Updates delay, timestamp, `avail_max`, and wakes waiters after `hw_ptr` advances.
+    #[inline]
+    fn finish_hw_update(
+        &self,
+        old_hw: u64,
+        new_hw: u64,
+        post_avail: u64,
+        extra_delay_frames: u32,
+        force_wake: bool,
+    ) {
         self.state
             .delay_frames
             .store(extra_delay_frames, Ordering::Relaxed);
         self.state.update_tstamp();
 
-        let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
         let prev_max = self.state.avail_max.load(Ordering::Relaxed);
         if post_avail > prev_max {
             self.state.avail_max.store(post_avail, Ordering::Relaxed);
@@ -948,12 +953,10 @@ impl SharedRing {
 
         let avail_min = self.state.avail_min.load(Ordering::Relaxed).max(1);
         let period = self.params.period_frames.max(1) as u64;
-        let crossed_period = (hw / period) != (new_hw / period);
+        let crossed_period = (old_hw / period) != (new_hw / period);
         if force_wake || post_avail >= avail_min || crossed_period {
             self.state.signal_wake();
         }
-
-        status
     }
 
     /// Stores one `f32` sample (`[-1.0, 1.0]`, clamped) at `byte_off` in the guest format; the
@@ -1006,50 +1009,18 @@ impl SharedRing {
     /// Same real-time rules as [`Self::render_playback_f32`]. Used by both the Android AAudio
     /// input callback and the deterministic `MockAudioBackend` in tests.
     pub fn capture_f32(&self, input: &[f32], extra_delay_frames: u32) -> RenderStatus {
-        let channels = self.params.channels as usize;
-        if channels == 0 || input.len() < channels {
-            return RenderStatus::Continue;
-        }
-        let bps = self.params.format.bytes_per_sample();
-        self.capture_inner(
-            input.len() / channels,
-            extra_delay_frames,
-            |frame, ring_frame| {
-                let frame_off = ring_frame * (bps * channels);
-                for (ch, &v) in input[frame * channels..(frame + 1) * channels]
-                    .iter()
-                    .enumerate()
-                {
-                    self.write_sample_f32(frame_off + ch * bps, v);
-                }
-            },
-        )
+        self.capture_samples(input, extra_delay_frames, |v| v)
     }
 
     /// Lock-free real-time capture producer for interleaved `i16` input (fallback when a host
     /// device rejects `AAUDIO_FORMAT_PCM_FLOAT`).
     pub fn capture_i16(&self, input: &[i16], extra_delay_frames: u32) -> RenderStatus {
-        let channels = self.params.channels as usize;
-        if channels == 0 || input.len() < channels {
-            return RenderStatus::Continue;
-        }
-        let bps = self.params.format.bytes_per_sample();
-        self.capture_inner(
-            input.len() / channels,
-            extra_delay_frames,
-            |frame, ring_frame| {
-                let frame_off = ring_frame * (bps * channels);
-                for (ch, &v) in input[frame * channels..(frame + 1) * channels]
-                    .iter()
-                    .enumerate()
-                {
-                    self.write_sample_f32(frame_off + ch * bps, f32::from(v) * (1.0 / 32768.0));
-                }
-            },
-        )
+        self.capture_samples(input, extra_delay_frames, |v| {
+            f32::from(v) * (1.0 / 32768.0)
+        })
     }
 
-    /// Stores `num_frames` host frames at `hw_ptr` and advances it, following Linux's capture
+    /// Stores interleaved host input frames at `hw_ptr` and advances it, following Linux's capture
     /// rules: an overrun (`avail >= stop_threshold`) enters `XRUN` and stops the callback.
     ///
     /// Without freewheeling the producer never overwrites frames the guest has not read: frames
@@ -1057,12 +1028,16 @@ impl SharedRing {
     /// (`stop_threshold >= boundary`, PulseAudio/PipeWire), `hw_ptr` always advances by the whole
     /// callback and the oldest unread frames are overwritten, as on Linux hardware.
     #[inline]
-    fn capture_inner(
+    fn capture_samples<T: Copy>(
         &self,
-        num_frames: usize,
+        input: &[T],
         extra_delay_frames: u32,
-        mut write_frame: impl FnMut(usize, usize),
+        to_f32: impl Fn(T) -> f32,
     ) -> RenderStatus {
+        let channels = self.params.channels as usize;
+        if channels == 0 || input.len() < channels {
+            return RenderStatus::Continue;
+        }
         if self.state.state.load(Ordering::Acquire) != pcm_state::RUNNING {
             return RenderStatus::Stop;
         }
@@ -1075,7 +1050,7 @@ impl SharedRing {
         let hw = self.state.hw_ptr.load(Ordering::Acquire);
         let stop_threshold = self.state.stop_threshold.load(Ordering::Relaxed);
         let freewheel = stop_threshold >= boundary;
-        let n = num_frames as u64;
+        let n = (input.len() / channels) as u64;
 
         // (frames of this callback skipped before storing, frames stored, hw_ptr advance)
         let (skip, store, advance) = if freewheel {
@@ -1086,10 +1061,18 @@ impl SharedRing {
             let store = n.min(buf_frames - unread);
             (0, store, store)
         };
+        let bps = self.params.format.bytes_per_sample();
         let buf_len = buf_frames as usize;
         let mut ring_frame = (add_ptr(hw, skip, boundary) % buf_frames) as usize;
         for i in 0..store as usize {
-            write_frame(skip as usize + i, ring_frame);
+            let frame = skip as usize + i;
+            let frame_off = ring_frame * (bps * channels);
+            for (ch, &v) in input[frame * channels..(frame + 1) * channels]
+                .iter()
+                .enumerate()
+            {
+                self.write_sample_f32(frame_off + ch * bps, to_f32(v));
+            }
             ring_frame += 1;
             if ring_frame == buf_len {
                 ring_frame = 0;
@@ -1098,33 +1081,19 @@ impl SharedRing {
 
         let new_hw = add_ptr(hw, advance, boundary);
         self.state.hw_ptr.store(new_hw, Ordering::Release);
-        self.state
-            .delay_frames
-            .store(extra_delay_frames, Ordering::Relaxed);
-        self.state.update_tstamp();
 
         let post_avail = capture_avail_frames(appl, new_hw, boundary);
-        let prev_max = self.state.avail_max.load(Ordering::Relaxed);
-        if post_avail > prev_max {
-            self.state.avail_max.store(post_avail, Ordering::Relaxed);
-        }
-
-        let mut status = RenderStatus::Continue;
-        let mut force_wake = false;
-        if !freewheel && (store < n || post_avail >= stop_threshold) {
+        let xrun = !freewheel && (store < n || post_avail >= stop_threshold);
+        if xrun {
             self.state.enter_xrun();
-            force_wake = true;
-            status = RenderStatus::Stop;
         }
+        self.finish_hw_update(hw, new_hw, post_avail, extra_delay_frames, xrun);
 
-        let avail_min = self.state.avail_min.load(Ordering::Relaxed).max(1);
-        let period = self.params.period_frames.max(1) as u64;
-        let crossed_period = (hw / period) != (new_hw / period);
-        if force_wake || post_avail >= avail_min || crossed_period {
-            self.state.signal_wake();
+        if xrun {
+            RenderStatus::Stop
+        } else {
+            RenderStatus::Continue
         }
-
-        status
     }
 }
 

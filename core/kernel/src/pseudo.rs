@@ -5298,10 +5298,34 @@ fn asound_pcm_dir(direction: crate::audio::Direction) -> &'static [u8] {
 
 /// The stream direction whose `sub<n>` directories `path` holds, if it is a PCM directory.
 fn asound_pcm_direction(path: &[u8]) -> Option<crate::audio::Direction> {
-    use crate::audio::Direction;
-    [Direction::Playback, Direction::Capture]
-        .into_iter()
-        .find(|&d| asound_pcm_dir(d) == path)
+    match path {
+        b"asound/card0/pcm0p/" => Some(crate::audio::Direction::Playback),
+        b"asound/card0/pcm0c/" => Some(crate::audio::Direction::Capture),
+        _ => None,
+    }
+}
+
+/// Formats `/proc/asound/card0/pcm0{p,c}/info` and `sub<n>/info`.
+fn format_asound_pcm_info(
+    direction: crate::audio::Direction,
+    subdevice: usize,
+    count: usize,
+    avail: u32,
+) -> String {
+    format!(
+        "card: 0\n\
+         device: 0\n\
+         subdevice: {subdevice}\n\
+         stream: {}\n\
+         id: Appine PCM\n\
+         name: Appine PCM\n\
+         subname: subdevice #{subdevice}\n\
+         class: 0\n\
+         subclass: 0\n\
+         subdevices_count: {count}\n\
+         subdevices_avail: {avail}\n",
+        direction.proc_name(),
+    )
 }
 
 /// Generates `/proc/asound/*` files when virtual audio is enabled.
@@ -5339,22 +5363,7 @@ fn asound_content(k: &Kernel, path: &[u8]) -> Result<String, Errno> {
             } else {
                 Direction::Playback
             };
-            format!(
-                "card: 0\n\
-                 device: 0\n\
-                 subdevice: 0\n\
-                 stream: {}\n\
-                 id: Appine PCM\n\
-                 name: Appine PCM\n\
-                 subname: subdevice #0\n\
-                 class: 0\n\
-                 subclass: 0\n\
-                 subdevices_count: {}\n\
-                 subdevices_avail: {}\n",
-                d.proc_name(),
-                d.max_substreams(),
-                card.available_substreams(d)
-            )
+            format_asound_pcm_info(d, 0, d.max_substreams(), card.available_substreams(d))
         }
         p if p.ends_with(b"/") => return Err(Errno::EISDIR),
         _ => return Err(Errno::EINVAL),
@@ -5378,21 +5387,7 @@ fn asound_sub_content(
     let slot = card.substream_snapshot(direction, index);
     Ok(match name {
         b"" => return Err(Errno::EISDIR),
-        b"info" => format!(
-            "card: 0\n\
-             device: 0\n\
-             subdevice: {index}\n\
-             stream: {}\n\
-             id: Appine PCM\n\
-             name: Appine PCM\n\
-             subname: subdevice #{index}\n\
-             class: 0\n\
-             subclass: 0\n\
-             subdevices_count: 1\n\
-             subdevices_avail: {}\n",
-            direction.proc_name(),
-            u32::from(slot.is_none())
-        ),
+        b"info" => format_asound_pcm_info(direction, index, 1, u32::from(slot.is_none())),
         b"status" => match slot {
             None => "closed\n".to_owned(),
             Some(s) => match s.ring {

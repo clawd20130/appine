@@ -249,45 +249,53 @@ unsafe extern "C" fn data_callback(
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
-    if ctx.direction == Direction::Capture {
-        // Frames the device captured that this app has not consumed yet: the host part of the
-        // ALSA capture delay.
-        let backlog = unsafe {
-            AAudioStream_getFramesWritten(stream).saturating_sub(AAudioStream_getFramesRead(stream))
+    let status = match ctx.direction {
+        Direction::Capture => {
+            // Frames the device captured that this app has not consumed yet: the host part of the
+            // ALSA capture delay.
+            let backlog = unsafe {
+                AAudioStream_getFramesWritten(stream)
+                    .saturating_sub(AAudioStream_getFramesRead(stream))
+            }
+            .clamp(0, 65_536) as u32;
+            if ctx.use_i16 {
+                let input =
+                    unsafe { std::slice::from_raw_parts(audio_data.cast::<i16>(), samples) };
+                ctx.ring.capture_i16(input, backlog)
+            } else {
+                let input =
+                    unsafe { std::slice::from_raw_parts(audio_data.cast::<f32>(), samples) };
+                ctx.ring.capture_f32(input, backlog)
+            }
         }
-        .clamp(0, 65_536) as u32;
-        let status = if ctx.use_i16 {
-            let input = unsafe { std::slice::from_raw_parts(audio_data.cast::<i16>(), samples) };
-            ctx.ring.capture_i16(input, backlog)
-        } else {
-            let input = unsafe { std::slice::from_raw_parts(audio_data.cast::<f32>(), samples) };
-            ctx.ring.capture_f32(input, backlog)
-        };
-        return match status {
-            RenderStatus::Continue => AAUDIO_CALLBACK_RESULT_CONTINUE,
-            RenderStatus::Stop => AAUDIO_CALLBACK_RESULT_STOP,
-        };
-    }
-
-    // Estimate host pipeline delay from AAudio timestamp, falling back to burst size.
-    let mut frame_pos: i64 = 0;
-    let mut time_ns: i64 = 0;
-    let extra_delay = if unsafe {
-        AAudioStream_getTimestamp(stream, libc::CLOCK_MONOTONIC, &mut frame_pos, &mut time_ns)
-    } == AAUDIO_OK
-    {
-        let written = unsafe { AAudioStream_getFramesWritten(stream) };
-        written.saturating_sub(frame_pos).clamp(0, 65_536) as u32
-    } else {
-        unsafe { AAudioStream_getFramesPerBurst(stream) }.max(0) as u32
-    };
-
-    let status = if ctx.use_i16 {
-        let out = unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<i16>(), samples) };
-        ctx.ring.render_playback_i16(out, extra_delay)
-    } else {
-        let out = unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), samples) };
-        ctx.ring.render_playback_f32(out, extra_delay)
+        Direction::Playback => {
+            // Estimate host pipeline delay from AAudio timestamp, falling back to burst size.
+            let mut frame_pos: i64 = 0;
+            let mut time_ns: i64 = 0;
+            let extra_delay = if unsafe {
+                AAudioStream_getTimestamp(
+                    stream,
+                    libc::CLOCK_MONOTONIC,
+                    &mut frame_pos,
+                    &mut time_ns,
+                )
+            } == AAUDIO_OK
+            {
+                let written = unsafe { AAudioStream_getFramesWritten(stream) };
+                written.saturating_sub(frame_pos).clamp(0, 65_536) as u32
+            } else {
+                unsafe { AAudioStream_getFramesPerBurst(stream) }.max(0) as u32
+            };
+            if ctx.use_i16 {
+                let out =
+                    unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<i16>(), samples) };
+                ctx.ring.render_playback_i16(out, extra_delay)
+            } else {
+                let out =
+                    unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), samples) };
+                ctx.ring.render_playback_f32(out, extra_delay)
+            }
+        }
     };
 
     match status {
@@ -337,7 +345,7 @@ impl NativeStream {
         ring: &Arc<SharedRing>,
         owner: &Weak<AndroidAudioStream>,
     ) -> Result<Self, AAudioResult> {
-        // Prefer FLOAT output for headroom and uniform conversion; fall back to I16 if rejected.
+        // Prefer FLOAT for headroom and uniform conversion; fall back to I16 if rejected.
         match Self::open_with_format(params, ring, owner, AAUDIO_FORMAT_PCM_FLOAT) {
             Ok(s) => Ok(s),
             Err(_) => Self::open_with_format(params, ring, owner, AAUDIO_FORMAT_PCM_I16),
@@ -576,6 +584,17 @@ impl AndroidAudioStream {
             self.ring.state().mark_disconnected();
         }
     }
+
+    fn handle_state_rc(&self, rc: AAudioResult) -> Result<(), Errno> {
+        match rc {
+            AAUDIO_OK => Ok(()),
+            AAUDIO_ERROR_DISCONNECTED => {
+                self.enqueue_reconnect(rc);
+                Ok(())
+            }
+            _ => Err(Errno::EIO),
+        }
+    }
 }
 
 impl AudioStream for AndroidAudioStream {
@@ -592,15 +611,7 @@ impl AudioStream for AndroidAudioStream {
                 slot.native.insert(opened)
             }
         };
-        let rc = unsafe { AAudioStream_requestStart(native.raw) };
-        if rc == AAUDIO_OK {
-            Ok(())
-        } else if rc == AAUDIO_ERROR_DISCONNECTED {
-            self.enqueue_reconnect(rc);
-            Ok(())
-        } else {
-            Err(Errno::EIO)
-        }
+        self.handle_state_rc(unsafe { AAudioStream_requestStart(native.raw) })
     }
 
     fn stop(&self) {
@@ -632,14 +643,7 @@ impl AudioStream for AndroidAudioStream {
                 AAudioStream_requestStart(native.raw)
             }
         };
-        if rc == AAUDIO_OK {
-            Ok(())
-        } else if rc == AAUDIO_ERROR_DISCONNECTED {
-            self.enqueue_reconnect(rc);
-            Ok(())
-        } else {
-            Err(Errno::EIO)
-        }
+        self.handle_state_rc(rc)
     }
 
     fn close(&self) {
@@ -692,32 +696,7 @@ impl AndroidAudioBackend {
             *guard = Some(handle);
         }
     }
-}
 
-fn reconnect_loop(queue: Arc<ReconnectQueue>, shutdown: Arc<AtomicBool>) {
-    loop {
-        let batch = {
-            let mut g = lock_unpoisoned(&queue.state);
-            while !g.shutdown && g.pending.is_empty() {
-                g = queue.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
-            }
-            if g.shutdown {
-                return;
-            }
-            std::mem::take(&mut g.pending)
-        };
-        for weak in batch {
-            if shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            if let Some(stream) = weak.upgrade() {
-                stream.reconnect(&shutdown);
-            }
-        }
-    }
-}
-
-impl AndroidAudioBackend {
     /// Opens a shared AAudio stream in `params.direction` bound to `ring` (playback or capture).
     fn open_stream(
         &self,
@@ -771,6 +750,29 @@ impl AndroidAudioBackend {
             list.push(weak);
         }
         Ok(stream)
+    }
+}
+
+fn reconnect_loop(queue: Arc<ReconnectQueue>, shutdown: Arc<AtomicBool>) {
+    loop {
+        let batch = {
+            let mut g = lock_unpoisoned(&queue.state);
+            while !g.shutdown && g.pending.is_empty() {
+                g = queue.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+            if g.shutdown {
+                return;
+            }
+            std::mem::take(&mut g.pending)
+        };
+        for weak in batch {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(stream) = weak.upgrade() {
+                stream.reconnect(&shutdown);
+            }
+        }
     }
 }
 

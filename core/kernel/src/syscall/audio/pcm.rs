@@ -218,6 +218,52 @@ impl AlsaPcmFile {
         Ok((ring, inner.stream.clone()))
     }
 
+    /// Validates that this substream matches `expected` direction and has a configured ring,
+    /// returning the ring and its non-zero frame byte size.
+    fn ring_for_direction(&self, expected: Direction) -> Result<(Arc<SharedRing>, usize), Errno> {
+        if self.direction != expected {
+            return Err(Errno::EINVAL);
+        }
+        let ring = self.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
+        let fb = ring.frame_bytes();
+        if fb == 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok((ring, fb))
+    }
+
+    /// Transitions `from` -> `to` via `AudioStream::pause(pause)` off the BKL, rolling back
+    /// `state` if the host backend fails. Returns `Ok(false)` if the stream was not in `from`.
+    fn transition_pause(
+        &self,
+        cx: &mut Cx<'_>,
+        from: u32,
+        to: u32,
+        pause: bool,
+    ) -> Result<bool, Errno> {
+        let (ring, stream) = self.ring_and_stream()?;
+        let st = ring.state();
+        if st
+            .state
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if let Some(s) = stream
+            && let Err(e) = cx.unlocked(|| s.pause(pause))
+        {
+            let _ = st
+                .state
+                .compare_exchange(to, from, Ordering::AcqRel, Ordering::Relaxed);
+            return Err(e);
+        }
+        st.record_trigger_tstamp();
+        st.update_tstamp();
+        self.note_guest_change();
+        Ok(true)
+    }
+
     /// Starts a prepared playback stream once `start_threshold` frames are buffered. Capture
     /// starts only on `START` or a large enough read (as on Linux, appl_ptr updates never start
     /// it).
@@ -389,16 +435,9 @@ fn pcm_write_frames(
     user_buf: u64,
     frames: u64,
 ) -> Result<u64, Errno> {
-    if pcm.direction != Direction::Playback {
-        return Err(Errno::EINVAL);
-    }
-    let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
+    let (ring, fb) = pcm.ring_for_direction(Direction::Playback)?;
     if frames == 0 {
         return Ok(0);
-    }
-    let fb = ring.frame_bytes();
-    if fb == 0 {
-        return Err(Errno::EINVAL);
     }
     let max_chunk_frames = (65_536usize / fb).max(1) as u64;
     let mut scratch = Vec::new();
@@ -428,12 +467,8 @@ pub(in crate::syscall) fn pcm_write_slice(
     data: &[u8],
 ) -> Result<usize, Errno> {
     // A capture device has no write(2) (Linux: no `write` file operation).
-    if pcm.direction != Direction::Playback {
-        return Err(Errno::EINVAL);
-    }
-    let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
-    let fb = ring.frame_bytes();
-    if fb == 0 || data.len() < fb {
+    let (ring, fb) = pcm.ring_for_direction(Direction::Playback)?;
+    if data.len() < fb {
         return Err(Errno::EINVAL);
     }
     let frames = (data.len() / fb) as u64;
@@ -546,16 +581,9 @@ fn pcm_read_frames(
     user_buf: u64,
     frames: u64,
 ) -> Result<u64, Errno> {
-    if pcm.direction != Direction::Capture {
-        return Err(Errno::EINVAL);
-    }
-    let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
+    let (ring, fb) = pcm.ring_for_direction(Direction::Capture)?;
     if frames == 0 {
         return Ok(0);
-    }
-    let fb = ring.frame_bytes();
-    if fb == 0 {
-        return Err(Errno::EINVAL);
     }
     let max_chunk_frames = (65_536usize / fb).max(1) as u64;
     let mut scratch = Vec::new();
@@ -585,12 +613,8 @@ pub(in crate::syscall) fn pcm_read_slice(
     buf: &mut [u8],
 ) -> Result<usize, Errno> {
     // A playback device has no read(2) (Linux: no `read` file operation).
-    if pcm.direction != Direction::Capture {
-        return Err(Errno::EINVAL);
-    }
-    let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
-    let fb = ring.frame_bytes();
-    if fb == 0 || buf.len() < fb {
+    let (ring, fb) = pcm.ring_for_direction(Direction::Capture)?;
+    if buf.len() < fb {
         return Err(Errno::EINVAL);
     }
     let frames = (buf.len() / fb) as u64;
@@ -998,60 +1022,21 @@ pub(in crate::syscall) fn pcm_ioctl(
         SNDRV_PCM_IOCTL_PAUSE => {
             // Linux ALSA passes pause enable (0/1) directly by value in `arg`.
             let enable = arg != 0;
-            let (ring, stream) = pcm.ring_and_stream()?;
-            let (expected, target) = if enable {
+            let (from, to) = if enable {
                 (pcm_state::RUNNING, pcm_state::PAUSED)
             } else {
                 (pcm_state::PAUSED, pcm_state::RUNNING)
             };
-            let st = ring.state();
-            if st
-                .state
-                .compare_exchange(expected, target, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            if !pcm.transition_pause(cx, from, to, enable)? {
                 return Err(Errno::EBADFD);
             }
-            if let Some(s) = stream
-                && let Err(e) = cx.unlocked(|| s.pause(enable))
-            {
-                let _ = st.state.compare_exchange(
-                    target,
-                    expected,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                return Err(e);
-            }
-            st.record_trigger_tstamp();
-            st.update_tstamp();
-            pcm.note_guest_change();
             Ok(0)
         }
         SNDRV_PCM_IOCTL_RESUME => {
-            let (ring, stream) = pcm.ring_and_stream()?;
-            let st = ring.state();
-            let cur = st.state.load(Ordering::Acquire);
-            if matches!(cur, pcm_state::SUSPENDED | pcm_state::PAUSED)
-                && st
-                    .state
-                    .compare_exchange(cur, pcm_state::RUNNING, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                if let Some(s) = stream
-                    && let Err(e) = cx.unlocked(|| s.pause(false))
-                {
-                    let _ = st.state.compare_exchange(
-                        pcm_state::RUNNING,
-                        cur,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    );
-                    return Err(e);
-                }
-                st.record_trigger_tstamp();
-                st.update_tstamp();
-                pcm.note_guest_change();
+            let (ring, _) = pcm.ring_and_stream()?;
+            let cur = ring.state().state.load(Ordering::Acquire);
+            if matches!(cur, pcm_state::SUSPENDED | pcm_state::PAUSED) {
+                let _ = pcm.transition_pause(cx, cur, pcm_state::RUNNING, false)?;
             }
             Ok(0)
         }

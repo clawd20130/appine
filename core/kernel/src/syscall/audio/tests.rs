@@ -1007,12 +1007,7 @@ fn pcm_mmap_interleaved_sync_ptr_and_pollout_epoll() {
             .unwrap();
 
         // Advance appl_ptr to 1024 via SYNC_PTR (APPL flag CLEAR => set appl_ptr).
-        let mut sp = [0u8; 136];
-        w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN); // keep avail_min, SET appl_ptr
-        w_u64(&mut sp, 72, 1024);
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
-        let sp: [u8; 136] = get(cx, addr).unwrap();
+        let sp = sync_ptr_set_appl(cx, addr, pcm, 1024);
         assert_eq!(r_u32(&sp, 8), pcm_state::RUNNING); // auto-started!
         assert_eq!(r_u64(&sp, 72), 1024);
         assert_eq!(r_u64(&sp, 80), 256);
@@ -1103,15 +1098,7 @@ fn pcm_mmap_interleaved_sync_ptr_and_pollout_epoll() {
         fs::close(cx, ep_et).unwrap();
 
         // SYNC_PTR with APPL flag SET reads back hw_ptr == 768 (512 + 256) and appl_ptr == 1024.
-        let mut sp = [0u8; 136];
-        w_u32(
-            &mut sp,
-            0,
-            SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN,
-        );
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
-        let sp: [u8; 136] = get(cx, addr).unwrap();
+        let sp = sync_ptr_read(cx, addr, pcm);
         assert_eq!(r_u64(&sp, 16), 768);
         assert_eq!(r_u64(&sp, 72), 1024);
 
@@ -1396,6 +1383,29 @@ fn pcm_fork_mmap_lifetime_and_machine_shutdown_zero_leaks() {
     assert!(mock2.shutdown_count.load(Ordering::SeqCst) >= 1);
     drop(machine);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SNDRV_PCM_IOCTL_SYNC_PTR` setting `appl_ptr` (keeping `avail_min` unchanged).
+fn sync_ptr_set_appl(cx: &mut Cx<'_>, addr: u64, fd: i32, appl: u64) -> [u8; 136] {
+    let mut sp = [0u8; 136];
+    w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN);
+    w_u64(&mut sp, 72, appl);
+    put(cx, addr, sp).unwrap();
+    fs::ioctl(cx, fd, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
+    get(cx, addr).unwrap()
+}
+
+/// `SNDRV_PCM_IOCTL_SYNC_PTR` reading status, `hw_ptr`, `appl_ptr`, and `avail_min`.
+fn sync_ptr_read(cx: &mut Cx<'_>, addr: u64, fd: i32) -> [u8; 136] {
+    let mut sp = [0u8; 136];
+    w_u32(
+        &mut sp,
+        0,
+        SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN,
+    );
+    put(cx, addr, sp).unwrap();
+    fs::ioctl(cx, fd, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
+    get(cx, addr).unwrap()
 }
 
 /// `SNDRV_PCM_IOCTL_STATUS`: (state, appl_ptr, hw_ptr, delay, avail).
@@ -1907,12 +1917,7 @@ fn capture_mmap_sync_ptr_and_pollin_epoll() {
         .unwrap();
 
         // Moving appl_ptr through SYNC_PTR never starts capture (alsa-lib issues START).
-        let mut sp = [0u8; 136];
-        w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN);
-        w_u64(&mut sp, 72, 0);
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
-        let sp: [u8; 136] = get(cx, addr).unwrap();
+        let sp = sync_ptr_set_appl(cx, addr, pcm, 0);
         assert_eq!(r_u32(&sp, 8), pcm_state::PREPARED);
         assert!(!mock.latest_stream().unwrap().started.load(Ordering::SeqCst));
 
@@ -1942,15 +1947,7 @@ fn capture_mmap_sync_ptr_and_pollin_epoll() {
         assert_eq!(r_u64(&out_ev, 8), 0xcafe);
 
         // SYNC_PTR reads hw_ptr; the guest reads the frames straight from its mapping.
-        let mut sp = [0u8; 136];
-        w_u32(
-            &mut sp,
-            0,
-            SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN,
-        );
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
-        let sp: [u8; 136] = get(cx, addr).unwrap();
+        let sp = sync_ptr_read(cx, addr, pcm);
         assert_eq!(r_u32(&sp, 8), pcm_state::RUNNING);
         assert_eq!(r_u64(&sp, 16), 300);
         assert_eq!(r_u64(&sp, 72), 0);
@@ -1961,11 +1958,7 @@ fn capture_mmap_sync_ptr_and_pollin_epoll() {
         assert!(samples.chunks_exact(2).all(|f| f == [16384, -16384]));
 
         // Committing appl_ptr consumes them: no more POLLIN.
-        let mut sp = [0u8; 136];
-        w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN);
-        w_u64(&mut sp, 72, 300);
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
+        sync_ptr_set_appl(cx, addr, pcm, 300);
         let (_, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
         assert_eq!((appl, hw, avail), (300, 300, 0));
         assert_eq!(poll_one(cx, addr, pcm, POLLIN | POLLRDNORM), 0);
@@ -2002,11 +1995,7 @@ fn capture_mmap_sync_ptr_and_pollin_epoll() {
             1
         );
         // Consume only 10 frames via SYNC_PTR (avail = 290 >= 256, no read(2) drain): quiet.
-        let mut sp = [0u8; 136];
-        w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN);
-        w_u64(&mut sp, 72, 310);
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
+        sync_ptr_set_appl(cx, addr, pcm, 310);
         assert_eq!(
             poll::epoll_pwait(cx, ep_et, addr + 256, 4, now(), 0, 0).unwrap(),
             0
