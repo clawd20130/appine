@@ -1,6 +1,7 @@
 package io.github.mthli.appine
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import androidx.core.content.edit
 
@@ -70,9 +71,13 @@ internal object Settings {
      * Whether to enable experimental GPU dma-buf emulation over AHB and EGL display import
      * (off by default, effective at the next kernel start when [gpu] is enabled).
      */
-    fun gpuDmabuf(context: Context): Boolean = prefs(context).getBoolean(KEY_GPU_DMABUF, false)
+    fun gpuDmabuf(context: Context): Boolean = gpuDmabuf(prefs(context))
 
-    fun setGpuDmabuf(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GPU_DMABUF, on) }
+    internal fun gpuDmabuf(prefs: SharedPreferences): Boolean = prefs.getBoolean(KEY_GPU_DMABUF, false)
+
+    fun setGpuDmabuf(context: Context, on: Boolean) = setGpuDmabuf(prefs(context), on)
+
+    internal fun setGpuDmabuf(prefs: SharedPreferences, on: Boolean) = prefs.edit { putBoolean(KEY_GPU_DMABUF, on) }
 
     /**
      * Whether to enable the experimental Wayland graphical display compositor (off by default,

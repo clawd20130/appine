@@ -91,13 +91,29 @@ internal object Diagnostics {
         appendLine("Appine ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}, ${BuildConfig.BUILD_TYPE})")
         appendLine("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}, " +
             "${Build.SUPPORTED_ABIS.firstOrNull()}, page size ${Os.sysconf(OsConstants._SC_PAGESIZE)}")
-        val gpu = if (Settings.gpu(context)) {
-            if (Settings.gpuDmabuf(context)) ", Vulkan GPU (dma-buf)" else ", Vulkan GPU"
+        appendLine(formatRuntimeLine(
+            distro = Rootfs.installed(context)?.label,
+            tier = Settings.tier(context),
+            gpu = Settings.gpu(context),
+            gpuDmabuf = Settings.gpuDmabuf(context),
+            gui = Settings.gui(context),
+        ))
+    }
+
+    internal fun formatRuntimeLine(
+        distro: String?,
+        tier: Int,
+        gpu: Boolean,
+        gpuDmabuf: Boolean,
+        gui: Boolean,
+    ): String {
+        val gpuLabel = if (gpu) {
+            if (gpuDmabuf) ", Vulkan GPU (dma-buf)" else ", Vulkan GPU"
         } else {
             ""
         }
-        val gui = if (Settings.gui(context)) ", Wayland GUI" else ""
-        appendLine("${Rootfs.installed(context)?.label ?: "unknown distribution"}, Tier ${Settings.tier(context)}$gpu$gui")
+        val guiLabel = if (gui) ", Wayland GUI" else ""
+        return "${distro ?: "unknown distribution"}, Tier $tier$gpuLabel$guiLabel"
     }
 
     /** Called off the main thread, only after the settings page has authorized this export. */

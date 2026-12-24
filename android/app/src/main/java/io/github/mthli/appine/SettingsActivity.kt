@@ -218,7 +218,9 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             widgetLayoutResource = R.layout.preference_switch
             setOnPreferenceChangeListener { _, value ->
                 val s = service ?: return@setOnPreferenceChangeListener false
-                if (s.machine == 0L || s.switching != null || !s.gpu) return@setOnPreferenceChangeListener false
+                if (!gpuDmabufEnabled(s.machine != 0L, s.switching != null, s.gpu, s.gpuAvailable)) {
+                    return@setOnPreferenceChangeListener false
+                }
                 confirmGpuDmabuf(value as Boolean)
                 // Only the service's restart changes the saved value and switch state.
                 false
@@ -610,8 +612,11 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         tier.set(getString(if (s.tier == 0) R.string.tier_0_summary else R.string.tier_1_summary), idle)
         val gpuSummary = if (running && s.gpu && !s.gpuAvailable) R.string.gpu_unavailable else R.string.gpu_summary
         gpu.set(getString(gpuSummary), idle, s.gpu)
-        val gpuDmabufSummary = if (s.gpu) R.string.gpu_dmabuf_summary else R.string.gpu_dmabuf_requires_gpu
-        gpuDmabuf.set(getString(gpuDmabufSummary), idle && s.gpu, s.gpuDmabuf)
+        gpuDmabuf.set(
+            getString(gpuDmabufSummary(running, s.gpu, s.gpuAvailable)),
+            gpuDmabufEnabled(running, sw != null, s.gpu, s.gpuAvailable),
+            s.gpuDmabuf,
+        )
         gui.set(getString(R.string.gui_summary), idle, s.gui)
         account.entries = (listOf(getString(R.string.login_auto_choice), ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
         account.entryValues = (listOf(ConsolePty.LOGIN_AUTO, ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
@@ -974,6 +979,23 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             "application/x-compressed-tar",
             "application/octet-stream",
         )
+
+        internal fun gpuDmabufEnabled(
+            running: Boolean,
+            switching: Boolean,
+            gpu: Boolean,
+            gpuAvailable: Boolean,
+        ): Boolean = running && !switching && gpu && gpuAvailable
+
+        internal fun gpuDmabufSummary(
+            running: Boolean,
+            gpu: Boolean,
+            gpuAvailable: Boolean,
+        ): Int = when {
+            !gpu -> R.string.gpu_dmabuf_requires_gpu
+            running && !gpuAvailable -> R.string.gpu_unavailable
+            else -> R.string.gpu_dmabuf_summary
+        }
     }
 }
 
