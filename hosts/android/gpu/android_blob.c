@@ -7,7 +7,6 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 
 // A socket carrying an AHardwareBuffer preserves gralloc's metadata and every
 // fd in its native handle. The receiver imports it on the same physical device.
@@ -85,41 +84,17 @@ VkResult appine_import_blob(VkDevice device, AHardwareBuffer *buffer, uint32_t i
     return result;
 }
 
-uint32_t appine_probe_ahb_blob_memory_types(
-    VkPhysicalDevice physical_device,
-    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_families,
-    PFN_vkCreateDevice create_device,
-    PFN_vkGetDeviceProcAddr get_device_proc_addr) {
-    if (!physical_device || !get_queue_families || !create_device || !get_device_proc_addr)
-        return 0;
-
-    uint32_t family_count = 0;
-    get_queue_families(physical_device, &family_count, NULL);
-    if (!family_count)
-        return 0;
-
-    VkQueueFamilyProperties *families = calloc(family_count, sizeof(*families));
-    if (!families)
-        return 0;
-    get_queue_families(physical_device, &family_count, families);
-    uint32_t family = 0;
-    bool has_queue = false;
-    for (uint32_t i = 0; i < family_count; i++) {
-        if (families[i].queueCount > 0) {
-            family = i;
-            has_queue = true;
-            break;
-        }
-    }
-    free(families);
-    if (!has_queue)
+uint32_t appine_probe_ahb_blob_memory_types(VkPhysicalDevice physical_device, uint32_t queue_family,
+                                            PFN_vkCreateDevice create_device,
+                                            PFN_vkGetDeviceProcAddr get_device_proc_addr) {
+    if (!physical_device || !create_device || !get_device_proc_addr)
         return 0;
 
     const float priority = 1.0f;
     const char *const ext = "VK_ANDROID_external_memory_android_hardware_buffer";
     const VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = family,
+        .queueFamilyIndex = queue_family,
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
@@ -142,8 +117,8 @@ uint32_t appine_probe_ahb_blob_memory_types(
         (PFN_vkDestroyDevice)get_device_proc_addr(device, "vkDestroyDevice");
 
     if (get_props) {
-        const long page = sysconf(_SC_PAGESIZE);
-        const uint32_t size = (page > 0 && page <= UINT32_MAX) ? (uint32_t)page : 4096u;
+        const int page = getpagesize();
+        const uint32_t size = page > 0 ? (uint32_t)page : 4096u;
         const AHardwareBuffer_Desc desc = {
             .width = size,
             .height = 1,

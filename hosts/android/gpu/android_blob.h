@@ -24,11 +24,9 @@ int appine_send_blob(int fd, VkDevice device, VkDeviceMemory memory);
 int appine_export_android_blob(VkDevice device, VkDeviceMemory memory);
 
 // Probes which host memory types support AHARDWAREBUFFER_FORMAT_BLOB on
-// physical_device using a short-lived VkDevice and 1-page BLOB AHB. Returns
-// memoryTypeBits, or 0 on failure.
-uint32_t appine_probe_ahb_blob_memory_types(
-    VkPhysicalDevice physical_device,
-    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_families,
-    PFN_vkCreateDevice create_device,
-    PFN_vkGetDeviceProcAddr get_device_proc_addr);
+// physical_device using a short-lived VkDevice on queue_family and a 1-page
+// BLOB AHB. Returns memoryTypeBits, or 0 on failure.
+uint32_t appine_probe_ahb_blob_memory_types(VkPhysicalDevice physical_device, uint32_t queue_family,
+                                            PFN_vkCreateDevice create_device,
+                                            PFN_vkGetDeviceProcAddr get_device_proc_addr);
 #endif

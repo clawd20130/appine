@@ -10,6 +10,7 @@
 #include "transport.h"
 #include "vkr_context.h"
 #include "vkr_device_memory.h"
+#include "vkr_physical_device.h"
 #include "vkr_renderer.h"
 #include "android_blob.h"
 #include <fcntl.h>
@@ -348,6 +349,134 @@ static VkResult resource_properties_out(uint32_t res_id, uint32_t *types, uint64
 
 static VkResult resource_properties(uint32_t res_id) {
     return resource_properties_out(res_id, NULL, NULL);
+}
+
+static uint32_t host_visible_mask(const VkPhysicalDeviceMemoryProperties *p) {
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < p->memoryTypeCount && i < 32; i++)
+        if (p->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            mask |= 1u << i;
+    return mask;
+}
+
+// Tests AHB BLOB memory-type probing, HOST_VISIBLE filtering, fallback on probe
+// failure or masks without coherent overlap, reverse-route mask restriction,
+// and the vkAllocateMemory guard (runs in both base and dmabuf builds).
+static void ahb_blob_memory_type_scenarios(void) {
+    struct vkr_context *saved_ctx = ctx;
+    VkPhysicalDevice saved_phys = physical_device;
+    VkDevice saved_dev = device;
+
+    EXPECT(appine_probe_ahb_blob_memory_types(VK_NULL_HANDLE, 0, NULL, NULL) == 0);
+
+    // 1. Adreno 829 BLOB mask (0x12: types 1 and 4 only). Types 5, 6, 7 lose
+    // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED; only type 4 remains visible.
+    printf("== ahb blob memory types: adreno 829 mask 0x12\n");
+    fake_host_blob_memory_types(0x12);
+    ctx = vkr_context_create(20, retire, 4, "ahb-mask");
+    EXPECT(ctx != NULL);
+    if (ctx) {
+        setup();
+        struct vkr_physical_device *phys = object(2);
+        EXPECT(phys->appine_ahb_blob_memory_types == 0x12);
+        VkPhysicalDeviceMemoryProperties p1 = {0};
+        DISPATCH_VOID(vkGetPhysicalDeviceMemoryProperties, .physicalDevice = physical_device,
+                      .pMemoryProperties = &p1);
+        VkPhysicalDeviceMemoryProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        DISPATCH_VOID(vkGetPhysicalDeviceMemoryProperties2, .physicalDevice = physical_device,
+                      .pMemoryProperties = &p2);
+        EXPECT(host_visible_mask(&p1) == 0x10);
+        EXPECT(memcmp(&p1, &p2.memoryProperties, sizeof(p1)) == 0);
+        EXPECT(p1.memoryTypes[4].propertyFlags ==
+               (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        for (uint32_t i = 5; i <= 7; i++)
+            EXPECT(p1.memoryTypes[i].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        create_device(false);
+        EXPECT(allocate(90, 4, 4096, 0, 0, false));
+        EXPECT(fake_host_last_memory_type() == 4);
+        EXPECT(export_blob(900, 90, 4096, VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE));
+
+        // Defensive vkAllocateMemory guard rejects disallowed types before host allocation.
+        const VkMemoryPropertyFlags orig_flags = phys->memory_properties.memoryTypes[5].propertyFlags;
+        phys->memory_properties.memoryTypes[5].propertyFlags |=
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        EXPECT(!allocate(91, 5, 4096, 0, 0, false));
+        EXPECT(last_ret == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        EXPECT(!vkr_context_get_object(ctx, 91));
+        EXPECT(fake_host_last_memory_type() == 4);
+        phys->memory_properties.memoryTypes[5].propertyFlags = orig_flags;
+
+        free_memory(90);
+        vkr_context_destroy_resource(ctx, 900);
+        DISPATCH_VOID(vkDestroyDevice, .device = device);
+        DISPATCH_VOID(vkDestroyInstance, .instance = (VkInstance)ctx->instance);
+        vkr_context_destroy(ctx);
+    }
+
+    // 2. Disjoint mask (0x02), non-coherent-only host-visible mask (0x08, type 3),
+    // and probe failures must keep all coherent host-visible types (0xf0) intact.
+    const struct {
+        const char *name;
+        uint32_t blob_mask;
+        int fail_alloc;
+        int fail_props;
+    } fallbacks[] = {
+        {"disjoint mask 0x02", 0x02, 0, 0},
+        {"non-coherent mask 0x08", 0x08, 0, 0},
+        {"AHB allocate failure", 0x12, 1, 0},
+        {"AHB properties failure", 0x12, 0, 1},
+    };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+        printf("== ahb blob memory types fallback: %s\n", fallbacks[i].name);
+        fake_host_blob_memory_types(fallbacks[i].blob_mask);
+        fake_host_fail_allocations(fallbacks[i].fail_alloc);
+        fake_host_fail_ahb_properties(fallbacks[i].fail_props);
+        ctx = vkr_context_create((uint32_t)(21 + i), retire, 4, "ahb-fb");
+        EXPECT(ctx != NULL);
+        if (!ctx)
+            continue;
+        setup();
+        struct vkr_physical_device *phys = object(2);
+        EXPECT(phys->appine_ahb_blob_memory_types == ~0u);
+        VkPhysicalDeviceMemoryProperties p = {0};
+        DISPATCH_VOID(vkGetPhysicalDeviceMemoryProperties, .physicalDevice = physical_device,
+                      .pMemoryProperties = &p);
+        EXPECT(host_visible_mask(&p) == 0xf0);
+        DISPATCH_VOID(vkDestroyInstance, .instance = (VkInstance)ctx->instance);
+        vkr_context_destroy(ctx);
+    }
+
+    // 3. Reverse route restricts appine_ahb_blob_memory_types to 1u << gpu_type.
+    printf("== ahb blob memory types: reverse route\n");
+    fake_host_blob_memory_types(0);
+    fake_host_fail_allocations(0);
+    fake_host_fail_ahb_properties(0);
+    struct appine_allocator allocator = {.fd = -1, .route = {.cpu_type = 4, .gpu_type = 0}};
+    for (uint32_t i = 0; i < VK_UUID_SIZE; i++)
+        allocator.route.uuid[i] = (uint8_t)(0xa0 + i);
+    ctx = vkr_context_create(25, retire, 4, "ahb-rev");
+    EXPECT(ctx != NULL);
+    if (ctx) {
+        ctx->appine_allocator = &allocator;
+        setup();
+        struct vkr_physical_device *phys = object(2);
+        EXPECT(phys->appine_ahb_blob_memory_types == (1u << 0));
+        VkPhysicalDeviceMemoryProperties p = {0};
+        DISPATCH_VOID(vkGetPhysicalDeviceMemoryProperties, .physicalDevice = physical_device,
+                      .pMemoryProperties = &p);
+        EXPECT(host_visible_mask(&p) == (1u << 0));
+        DISPATCH_VOID(vkDestroyInstance, .instance = (VkInstance)ctx->instance);
+        vkr_context_destroy(ctx);
+    }
+
+    fake_host_blob_memory_types(0);
+    fake_host_fail_allocations(0);
+    fake_host_fail_ahb_properties(0);
+    ctx = saved_ctx;
+    physical_device = saved_phys;
+    device = saved_dev;
 }
 
 #ifdef APPINE_DMABUF_PATCH
@@ -936,6 +1065,7 @@ int main(int argc, char **argv) {
         if (vkr_context_get_resource(ctx, r))
             allocate(id++, 4, 65536, 0, r, true);
     allocate(id++, 4, 65536, DMA_BUF, 300, true);
+    ahb_blob_memory_type_scenarios();
 #ifdef APPINE_DMABUF_PATCH
     if (on)
         dmabuf_scenarios(&id);
