@@ -133,18 +133,28 @@ fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
 fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     let mut req: [u8; 48] = get(cx, arg)?;
     let size = u64_at(&req, 16);
+    let len = u32_at(&req, 28) as usize;
     let blob = u64_at(&req, 40);
     if u32_at(&req, 0) != 2
         || u32_at(&req, 4) != 1
         || size == 0
         || size > u32::MAX as u64
         || size & 4095 != 0
-        || u64_at(&req, 24) != 0
-        || u64_at(&req, 32) != 0
+        || u32_at(&req, 24) != 0
+        || len > MAX_COMMAND
+        || !len.is_multiple_of(4)
     {
         return Err(Errno::EINVAL);
     }
     let ctx = file.context()?;
+    // Linux's virtio_gpu_resource_create_blob_ioctl submits the command to the context ahead of
+    // the create, without a fence or buffers. Venus puts there the wait for the ring that
+    // allocates the blob's memory.
+    if len != 0 {
+        let mut command = vec![0; len];
+        cx.read_user(UserSlice::new(u64_at(&req, 32), len), &mut command)?;
+        cx.unlocked(|| ctx.submit(0, &command, false, Vec::new()))?;
+    }
     let id = file.next.get();
     file.next.set(id.checked_add(1).ok_or(Errno::ENOSPC)?);
     let mapped = cx.unlocked(|| ctx.create(id, blob, size))?;
