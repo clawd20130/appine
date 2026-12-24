@@ -938,6 +938,77 @@ pub fn memfd_touched_pages(fd: std::os::fd::RawFd, offset: u64, len: usize) -> O
     Some(out)
 }
 
+/// Returns whether `[offset, offset + len)` in a `memfd` (shmem) contains any allocated data
+/// pages, including pages currently paged out to swap/zram (`lseek(SEEK_DATA)` walks shmem's
+/// `i_pages` xarray, unlike `mincore(2)` which misses swapped pages). Conservatively returns
+/// `true` if `lseek` fails with an error other than `ENXIO`.
+pub fn memfd_has_data(fd: i32, offset: u64, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = offset.checked_add(len as u64) else {
+        return true;
+    };
+    let Ok(off) = libc::off_t::try_from(offset) else {
+        return true;
+    };
+    match lseek_raw(fd, off, libc::SEEK_DATA) {
+        Ok(data) => data < end,
+        Err(libc::ENXIO) => false,
+        Err(_) => true,
+    }
+}
+
+/// Zeroes every non-hole (in-RAM or swapped-out) byte in `[offset, offset + len)` of a `memfd`
+/// via `lseek(SEEK_DATA / SEEK_HOLE)`, leaving untouched sparse holes unallocated. Falls back to
+/// zeroing the remaining tail if `lseek` fails unexpectedly.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must be a valid, writable `MAP_SHARED` mapping of `fd` at `offset`, owned
+/// exclusively by the caller (no concurrent readers/writers).
+pub unsafe fn zero_memfd_data_pages(fd: i32, offset: u64, ptr: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let Some(end) = offset.checked_add(len as u64) else {
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        return;
+    };
+    let mut cur = offset;
+    while cur < end {
+        let Ok(cur_off) = libc::off_t::try_from(cur) else {
+            let delta = (cur - offset) as usize;
+            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+            return;
+        };
+        let data_u = match lseek_raw(fd, cur_off, libc::SEEK_DATA) {
+            Ok(off) => off,
+            Err(libc::ENXIO) => return,
+            Err(_) => {
+                let delta = (cur - offset) as usize;
+                unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+                return;
+            }
+        };
+        if data_u >= end {
+            return;
+        }
+        let hole_u = match libc::off_t::try_from(data_u)
+            .ok()
+            .and_then(|off| lseek_raw(fd, off, libc::SEEK_HOLE).ok())
+        {
+            Some(off) => off.min(end),
+            None => end,
+        };
+        if hole_u > data_u {
+            let delta = (data_u - offset) as usize;
+            let count = (hole_u - data_u) as usize;
+            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, count) };
+        }
+        cur = hole_u.max(data_u.saturating_add(1));
+    }
+}
+
 /// Returns per-4 KiB-page residency in the underlying shmem page cache for a `MAP_SHARED` `memfd`
 /// mapping via `mincore(2)` (sees pages dirtied through either `HostRegion::base` or a Direct
 /// Arena mirror). Intended for RSS/OOM accounting; use [`memfd_touched_pages`] for CoW/fork
