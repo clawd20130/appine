@@ -15,6 +15,8 @@ mod display_tests;
 pub(crate) mod fast;
 mod fs;
 mod gpu;
+#[cfg(test)]
+mod gpu_tests;
 pub(crate) use gpu::RenderFile;
 mod fuse;
 pub(crate) use fuse::{fill, fill_for_dump, flush_at_exit, flush_mappings};
