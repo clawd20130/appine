@@ -56,7 +56,7 @@
  
  #include "venus-protocol/vn_protocol_renderer_transport.h"
  
-@@ -281,7 +282,30 @@
+@@ -281,7 +282,37 @@
     int udmabuf_fd = -1;
     void *gbm_bo = NULL;
     VkExportMemoryAllocateInfo local_export_info;
@@ -72,6 +72,13 @@
 +      return;
 +   }
 +   if (android_blob) {
++      if (mem_type_index >= 32 ||
++          !(physical_dev->appine_ahb_blob_memory_types & (1u << mem_type_index))) {
++         vkr_log("appine android blob: memory type %u not supported by AHB BLOB (mask 0x%x)",
++                 mem_type_index, physical_dev->appine_ahb_blob_memory_types);
++         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return;
++      }
 +      const uint64_t page = getpagesize();
 +      if (!alloc_info->allocationSize || alloc_info->allocationSize > UINT32_MAX - page) {
 +         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -88,7 +95,7 @@
        /* An implementation can support dma_buf import along with opaque fd export/import.
         * If the client driver is using external memory and requesting dma_buf, without
         * dma_buf fd export support, we must use gbm bo import path instead of forcing
-@@ -365,7 +389,40 @@
+@@ -365,7 +396,40 @@
           valid_fd_types |= 1 << VIRGL_RESOURCE_FD_DMABUF;
     }
 
@@ -130,7 +137,7 @@
     if (!mem) {
        if (local_import_info.fd >= 0)
           close(local_import_info.fd);
-@@ -375,6 +432,7 @@
+@@ -375,6 +439,7 @@
     }
  
     mem->device = dev;
@@ -138,7 +145,7 @@
     mem->might_export = might_export;
     mem->property_flags = property_flags;
     mem->valid_fd_types = valid_fd_types;
-@@ -488,6 +546,8 @@
+@@ -488,6 +553,8 @@
  void
  vkr_device_memory_release(struct vkr_device_memory *mem)
  {
@@ -147,7 +154,7 @@
     if (mem->gbm_bo)
        vkr_gbm_bo_destroy(mem->gbm_bo);
     if (mem->udmabuf_fd >= 0)
-@@ -523,6 +583,37 @@
+@@ -523,6 +590,37 @@
        /* XXX guessed */
        map_info = (coherent && cached) ? VIRGL_RENDERER_MAP_CACHE_CACHED
                                        : VIRGL_RENDERER_MAP_CACHE_WC;
@@ -206,6 +213,16 @@
        return false;
     }
 
+--- a/vkr_physical_device.h
++++ b/vkr_physical_device.h
+@@ -28,6 +28,7 @@
+    bool KHR_external_semaphore_fd;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
++   uint32_t appine_ahb_blob_memory_types;
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
 --- a/vkr_physical_device.c
 +++ b/vkr_physical_device.c
 @@ -4,6 +4,7 @@
@@ -255,7 +272,7 @@
     }
 
     instance->physical_device_count = count;
-@@ -164,12 +188,35 @@
+@@ -164,12 +188,55 @@
  }
 
  static void
@@ -268,20 +285,40 @@
     VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
     vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
 +
++   const VkMemoryPropertyFlags host_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   physical_dev->appine_ahb_blob_memory_types = ~0u;
++
 +   /* The guest sees the CPU mapping properties at the index used for GPU binding. */
 +   if (allocator) {
 +      VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
 +      const struct gpu_route *route = &allocator->route;
-+      VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-+                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 +      VkMemoryPropertyFlags cpu = route->cpu_type < props->memoryTypeCount ?
-+         props->memoryTypes[route->cpu_type].propertyFlags & host : 0;
++         props->memoryTypes[route->cpu_type].propertyFlags & host_flags : 0;
 +      for (uint32_t i = 0; i < props->memoryTypeCount; i++)
-+         props->memoryTypes[i].propertyFlags &= ~host;
++         props->memoryTypes[i].propertyFlags &= ~host_flags;
 +      if (!memcmp(route->uuid, physical_dev->id_properties.deviceUUID, VK_UUID_SIZE) &&
-+          route->gpu_type < props->memoryTypeCount)
++          route->gpu_type < props->memoryTypeCount) {
 +         props->memoryTypes[route->gpu_type].propertyFlags |= cpu;
++         if (route->gpu_type < 32)
++            physical_dev->appine_ahb_blob_memory_types = 1u << route->gpu_type;
++      }
++   } else {
++      /* Ordinary host-visible allocations are exported as AHARDWAREBUFFER_FORMAT_BLOB.
++       * Hide HOST_VISIBLE on memory types that AHB BLOB does not support so Vulkan
++       * clients never pick an unexportable type.
++       */
++      const uint32_t ahb_types = appine_probe_ahb_blob_memory_types(
++         handle, vk->GetPhysicalDeviceQueueFamilyProperties, vk->CreateDevice,
++         vk->GetDeviceProcAddr);
++      if (ahb_types) {
++         physical_dev->appine_ahb_blob_memory_types = ahb_types;
++         for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount && i < 32; i++) {
++            if (!(ahb_types & (1u << i)))
++               physical_dev->memory_properties.memoryTypes[i].propertyFlags &= ~host_flags;
++         }
++      }
 +   }
 +   /* CPU mappings share a coherent allocation. */
 +   for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
@@ -292,7 +329,7 @@
  
     /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
      * assume any VkDeviceMemory with the memory type can be made external and
-@@ -355,7 +402,7 @@
+@@ -355,7 +422,7 @@
        return;
     }
 
@@ -301,7 +338,7 @@
     if (args->ret != VK_SUCCESS)
        return;
 
-@@ -405,8 +452,8 @@
+@@ -405,8 +472,8 @@
        physical_dev->api_version =
           MIN2(physical_dev->properties.apiVersion, instance->api_version);
        vkr_physical_device_init_extensions(physical_dev);
@@ -311,7 +348,7 @@
        vkr_physical_device_init_queue_family_properties(physical_dev);
 
        list_inithead(&physical_dev->devices);
-@@ -442,11 +489,27 @@
+@@ -442,11 +509,27 @@
        return;
     }
 
@@ -340,7 +377,7 @@
     if (orig_props) {
        args->pPhysicalDeviceGroupProperties =
           calloc(*args->pPhysicalDeviceGroupCount, sizeof(*orig_props));
-@@ -686,6 +749,7 @@
+@@ -686,6 +769,7 @@
        vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
        vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
                                               args->pMemoryProperties);

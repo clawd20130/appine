@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 3 confirmed bugs, 3 hardware/device residuals)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: gated `AndroidRenderer::dmabuf`, `AndroidDisplay`, and `worker.c` on the forward AHB route, moved `property_is_one` into `display.rs`, and hardened AHB image/BLOB import checks)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `android-blob.patch` probes AHB BLOB memory types on physical device init, hides `HOST_VISIBLE` on unsupported types, and guards `vkr_dispatch_vkAllocateMemory`)
 
 ## Responsibilities
 
@@ -101,7 +101,7 @@ Browse opens a fresh `Store` per call (live kernels commit on open and suspend d
 ### Commands, shared memory, fences and teardown (`gpu.rs`, `hosts/android/gpu/`)
 
 - Contexts open off-BKL (`VIRTGPU_CONTEXT_INIT`) with a service thread, seqpacket stream, context mutex, `SIGPIPE` blocked, and threaded virglrenderer callbacks. `GPU_SUBMIT` accepts up to 1 MiB in 16 KiB chunks (rings 0–63). `GPU_REVERSE_ALLOCATOR` (5 s timeouts, `"venus-allocate"` thread) allocates coherent pages by Venus memory ID.
-- `mapper.c` verifies `F_SEAL_SHRINK | F_SEAL_GROW` for `SHM` and passes gralloc handles over an auxiliary Unix stream socket with a 2 s `SO_RCVTIMEO` (`appine_gpu_map`); `android-blob.patch` exports page-rounded AHB blobs (`<= UINT32_MAX - page_size`); `android_blob.c` performs single-layer height-1 AHB checks; `gpu.rs` verifies a 4096-aligned `backing.base` and `size <= backing.size`. Reverse clears host-visible/coherent/cached flags on all types and assigns the CPU type's bits to the GPU import index.
+- `mapper.c` verifies `F_SEAL_SHRINK | F_SEAL_GROW` for `SHM` and passes gralloc handles over an auxiliary Unix stream socket with a 2 s `SO_RCVTIMEO` (`appine_gpu_map`); `android-blob.patch` probes `AHARDWAREBUFFER_FORMAT_BLOB` memory types once during `vkr_physical_device_init_memory_properties` (`appine_probe_ahb_blob_memory_types`), hides `HOST_VISIBLE`/`HOST_COHERENT`/`HOST_CACHED` on unsupported types, guards `vkr_dispatch_vkAllocateMemory` (`VK_ERROR_OUT_OF_DEVICE_MEMORY` before host allocation if a disallowed type is requested), and exports page-rounded AHB blobs (`<= UINT32_MAX - page_size`); `android_blob.c` performs single-layer height-1 AHB checks; `gpu.rs` verifies a 4096-aligned `backing.base` and `size <= backing.size`. Reverse clears host-visible/coherent/cached flags on all types and assigns the CPU type's bits to the GPU import index.
 - `"venus-retire"` polls fence pipe writers indefinitely (`EINTR` retried), sending `GPU_RELEASE` under context lock on mapping (`AndroidMapping`) or `ContextResource` drop; `Deferred::Fence` holds the submission's `Resource`s. Context drop shuts command IPC immediately and queues `Deferred::Disconnect`; `venus-teardown.patch` finalizes `ring_monitor` before ring teardown and preserves `dev->object_mutex`.
 
 ### dma-buf emulation over AHB (`dmabuf.{c,h}`, `dmabuf_ahb.{c,h}`, `dmabuf.patch`)
