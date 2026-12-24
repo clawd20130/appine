@@ -427,14 +427,17 @@ struct appine_arena_guard_ctx {
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,
                                   struct appine_cpu *cpu);
 /* Same as appine_guard_run(), additionally enabling precise architectural SIGSEGV recovery for
- * Direct Arena loads/stores (`arena != NULL`). When a direct-arena fault is recovered,
- * `*out_arena_status` is set to `APPINE_ARENA_RECOVER_FAULT` (fault fields populated on `cpu`,
- * return `APPINE_EXIT_FAULT`) or `APPINE_ARENA_RECOVER_STEP_TIER0` (guard-band / SIGBUS: Tier 0
- * single-step required at `cpu->pc`). */
+ * Direct Arena loads/stores (`arena != NULL`). Only written on a recovered direct-arena fault
+ * (returning `APPINE_EXIT_FAULT`), where `*out_arena_status` is set to `APPINE_ARENA_RECOVER_FAULT`
+ * (fault fields populated on `cpu`) or `APPINE_ARENA_RECOVER_STEP_TIER0` (guard-band / SIGBUS:
+ * Tier 0 single-step required at `cpu->pc`); callers should initialize `*out_arena_status` or check
+ * the return value before reading it. */
 enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct appine_cpu *),
                                         void *ctx, struct appine_cpu *cpu,
                                         const struct appine_arena_guard_ctx *arena,
                                         enum appine_arena_recover *out_arena_status);
+/* Clears any cached Direct Arena guard binding for `arena` on the calling thread. */
+void appine_guard_unbind_arena(const struct appine_arena_guard_ctx *arena);
 /* Whether the current thread is executing inside an armed fault guard. */
 bool appine_guard_armed(void);
 

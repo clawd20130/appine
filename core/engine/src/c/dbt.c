@@ -1382,6 +1382,27 @@ static bool init_direct_arena(struct appine_dbt *d, uint64_t arena_base, uint8_t
     return true;
 }
 
+static void dbt_refresh_arena_ctx(struct appine_dbt *d)
+{
+    if (!d->direct_arena_base) {
+        memset(&d->arena_ctx, 0, sizeof(d->arena_ctx));
+        return;
+    }
+    d->arena_ctx = (struct appine_arena_guard_ctx){
+        .arena_base = d->direct_arena_base,
+        .arena_size = APPINE_DIRECT_ARENA_SIZE,
+        .guard_bytes = APPINE_DIRECT_ARENA_GUARD,
+        .cache_start = (uintptr_t)d->cache,
+        .cache_end = (uintptr_t)d->cache + CODE_CACHE_BYTES,
+        .faults = d->arena_faults,
+        .fault_count = &d->arena_fault_count,
+        .fast_fixups = d->arena_fast_fixups,
+        .fast_fixup_count = &d->arena_fast_fixup_count,
+        .stolen_mask = d->r->stolen_mask,
+        .sp_host_reg = (uint8_t)d->r->sp,
+    };
+}
+
 struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
                                         uint64_t arena_base)
 {
@@ -1411,6 +1432,7 @@ struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
             d->r = r;
             dbt_emit_routines(d);
         }
+        dbt_refresh_arena_ctx(d);
         d->startup_gen = d->generation;
         d->startup_shared_words = 0;
         atomic_store_explicit(&d->bg_cancel, false, memory_order_relaxed);
@@ -1446,6 +1468,7 @@ struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
     d->r = r;
     d->next_tag = 1;
     dbt_emit_routines(d);
+    dbt_refresh_arena_ctx(d);
     pthread_mutex_lock(&pool.lock);
     d->next_instance = pool.all;
     if (pool.all)
@@ -1551,6 +1574,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
 {
     if (!d)
         return;
+    appine_guard_unbind_arena(&d->arena_ctx);
     if (d->poisoned) {
         release(d);
         return;
@@ -1969,6 +1993,7 @@ void appine_dbt_detach(struct appine_dbt_thread *t)
     if (!t)
         return;
     struct appine_dbt *d = t->d;
+    appine_guard_unbind_arena(&d->arena_ctx);
     lock_dbt(d, &d->spare_stats);
     for (struct appine_dbt_thread **p = &d->threads; *p; p = &(*p)->next) {
         if (*p == t) {
@@ -3836,7 +3861,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             clear_exclusive(c);
             return APPINE_EXIT_KICK;
         }
-        if (UNLIKELY(d->direct_arena_base && c->nwatch != 0)) {
+        if (UNLIKELY(c->nwatch != 0 && d->direct_arena_base)) {
             /* Hardware watchpoints active: step via Tier 0 soft-MMU so watchpoints never miss
              * without translating or installing new blocks on each step. */
             patch_site = NULL;
@@ -4203,29 +4228,12 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
     appine_sync_dit(c);
     /* Register the cpu first, then look at flushing (see flush_world) */
     __atomic_store_n(&t->cpu, c, __ATOMIC_SEQ_CST);
-    struct appine_arena_guard_ctx arena_ctx;
-    const struct appine_arena_guard_ctx *arena_ptr = NULL;
-    if (d->direct_arena_base) {
-        arena_ctx = (struct appine_arena_guard_ctx){
-            .arena_base = d->direct_arena_base,
-            .arena_size = APPINE_DIRECT_ARENA_SIZE,
-            .guard_bytes = APPINE_DIRECT_ARENA_GUARD,
-            .cache_start = (uintptr_t)d->cache,
-            .cache_end = (uintptr_t)d->cache + CODE_CACHE_BYTES,
-            .faults = d->arena_faults,
-            .fault_count = &d->arena_fault_count,
-            .fast_fixups = d->arena_fast_fixups,
-            .fast_fixup_count = &d->arena_fast_fixup_count,
-            .stolen_mask = d->r->stolen_mask,
-            .sp_host_reg = (uint8_t)d->r->sp,
-        };
-        arena_ptr = &arena_ctx;
-    }
+    const struct appine_arena_guard_ctx *arena_ptr = d->direct_arena_base ? &d->arena_ctx : NULL;
     enum appine_exit r;
     for (;;) {
         enum appine_arena_recover arena_status = APPINE_ARENA_RECOVER_NONE;
         r = appine_guard_run_arena(dbt_run, t, c, arena_ptr, &arena_status);
-        if (UNLIKELY(arena_status == APPINE_ARENA_RECOVER_STEP_TIER0)) {
+        if (UNLIKELY(r == APPINE_EXIT_FAULT && arena_status == APPINE_ARENA_RECOVER_STEP_TIER0)) {
             /* Direct Arena guard-band underflow/overflow or SIGBUS recovery: step one
              * instruction via Tier 0 inside the host fault guard to produce the exact 64-bit
              * architectural fault or result without crashing on a repeated SIGBUS. */
