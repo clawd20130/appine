@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 16 claims independently verified — 11 confirmed, 5 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: added per-`Mm` `EphemeralInos` refcounted index for `maps_ino`, `visit_mapped_inos`, and `Drop` ephemeral-close checks)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: FileKind::DmaBuf shared mmap admission and on_noexec READ_IMPLIES_EXEC suppression)
 
 ## Responsibilities
 
@@ -44,8 +44,8 @@ Loader maps RX private anon `[vdso]` (`write_kernel`) and, with host vDSO, forei
 
 ### `mmap` admission and installation
 
-1. Dispatch narrows `prot`/`flags` to 32 bits (`fd` to `i32`). Unknown `prot` bits (incl. BTI/MTE) give `EINVAL`; `READ_IMPLIES_EXEC` adds X to R unless noexec or W under MDWE. `MAP_SHARED_VALIDATE` rejects unknown flags (`EOPNOTSUPP`), then becomes `MAP_SHARED`. `MAP_DROPPABLE` requires `MAP_ANONYMOUS` without `LOCKED | GROWSDOWN | HUGETLB` (`EINVAL`). Fixed ranges below `MMAP_MIN_ADDR` need `CAP_SYS_RAWIO` (`EPERM`).
-2. File fds check readable/`shared_write`, `noexec` (`EPERM` on X, else clears `may_exec`), overlay copy-up, `FS_APPEND_FL` on writable shared opens (`EACCES`), and `IMMUTABLE`/`F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` on `shared_write` (`EPERM`). Non-pseudo `Regular` retries `Store::mapping_object` on `EAGAIN` via `make_private` + `reconcile_mapping`, returning `PinnedStore` / `Tmpfs`. `FuseSnapshot` forbids `shared_write`; `Device::Zero` maps anon (shared RO drops `may_write`); `Fuse` maps `Fill` (`ENODEV` on `DIRECT_IO` + shared); `Render` maps via `mmap_gpu` (shared, `!X`, `!growsdown`); `AlsaPcm` returns `ENXIO` at `0x80000000`/`0x81000000` and maps its `SharedRing` at offset 0 via `mmap_gpu`; `HostOwned` checks `fstat` `S_IFREG` (`ENODEV`) and maps directly via `Mm::map`; `Path` -> `EBADF`, others -> `ENODEV`.
+1. Dispatch narrows `prot`/`flags` to 32 bits (`fd` to `i32`). Unknown `prot` bits (incl. BTI/MTE) give `EINVAL`; `READ_IMPLIES_EXEC` adds X to R unless W under MDWE or `on_noexec` (mounts with `ms::NOEXEC`, or `FileKind::DmaBuf(_)`, `FileKind::Render { .. }`, `FileKind::AlsaPcm { .. }`). `MAP_SHARED_VALIDATE` rejects unknown flags (`EOPNOTSUPP`), then becomes `MAP_SHARED`. `MAP_DROPPABLE` requires `MAP_ANONYMOUS` without `LOCKED | GROWSDOWN | HUGETLB` (`EINVAL`). Fixed ranges below `MMAP_MIN_ADDR` need `CAP_SYS_RAWIO` (`EPERM`).
+2. File fds check readable/`shared_write`, `noexec` (`EPERM` on X, else clears `may_exec`), overlay copy-up, `FS_APPEND_FL` on writable shared opens (`EACCES`), and `IMMUTABLE`/`F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` on `shared_write` (`EPERM`). Non-pseudo `Regular` retries `Store::mapping_object` on `EAGAIN` via `make_private` + `reconcile_mapping`, returning `PinnedStore` / `Tmpfs`. `FuseSnapshot` forbids `shared_write`; `Device::Zero` maps anon (shared RO drops `may_write`); `Fuse` maps `Fill` (`ENODEV` on `DIRECT_IO` + shared); `Render`, `DmaBuf(dmabuf)`, and `AlsaPcm` share one arm requiring `shared`, `!X`, and `!growsdown` (`EINVAL` otherwise), mapping via `mmap_gpu` with `deny_write = !f.writable()` (`Render` calls `file.mapping(offset, len)?` with `f.path`/ino label and `file_mnt` if `!f.pseudo`; `DmaBuf` calls `dmabuf.mapping(offset, len)?` with `/dmabuf:<name>` label via `dmabuf.path()`/`dmabuf.ino()` and `file_mnt` unset; `AlsaPcm` calls `file.mapping(offset, len)?`, returning `ENXIO` at `0x80000000`/`0x81000000` and mapping `SharedRing` at offset 0 with `f.path`/ino label and `file_mnt` if `!f.pseudo`); `HostOwned` checks `fstat` `S_IFREG` (`ENODEV`) and maps directly via `Mm::map`; `Path` -> `EBADF`, others -> `ENODEV`.
 3. Positive aligned lengths check MDWE (`W | X` -> `EACCES`), `MAP_LOCKED` (`EPERM` at 0 limit, `EAGAIN` over), and `lock_future && !MAP_DROPPABLE` (`EAGAIN`). `MAP_FIXED_NOREPLACE` fails `EEXIST` on overlap; `MAP_FIXED` calls `munmap` before allocation. Droppable forces private anon, unlocked, `noreserve`, unaccounted, `wipeonfork`, `dontdump`. `insert_vma` checks `vm.max_map_count` (65530), publishes `shared_maps` before `map_pages` (rolling back with `shootdown()` on error), tracks `ExecChanges`, and joins neighbours.
 4. `BundledLibc` (verified `ld-musl-aarch64.so.1` memfd snapshot) maps RO private exec files via snapshot ID in `FileMaps` and registers `memops`; other non-FUSE/non-tmpfs RO private files with trusted `content` share 128-entry LRU `FileMaps` views via independent `/proc/self/fd` opens (`cow = true`).
 
@@ -93,7 +93,7 @@ Untouched private anon starts RO, except eager (`<= EAGER_MAX`) writable non-gro
 
 ### Outbound
 
-`kernel/cow`, `kernel/mmu`, `kernel/hostmem`, `engine/mmu::Mmu`, `appine_hal`, `vfs/store.rs`, `vfs/mod.rs` (`TmpfsMapping`), `syscall/fuse.rs`, `syscall/gpu.rs`, `syscall/audio/pcm.rs`, `ipc::reap_shm`, `loader`, `vdso`, `kernel/dbt-cache`.
+`kernel/cow`, `kernel/mmu`, `kernel/hostmem`, `kernel/files` (`dmabuf.rs`, `syscall/gpu.rs`, `syscall/audio/pcm.rs`), `engine/mmu::Mmu`, `appine_hal`, `vfs/store.rs`, `vfs/mod.rs` (`TmpfsMapping`), `syscall/fuse.rs`, `ipc::reap_shm`, `loader`, `vdso`, `kernel/dbt-cache`.
 
 ## Invariants and gotchas
 

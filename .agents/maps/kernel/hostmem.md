@@ -9,7 +9,7 @@
 
 Owns host virtual memory backing every guest VMA inside the single app host process (`core/kernel/src/mm.rs` `Host backing` section and `Mm::mmap_gpu` retention contract): `HostRegion` lifetime across anonymous, file, `PROT_NONE` reserved (`RESERVED_HOST`), foreign `[vvar]`, and coherent GPU/audio (`gpu::Mapping`) mappings; kernel-wide read-only private file sharing (`FileMaps`) and content-version trust (`content_version`, `WRITABLY_SHARED`, fast-unlink handshake); host commit accounting (`reserve`) and 16 KiB host-page alignment; `SharedMemory` SysV backing; anonymous recycling (`recycled`), per-VMA small private-file fork views (`ForkFileView`), and pre-mapped fork pools (`spare`, `Carved`); BKL-deferred teardown (`Unmapped`, `DEFERRING`, `UNMAPPED`, `UNMAPPING`, `defer_unmaps`, `defer_audio_close`, `release_unmapped`); and host-page-aware write-populate, discard, hole-punch, and sparse copy primitives.
 
-Outside: VMA lifecycle, syscalls, fault policy, and `[vvar]`/`Fill` semantics (`kernel/mm`); fork CoW lending (`kernel/cow`); soft page tables and shootdowns (`kernel/mmu`, `engine/mmu`); resident-memory accounting and OOM (`kernel/oom`); BKL hooks (`kernel/process`); DBT disk-cache persistence (`kernel/dbt-cache`); SysV IPC tables (`kernel/ipc`); host `mmap`/`munmap`/`madvise` wrappers (`hal`); Vulkan/ALSA mappings (`kernel/files`, `android/native`).
+Outside: VMA lifecycle, syscalls, fault policy, and `[vvar]`/`Fill` semantics (`kernel/mm`); fork CoW lending (`kernel/cow`); soft page tables and shootdowns (`kernel/mmu`, `engine/mmu`); resident-memory accounting and OOM (`kernel/oom`); BKL hooks (`kernel/process`); DBT disk-cache persistence (`kernel/dbt-cache`); SysV IPC tables (`kernel/ipc`); host `mmap`/`munmap`/`madvise` wrappers (`hal`); Vulkan/ALSA mappings (`kernel/files`, `android/gpu`, `android/native`).
 
 ## Key types
 
@@ -87,7 +87,7 @@ Outside: VMA lifecycle, syscalls, fault policy, and `[vvar]`/`Fill` semantics (`
 - `kernel/ipc`: `SharedMemory::{new, len}`.
 - `kernel/store`: `remove_object` calls `try_enter_fast_unlink` and `forget_writably_shared`.
 - `kernel/fileio` / `kernel/vdso` / `kernel/sysctl` / `kernel/procfs`: `truncating` calls `Mm::file_truncated`; `vdso::from_host` supplies `[vvar]` metadata; `pseudo.rs` exposes `OVERCOMMIT_MEMORY` (`sys/vm/overcommit_memory`) and reads `Region::accounted` for `smaps`.
-- `kernel/files` / `android/native` / `kernel/dbt-cache`: `RenderFile::mapping` (`AndroidMapping`) and `AlsaPcmFile::mapping` (`SharedRing`) supply `Arc<dyn gpu::Mapping>`; `AlsaPcmFile::drop` calls `defer_audio_close`; `dbt_cache` unit tests call `defer_unmaps`/`release_unmapped`.
+- `kernel/files` / `android/gpu` / `android/native` / `kernel/dbt-cache`: `RenderFile::mapping` (`AndroidMapping`, `android/gpu`) and `AlsaPcmFile::mapping` (`SharedRing`, `android/native`) supply `Arc<dyn gpu::Mapping>`; `AlsaPcmFile::drop` calls `defer_audio_close`; `dbt_cache` unit tests call `defer_unmaps`/`release_unmapped`.
 
 ### Outbound
 

@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/reports.md` for the paired decision history (decisions from before the split are D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32 in `.agents/decisions/android/service.md`).
 >
 > Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `Diagnostics.formatRuntimeLine` formats `(dma-buf)` suffix and JVM unit test coverage)
 
 ## Responsibilities
 
@@ -28,7 +30,7 @@ Outside the module: `TerminalService`, the ongoing notification (id 1), foregrou
 ## Public entry points
 
 - `Notifications`: `createChannels`, `crash`, `stall`, `bootFailures`, `listen`, `kill`, `copyReport`, `bell`, `program`, `status`, `commandFinished`, `cancelTab`; companion helpers `listenKey`, `listenEndpoint`, `copyReportAction`, `copyAddressAction`, `copyNotificationText`, and `serviceAction`.
-- `Diagnostics`: `install` (from `MainApplication`), `record` (from `Notifications` and `TerminalService`), `environment`, `export(context, forSave)`, and `shareIntent`.
+- `Diagnostics`: `install` (from `MainApplication`), `record` (from `Notifications` and `TerminalService`), `environment` (delegating runtime-line formatting to internal `formatRuntimeLine`), `export(context, forSave)`, and `shareIntent`.
 - Manifest components: `Notifications$ReportReceiver` and `DiagnosticProvider` (`${applicationId}.diagnostics`).
 
 ## Data flow / lifecycle
@@ -36,7 +38,7 @@ Outside the module: `TerminalService`, the ongoing notification (id 1), foregrou
 ### Diagnostic retention and export
 
 - `Diagnostics.install(app)` deletes orphaned files in `cache/diagnostic-saves`, initializes `DiagnosticFiles(noBackupFilesDir/diagnostics, 256 KiB)` via `startRun()` (rotating `current-*` parts to `previous-*`), records process PID and `environment(app)`, wraps `Thread.getDefaultUncaughtExceptionHandler()` to record up to 64 KiB of stack trace before chaining Android's handler, and starts daemon thread `appine-diagnostics` streaming `logcat --pid=<myPid> -b main -b crash -v threadtime -T 1 appine:I Rootfs:I TerminalService:I *:W`.
-- `Diagnostics.environment(context)` formats app version/code/buildType, Android release/API/manufacturer/model/ABI/page size, installed distro label (or `unknown distribution`), Tier, and optional `, Vulkan GPU` (or `, Vulkan GPU (dma-buf)`) and `, Wayland GUI`.
+- `Diagnostics.environment(context)` formats app version/code/buildType, Android release/API/manufacturer/model/ABI/page size, and delegates runtime-line formatting to `Diagnostics.formatRuntimeLine(distro, tier, gpu, gpuDmabuf, gui)` for installed distro label (or `unknown distribution`), Tier, optional `, Vulkan GPU (dma-buf)` when `gpu && gpuDmabuf` or `, Vulkan GPU` when `gpu && !gpuDmabuf` (ignoring `gpuDmabuf` when `gpu` is false), and optional `, Wayland GUI`.
 - `Diagnostics.export(context, forSave = false)` (`@Synchronized`) runs off the main thread and off `TerminalService`'s worker:
   - When `forSave` is false, uses `cache/diagnostic-exports`, keeping at most the 2 newest prior ZIPs before creating the new archive (3 total max, throwing if old exports cannot be deleted). When `forSave` is true, uses `cache/diagnostic-saves` outside share pruning and `DiagnosticProvider`.
   - Writes `summary.txt`, snapshots from `DiagnosticFiles` (`previous-logcat.txt`, `previous-reports.txt`, `current-logcat.txt`, `current-reports.txt`), `process-exits.txt` (up to 5 `ApplicationExitInfo` records), and for the most recent `REASON_ANR` or `REASON_CRASH_NATIVE`, `trace-status.txt` plus up to 1 MiB of `native-tombstone.pb` (API 31+ native crash) or `anr-trace.txt` (omission/unavailability noted in `trace-status.txt`). No terminal transcripts, command history, environment dumps, or guest files are read.
@@ -68,6 +70,7 @@ Outside the module: `TerminalService`, the ongoing notification (id 1), foregrou
 - `SettingsFragment` (`android/settings`: calls `Diagnostics.export` and `Diagnostics.shareIntent`).
 - `NotificationActivity` (`android/privacy`: calls `Notifications.copyNotificationText` after unlock).
 - `android/tests` (`DiagnosticsTest`, `PrivacyTest`, `RunPolicyTest`, `GpuTest`, `DisplayTest`).
+- `android/app/src/test/.../GpuDmabufSettingsTest.kt` (JVM unit tests exercising `Diagnostics.formatRuntimeLine`).
 
 ### Outbound
 

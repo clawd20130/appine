@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (full source-verified refresh; 14 adversarial claims checked: 11 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable)
 >
-> Maintained: 2026-12-16 (repointed Mmu outbound methods to engine/mmu)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `Mm::fork` clears `ro_prefilled` on child VMAs)
 
 ## Responsibilities
 
@@ -55,7 +55,7 @@ Outside: VMA syscalls, fault dispatch, `finish_write_probe`, `copy_private_file`
   - Reserved, `Shared`, and read-only (`prot & WRITE == 0`) non-tmpfs `PrivateFile` without `io_pinned` share `(v.region.clone(), v.host)`; RO private files set `v.cow = true` on both sides (`mprotect` to writable or `write_kernel` later calls `Mm::unshare`).
   - Other `PrivateFile` VMAs call `copy_private_file`: `Fill` remaps privately (`fill_copy`), copies materialized pages differing from the file, keeps shared `Fill`, and is never carved; verified musl `snapshot` allocates anonymous memory and calls `copy_nonzero_pages` over `file_len`; ordinary/tmpfs/`io_pinned` private files remap the pinned fd (reusing a parent-pooled idle `ForkFileView` for non-`Fill`, non-tmpfs, non-`snapshot` VMAs `<= 64 KiB` with matching `(offset, len)`) and copy detached private pages up to `file_len.min(file_extent)` via `v.pages.copied`, cached `small_pages`, or `private_pages` in `WINDOW_MAX` (1 GiB) chunks when `written` is set.
   - Non-reserved `Anonymous` VMAs take their carved slice; else `spare::anonymous_reserved(HEAP_RESERVE)` for heap; else `spare::anonymous_reserved(below + v.len)` offset by `below` when `spare_below > 0`; else `new_anonymous(v.len, writable && !noreserve)`. Written non-`wipeonfork` VMAs queue into `eager_copy` if `io_pinned`, else `cow`. `MADV_WIPEONFORK` and `MAP_DROPPABLE` get zeroed memory with no loans.
-  - Child `Vma` clears `locked` and `fork_view`, detaches `v.pages`, sets `cow = v.cow && share`, `written = v.written && !wipeonfork`, `has_anon_vma = (Anonymous && id != 0)`, `anon = id`, and clones remaining metadata (`accounted`, `noreserve`, `sealed`, `droppable`, `dontdump`, `wipeonfork`, `growsdown`, `name`, `anon_pgoff`). `insert_vma` populates `shared_maps`, eager PTEs, and resets `present_run`.
+  - Child `Vma` clears `locked`, `fork_view`, and `ro_prefilled`, detaches `v.pages`, sets `cow = v.cow && share`, `written = v.written && !wipeonfork`, `has_anon_vma = (Anonymous && id != 0)`, `anon = id`, and clones remaining metadata (`accounted`, `noreserve`, `sealed`, `droppable`, `dontdump`, `wipeonfork`, `growsdown`, `name`, `anon_pgoff`). `insert_vma` populates `shared_maps`, eager PTEs, and resets `present_run`.
 - `copy_pinned_anon` copies `eager_copy` VMAs (borrowed spans from owner memory; own touched runs over `[start, end)` for `<= LEND_ALL_MAX` or `touched_windows(start)` via `touched_pages`, or full gap if pagemap unreadable) and calls `child.mmu.fill_shared` + `note_present` (including prot-0 entries for `PROT_NONE`) so later forks discover them.
 
 ### Lending and copy-on-write

@@ -9,7 +9,7 @@
 
 ## Responsibilities
 
-Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libghostty-vt` + Wuffs, CMake/Ninja `virglrenderer` Venus), static guest browser launcher (`appine-open-url`), staged Alpine rootfs/package assets, manifest declarations, ProGuard/R8 rules, static open-source notices/licenses (`assets/notices/`, `android/licenses/`), and source-release archives. Root: `hosts/android/{Cargo.toml,build.rs}`, `hosts/android/gpu/CMakeLists.txt`, Android Gradle files/wrapper, `AndroidManifest.xml`, `android/app/src/debug/`, `android/licenses/`, `assets/notices/`, `scripts/fetch-ghostty`, `scripts/fetch-virglrenderer`, `scripts/release-sources`. Runtime JNI/`MainApplication` belong to `android/native`; notice UI to `android/licenses`; tests to `android/tests`; fonts to `android/vtrender`; rootfs fetch/scripts to `android/setup`; CI to `harness`.
+Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libghostty-vt` + Wuffs, CMake/Ninja `virglrenderer` Venus), static guest browser launcher (`appine-open-url`), staged Alpine rootfs/package assets, manifest declarations, ProGuard/R8 rules, static open-source notices/licenses (`assets/notices/`, `android/licenses/`), and source-release archives. Root: `hosts/android/{Cargo.toml,build.rs}`, `hosts/android/gpu/CMakeLists.txt`, Android Gradle files/wrapper, `AndroidManifest.xml`, `android/app/src/debug/`, `android/licenses/`, `assets/notices/`, `scripts/fetch-ghostty`, `scripts/fetch-virglrenderer`, `scripts/release-sources`. Runtime JNI/audio/display/`MainApplication` belong to `android/native`; Venus GPU bridge/`GpuService`/C worker and decoder patches (`hosts/android/gpu/` excl. `CMakeLists.txt`) to `android/gpu`; notice UI to `android/licenses`; tests to `android/tests`; fonts to `android/vtrender`; rootfs fetch/scripts to `android/setup`; CI to `harness`.
 
 ## Key types
 
@@ -46,7 +46,7 @@ Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libgh
 
 ### Inbound
 
-- `harness` (`.github/workflows/android.yml`), `android/native`, `android/vtcore`, `android/setup` (staged assets & `BuildConfig.ALPINE_BRANCH`), `android/licenses`, `android/tests` (`LicenseTest`, debug cleartext config).
+- `harness` (`.github/workflows/android.yml`), `android/native`, `android/gpu`, `android/vtcore`, `android/setup` (staged assets & `BuildConfig.ALPINE_BRANCH`), `android/licenses`, `android/tests` (`LicenseTest`, debug cleartext config).
 
 ### Outbound
 
