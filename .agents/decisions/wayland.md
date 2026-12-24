@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: wayland"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-24 (HEAD = d6abf024)
 
 ## Active
 
@@ -86,6 +86,56 @@
 - **Watch out**: Non-normal `buffer_transform` rotations and flips remain unapplied in `surface_damage_to_buffer` (tracked in `.agents/maps/wayland.md`), and commits changing only `viewport_dst` without new buffer dimensions still rely on `generation` mismatch when `damage_buffer` is empty.
 - **Source**: 5218cc9e
 
+### D11: `wp_single_pixel_buffer_manager_v1` adds `SurfaceBuffer::SinglePixel` with non-panicking `as_shm`
+
+- **What**: `wp_single_pixel_buffer_manager_v1` v1 stores premultiplied 32-bit RGBA `SinglePixelBuffer`s as `SurfaceBuffer::SinglePixel` (opaque when alpha is `u32::MAX`) alongside `SurfaceBuffer::Shm` in surface state, `client.buffers`, and `SceneLayer`, dispatching attach, validation, and pixel reads through `SurfaceBuffer` while making `as_shm` return `Option<&ShmBuffer>`.
+- **Why**: Nested Wayland compositors such as KWin 6.6.6 draw solid surfaces from single-pixel buffers scaled with `wp_viewport` and refuse to start without this global, and client buffer-kind choices must never panic the compositor.
+- **Tradeoffs**: 32-bit channels round to 8 bits for rendering, and callers expecting `&Arc<ShmBuffer>` must handle `Option<&ShmBuffer>` returning `None` for non-SHM buffers.
+- **Watch out**: Callers relying on `wl_shm`-only paths such as zero-copy mapping must branch cleanly on `as_shm()` returning `None` rather than assuming every `SurfaceBuffer` is SHM-backed.
+- **Source**: 6e03a293
+
+### D12: `wp_presentation` v2 tracks per-commit presentation feedback with supersession discarding
+
+- **What**: `wp_presentation` v2 tags each applied surface state with `CompositorState::commit_seq` (exposed on `SceneSnapshot`) and queues `QueuedPresentationFeedback { id, commit_seq, superseded_at }` so `Compositor::frame_presented` reports `presented` (`CLOCK_MONOTONIC`, `KIND_VSYNC`, `sync_output`, `seq` 0) only for visible un-superseded updates (`superseded_at` absent or `> frame_seq`), discards overwritten cached sync-subsurface feedbacks in `merge_pending` via `SurfacePending::has_content_update` and all feedback while `set_presenting(false)` holds, requests VSync on feedback-only commits, and exits `frame_presented` early when `!presentation_pending()`.
+- **Why**: Nested compositors such as KWin wait on `wp_presentation_feedback` to finish every output frame, requiring feedback to reflect real host presentation without misreporting updates superseded by later non-feedback or cached sync-subsurface commits or walking visible surfaces when idle.
+- **Tradeoffs**: `seq` stays 0 without `HW_CLOCK`/`HW_COMPLETION`/`ZERO_COPY` flags, hosts must drive `set_presenting(true)` and `frame_presented` or clients only receive `discarded`, and each queued feedback carries an extra `Option<u64>` `superseded_at` field.
+- **Watch out**: Any new visual field added to `SurfacePending` must also update `has_content_update` so cached synchronized-subsurface feedback is discarded on replacement, and hosts that compose without calling `frame_presented` will leave feedback queued per surface.
+- **Source**: 380577fb, 2e32f806
+
+### D13: `zwp_pointer_constraints_v1` and `zwp_relative_pointer_manager_v1` enforce visible lock/confinement and relative motion
+
+- **What**: `state/seat.rs` stores double-buffered `PointerConstraintState` locks and confinements per client, activates at most one constraint on the focused surface or its nearest constrained `wl_subsurface` ancestor only while both surfaces are visible in `build_layers_with_keys()` (re-evaluated on motion, commit, and `reconcile_focus`), delivers relative deltas via `(rp_id, pointer_id)` pairs silenced on `wl_pointer.release`, clamps confined motion to the region, routes explicit lock-destroy `cursor_position_hint` warps through `host_pointer_pos = None` plus `move_pointer`, and reports unknown `lifetime` errors on `WL_DISPLAY_ID` (and duplicate constraints via `ERR_ALREADY_CONSTRAINED`).
+- **Why**: Nested compositors such as KWin require both globals to start and offer pointer lock, while focus changes, window covering/unmaps, `cursor_position_hint` warps, error object IDs, and released `wl_pointer` handles must stay protocol-accurate.
+- **Tradeoffs**: Relative motion emits host logical deltas with millisecond timestamps rather than raw hardware deltas, synchronized-subsurface constraint edits apply on that subsurface's own commit, compositor-initiated deactivation (focus loss or covering) skips `cursor_position_hint` warping, and `wanted_pointer_constraint` builds scene layers when a constraint is active or present on the focused client.
+- **Watch out**: Android does not request OS pointer capture so locked clients receive motion only while the view gets pointer events, and clients expecting `cursor_position_hint` to warp on compositor-initiated deactivation (such as popup or dialog focus transitions) will keep the pre-lock cursor position.
+- **Source**: a6e5dbc8, 5b595468
+
+### D14: `BufferReleaseToken` adds a GPU-read state to defer superseded dma-buf release
+
+- **What**: `BufferReleaseToken` uses a three-state `AtomicU8` (`pending`, `reading`, `released`) where `begin_gpu_read` marks an in-flight host GPU copy so a superseding commit releases only pending tokens (`claim_release_unless_reading`) and leaves in-flight dma-buf releases to the renderer's post-EGL-fence ack, while `wl_shm` tokens never enter `reading`.
+- **Why**: Releasing a replaced dma-buf immediately on `wl_surface.commit` would let the guest overwrite memory still being read by an asynchronous host GPU copy.
+- **Tradeoffs**: A superseded dma-buf receives `wl_buffer.release` slightly later than an equivalent `wl_shm` buffer.
+- **Watch out**: Keep `begin_gpu_read` paired with renderer upload-ack release delivery so an in-flight dma-buf token cannot stall unreleased (covered by `release_waits_for_the_renderers_gpu_read`).
+- **Source**: 1d0f939e
+
+### D15: `zwp_linux_dmabuf_v1` rejects non-LINEAR modifiers with `INVALID_FORMAT`
+
+- **What**: `zwp_linux_buffer_params_v1` validation rejects modifiers other than `DRM_FORMAT_MOD_LINEAR` with `INVALID_FORMAT` rather than `OUT_OF_BOUNDS`, accepting `DRM_FORMAT_MOD_INVALID` (implicit modifier) only for clients bound below version 4.
+- **Why**: Under `zwp_linux_dmabuf_v1` v4 semantics, an unadvertised format/modifier pair is a format error (`INVALID_FORMAT`) rather than a geometry bounds error.
+- **Tradeoffs**: None beyond strictly requiring explicit `DRM_FORMAT_MOD_LINEAR` on v4 binds instead of accepting `DRM_FORMAT_MOD_INVALID`.
+- **Watch out**: None identified beyond keeping modifier validation aligned with the advertised format table if non-LINEAR modifiers are added later.
+- **Source**: 1d0f939e
+
+### D16: `zwp_linux_dmabuf_v1` cleanup tightens AHB layout checks, disconnect superseding, and dma-buf fuzzing
+
+- **What**: `core/wayland` enforces `width <= desc_stride` in `ahb_layout_fits`, reuses `shm::bgra_to_rgba_in_place` in `DmaBufBuffer::read_full_rgba`, removes the `None => 0` sentinel in `handle_dmabuf_params` and unused `FrameUploads::add`, marks committed buffers superseded via `claim_release_unless_reading` in `disconnect_client`, shares `tests/common/mod.rs` (`fake_dmabuf` using `appine_hal::{page_size, unmap}`), and fixes `act_dmabuf` match-arm shadowing plus `(id, version)` and `EVT_CREATED` tracking in the stateful fuzzer.
+- **Why**: Duplicated pixel loops and hardcoded 4096-byte test fixtures, shadowed fuzzer match arms and missing version gating starved adversarial `dmabuf_params` coverage, while `ahb_layout_fits` and `disconnect_client` needed tighter bounds and buffer-superseding cleanup.
+- **Tradeoffs**: Changing `act_dmabuf` arm partitioning alters the `fuzz_layer_b_stateful_dmabuf` PRNG sequence while leaving `fuzz_layer_b_stateful_protocol` unchanged.
+- **Watch out**: Removing `pub fn FrameUploads::add` assumes no external crate or host caller depends on it (verified workspace-wide).
+- **Source**: 9c63d02b
+
 ## Superseded
 
 - ~~Advertising minimal no-op `wl_data_device_manager` (v3) without `wl_data_offer` or clipboard bridging (`de5bb148`)~~ → replaced by **D2** in 23a6ba8d (2026-12-13, no SUPERSEDES declared)
+- ~~Answering the newest queued `wp_presentation_feedback` per surface as `presented` without tracking superseding non-feedback or cached sync-subsurface commits (`380577fb`)~~ → replaced by **D12** in 2e32f806 (2026-12-23, no SUPERSEDES declared)
+- ~~Keeping pointer constraints active across window switches/unmaps, warping `cursor_position_hint` directly on any unlock, raising unknown-lifetime errors on the constraint manager, and continuing relative motion after `wl_pointer.release` (`a6e5dbc8`)~~ → replaced by **D13** in 5b595468 (2026-12-23, no SUPERSEDES declared)

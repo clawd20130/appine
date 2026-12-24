@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/service"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D6 were seeded by hand from the retired design
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D6 were seeded by hand from the retired design
 > doc §11.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -192,6 +192,14 @@
 - **Tradeoffs**: Replaces verbose prose with concise contract statements while preserving all lifecycle and dispatch invariants.
 - **Watch out**: Two confirmed bugs remain unfixed in `android/service`, and `TerminalService.kt` growth should be watched if more subsystems attach to the service.
 - **Source**: f4140be4
+
+### D49: `GPU dma-buf` is persisted in `Settings` and gated on `Vulkan GPU` through `TerminalService`
+
+- **What**: Persist default-off `KEY_GPU_DMABUF` (`gpu_dmabuf`) in `Settings`, expose `TerminalService.{gpuDmabuf, setGpuDmabuf}` restarting the kernel on change only while `gpu` is enabled (otherwise notifying listeners), and pass `gpu && gpuDmabuf` through `startKernel` aligned to `Native.start`'s `(gpu, gui, dmabuf)` order with named arguments.
+- **Why**: The dma-buf emulation toggle needs shared preference persistence, clean restart handling matching `tier`, `gpu`, and `gui`, and unambiguous boolean argument order between `startKernel` and `Native.start`.
+- **Tradeoffs**: Disabling `Vulkan GPU` retains the stored `gpu_dmabuf` preference rather than clearing it so re-enabling `Vulkan GPU` restores the prior choice.
+- **Watch out**: Toggling `gpu_dmabuf` while `Vulkan GPU` is enabled shares the same kernel restart lifecycle and session teardown as `setGpu` and `setGui`.
+- **Source**: 9a7d20f6, 9c63d02b
 
 ## Superseded
 

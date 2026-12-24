@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-24 (HEAD = d6abf024)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -159,6 +159,22 @@
 - **Tradeoffs**: Cold cache builds require network access and take ~35–48 s (cached runs ~1.6 s), and software RGBA verification does not cover Android's EGL/GLES renderer or `DisplayActivity` lifecycle.
 - **Watch out**: Upstream Alpine repository outages or package renames in the pinned release can break cold store builds, while changes to `appine-x11.sh` or `wayland_apps.rs` auto-invalidate the cache stamp.
 - **Source**: ac392ed7
+
+### D20: Virtual ALSA capture, `EPOLLET`, and permission denial are covered in `hosts/cli/tests/audio.rs` and `tests/guest/audio.c`
+
+- **What**: Extend `PacedNullAudioBackend` with `capture_access`, `open_capture`, and a 440 Hz capture pacer, add `test_discovery`, `test_pcm_capture`, and `capture_denied` to `tests/guest/audio.c` plus `audio_capture_permission_denied` in `hosts/cli/tests/audio.rs`, and cover `arecord -l` and `snd_pcm_readi` in the networked Alpine check.
+- **Why**: Virtual ALSA capture, `EPOLLET` arrivals, pause/drain/drop, and permission denial need end-to-end Tier 0 and Tier 1 verification in compiled aarch64 guest binaries beyond kernel unit tests.
+- **Tradeoffs**: Adds roughly 0.5 s to the offline `audio` test target and depends on wall-clock 2 ms pacing for the guest `EPOLLET` check (mitigated with `avail_min = period / 2` and draining prior edges).
+- **Watch out**: Severe host CPU starvation could delay the 2 ms capture pacer past the 1 s poll timeout in `test_pcm_capture`.
+- **Source**: 4a106a98
+
+### D21: `Drop for Memory` in `hosts/cli/tests/gpu.rs` documents its safety precondition against `FakeContext::create`
+
+- **What**: Update the `SAFETY` comment on `Drop for Memory` in `hosts/cli/tests/gpu.rs` to reference `FakeContext::create` instead of a non-existent `Memory::new`.
+- **Why**: A copied safety comment on `Memory::drop` named an outdated constructor absent from the test harness.
+- **Tradeoffs**: None.
+- **Watch out**: None.
+- **Source**: 9c63d02b
 
 ## Superseded
 

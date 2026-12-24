@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/reports"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-24 (HEAD = d6abf024)
 >
 > Decisions on android/reports made before it was split from android/service keep their `android/service` tags and live in `.agents/decisions/android/service.md`: D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32.
 
@@ -47,3 +47,11 @@
 - **Tradeoffs**: Reports reflect the persisted GUI preference rather than querying a live native handle, matching `Settings.gpu`.
 - **Watch out**: Keep the formatting aligned with the existing `Vulkan GPU` environment token.
 - **Source**: de5bb148
+
+### D6: Fault reports and diagnostics append `(dma-buf)` to `Vulkan GPU` when both settings are enabled
+
+- **What**: Format `, Vulkan GPU (dma-buf)` in `Diagnostics.environment` when both `Settings.gpu` and `Settings.gpuDmabuf` are enabled, preserving `, Vulkan GPU` substring compatibility.
+- **Why**: Diagnostic reports need to distinguish GPU dma-buf runs from plain Vulkan GPU runs without breaking existing `, Vulkan GPU` assertions.
+- **Tradeoffs**: Reports record only the persisted preference state rather than whether the host Vulkan driver qualified for dma-buf emulation (which remains in logcat).
+- **Watch out**: Keep the token formatting aligned with `, Vulkan GPU` and `, Wayland GUI` so downstream checks and parsers stay compatible.
+- **Source**: 9a7d20f6

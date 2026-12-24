@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/files"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-24 (HEAD = d6abf024)
 >
 > Decisions on open files made before kernel/files was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D5, D11, D17, D22, D24, D26, D27, D29, D33, D34, D41, D44, D45, the owner half of D25, the `open_pseudo` half of D19 and the file I/O halves of D36 and D37; the pre-split fd reservation decision is D55.
 
@@ -175,8 +175,97 @@
 - **Watch out**: If a dynamic linker opens an unrelated read-only regular file between opening a `.so` and issuing its `mmap(0x822)` reservation, `last_ro_regular_fd` will point to the later file and miss canonical placement for that library.
 - **Source**: 06556564
 
+### D37: Virtual ALSA capture PCM `pcmC0D0c` shares card 0 and direction-parameterized ring and PCM paths
+
+- **What**: Expose capture PCM `/dev/snd/pcmC0D0c` (16 substreams) on virtual card 0 alongside `pcmC0D0p`, sharing `hw_params`/`sw_params` and the control device while adding capture-specific `READI`/`read(2)`, `SYNC_PTR`, overrun/freewheel, drain, `POLLIN`, and mock-backend frame production.
+- **Why**: Guest audio recorders, PulseAudio, and PipeWire need a virtual ALSA capture source on card 0 where only playback (`pcmC0D0p`) previously existed.
+- **Tradeoffs**: `audio.rs` and `syscall/audio/pcm.rs` thread a `Direction` parameter through shared paths instead of splitting out a separate capture module.
+- **Watch out**: Capture latency and overrun behavior depend on AAudio's device-specific input burst size, which has only been measured on a moto X70.
+- **Source**: 8855e4d1
+
+### D38: Each shareable Venus blob owns one `Arc<DmaBuf>` shared across PRIME exports, re-imports, and Wayland
+
+- **What**: Create one `Arc<DmaBuf>` (carrying inode, host buffer, fence state, and name) per shareable blob at `RESOURCE_CREATE_BLOB`, open a new `ANON_DEV` file (`O_RDWR` with `DRM_RDWR`, else `O_RDONLY`) on each PRIME export, key `RenderFile::handles` by `DmaBuf` inode so re-imports return the same handle, and forward the same `Arc` in `HostFd::DmaBuf`.
+- **Why**: Venus expects re-importing an exported dma-buf to return the same GEM handle and the compositor needs the same underlying host buffer regardless of which exported fd arrives.
+- **Tradeoffs**: All open files of a buffer share one `DmaBuf` name and fence state, mirroring Linux's single dma-buf per GEM (unverified against Linux source).
+- **Watch out**: Because each PRIME export creates a new open file description, guests comparing descriptions with `kcmp` see distinct files where Linux reuses one `struct file`.
+- **Source**: f25b5362
+
+### D39: `Renderer::dmabuf()` gates render-node dma-buf and PRIME ABI per open (default off)
+
+- **What**: Expose `Renderer::dmabuf()` (defaulting to `false` and implemented by `AndroidRenderer` from `Service.dmabuf`), snapshot it once when opening each `RenderFile`, and keep PRIME ioctls at `ENOTTY`, blob flags other than `1` at `EINVAL`, and `DRM_CAP_PRIME` at `0` when off.
+- **Why**: The render node must preserve its pre-dma-buf ABI whenever the host switch is disabled without requiring `hosts/cli` changes.
+- **Tradeoffs**: The dma-buf switch is scoped per renderer (one per machine) rather than configurable per context.
+- **Watch out**: Changing the dma-buf setting requires restarting the kernel and decoder before new opens observe it.
+- **Source**: f25b5362
+
+### D40: `SYNC_IOC_FILE_INFO` reports host-fd readiness on `GpuFence` when dma-buf is enabled, and fence-free exports return a signaled pipe
+
+- **What**: When the dma-buf switch is on, handle `SYNC_IOC_FILE_INFO` on `GpuFence` by returning one `virtio_gpu` fence whose status reflects host-fd readability (`EINVAL` on nonzero flags or padding, `ENOTTY` when off), and have `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` return an already-signaled pipe when no fence is pending.
+- **Why**: Mesa Venus validates every imported sync file—including those exported from dma-bufs—through libsync's `sync_valid_fd` (`SYNC_IOC_FILE_INFO`).
+- **Tradeoffs**: Sync-file metadata is limited to a single fence entry with no timestamps.
+- **Watch out**: The `SYNC_IOC_FILE_INFO` struct layout and errnos were written from memory rather than verified directly against Linux kernel source.
+- **Source**: f25b5362
+
+### D41: `gpu::ioctl` dispatches directly by `ioc_key(request)` with size-bounded `Arg` and pre-checks handle IDs before blob commands
+
+- **What**: Match directly on `ioc_key(request)` (masking `_IOC_DIR` and `_IOC_SIZE`) in `gpu::ioctl` with a per-arm `Arg::new(arg, request, cmd)` that bounds struct reads and writes to the caller's size and direction, and check `file.next.get().checked_add(1)` for `ENOSPC` before reading or submitting an embedded blob command.
+- **Why**: Mesa 26.2 Venus sends grown Linux 7.2 ioctl structs (such as 56-byte `RESOURCE_CREATE_BLOB`), while a separate `COMMANDS` lookup table risked drifting from the dispatch match and `create` previously submitted host commands before checking handle-ID availability.
+- **Tradeoffs**: Each match arm must pass its canonical command constant to `Arg::new` and access structs only via `Arg::{get, put}`, and `create` checks handle availability both before submission and at `next_id` after re-acquiring the BKL.
+- **Watch out**: New ioctl arms must pass the matching canonical constant to `Arg::new` so direction bits stay accurate, and caller bytes past the kernel's struct remain untouched rather than faulting like `drm_ioctl`.
+- **Source**: f910029e, 61afa003
+
+### D42: `RESOURCE_CREATE_BLOB` rounds blob sizes up to whole guest pages while leaving `GETPARAM` unchanged
+
+- **What**: Round requested blob sizes up to whole 4096-byte guest pages in `create` (mirroring Linux's `virtio_gpu_vram_create`) and keep `VIRTGPU_GETPARAM` unchanged.
+- **Why**: Mesa 26.2 Venus leaves blob-size page alignment to the kernel, so rejecting non-page-multiple sizes failed starting with the instance ring.
+- **Tradeoffs**: The host allocates up to one extra guest page per unaligned blob request, matching Linux and pre-26.2 Venus behavior.
+- **Watch out**: Rounding uses the 4096-byte guest page size, so hosts with larger page sizes still reject sizes that are not host-page multiples in `appine_gpu_allocate_export`.
+- **Source**: 66d8bcfa
+
+### D43: `RESOURCE_CREATE_BLOB` submits its embedded command on ring 0 before creating the blob
+
+- **What**: When `RESOURCE_CREATE_BLOB` carries a command buffer, submit it to the Venus context on ring 0 without a fence or buffer list before creating the blob, matching Linux.
+- **Why**: Mesa 26.2 Venus embeds the wait for a queued memory allocation inside `RESOURCE_CREATE_BLOB` instead of issuing a separate `EXECBUFFER`.
+- **Tradeoffs**: Blob creation waits synchronously for the embedded host command to run before allocating the blob.
+- **Watch out**: A failing embedded command aborts blob creation with the submit error rather than proceeding as Linux does, though Venus only sends allocation waits that fail on context loss.
+- **Source**: 45c96c00
+
+### D44: `AlsaPcmFile` rolls back `PAUSE`/`RESUME` state on backend failure and exposes directional `arrivals()`
+
+- **What**: Transition `ring.state().state` with `compare_exchange` in `SNDRV_PCM_IOCTL_PAUSE` and `SNDRV_PCM_IOCTL_RESUME` (rolling back if off-BKL `s.pause(...)` errors) and replace scalar `wake_gen()` with direction-keyed `AlsaPcmFile::arrivals(&self) -> [u64; 2]`.
+- **Why**: Failed host `AudioStream::pause` calls previously left PCM ring state mutated, and edge-triggered pollers needed separate read/write arrival counters for capture versus playback substreams.
+- **Tradeoffs**: Trigger and status timestamps are now recorded after the unlocked host `s.pause` succeeds rather than before it.
+- **Watch out**: Rollback uses `compare_exchange` so an intervening `DROP` or `DISCONNECTED` transition during the unlocked backend call is preserved rather than overwritten.
+- **Source**: 4a106a98
+
+### D45: `SharedRing` and `AlsaPcmFile` share clamped transfer and pause helpers with `Release` `hw_ptr` ordering
+
+- **What**: Extract `SharedRing::{ring_spans, running_extra_delay, finish_hw_update, capture_samples}` (clamping transfers to `buffer_frames` and storing `hw_ptr` with `Release` before state transitions) and `AlsaPcmFile::{ring_for_direction, transition_pause}`, while keeping `pcm_write_loop` and `pcm_read_loop` separate.
+- **Why**: Playback and capture paths duplicated ring-span, pause-rollback, and hardware-pointer logic while lacking a `buffer_frames` clamp on public transfer slices.
+- **Tradeoffs**: Keeping `pcm_write_loop` and `pcm_read_loop` distinct trades minor loop symmetry for clearer direction-specific ALSA state-machine rules.
+- **Watch out**: In `render_playback_inner`, `silence_threshold` zeroing must remain before `hw_ptr.store(..., Release)` so guest readers cannot race with zero-fill.
+- **Source**: 8626c734
+
+### D46: Shared `dmabuf` fence-lookup and `gpu::install_fd` helpers centralize fence priority and `EFAULT` rollback
+
+- **What**: Factor out `dmabuf::poll_fence` (shared with `gpu::fence_info`), `DmaBuf::clone_pending(include_read)`, `gpu::install_fd`, `i32_at`, and `gpu_tests` sync/fd helpers while simplifying PRIME `import` and blob-flag checks.
+- **Why**: Repeated fence-polling, fence-lookup, and fd-reservation writeback blocks across `dmabuf.rs` and `syscall/gpu.rs` duplicated `EFAULT` rollback and fence-pruning logic.
+- **Tradeoffs**: Introduces small internal helper functions in `dmabuf.rs` and `syscall/gpu.rs` to maintain a single implementation of fd reservation rollback and fence pruning.
+- **Watch out**: `DmaBuf::clone_pending` must keep write fences blocking both `POLLIN` and `POLLOUT` while read fences block only `POLLOUT` and `DMA_BUF_SYNC_WRITE`.
+- **Source**: 9c63d02b
+
+### D47: `VIRTGPU_MAP` and `VIRTGPU_RESOURCE_INFO` use separate ioctl arms with `BlobReq` and test-only `set_next_id` coverage
+
+- **What**: Split `VIRTGPU_MAP` and `VIRTGPU_RESOURCE_INFO` into separate `gpu::ioctl` match arms, consolidate `RESOURCE_CREATE_BLOB` test builders into `BlobReq`, and add `#[cfg(test)] RenderFile::set_next_id` to test `ENOSPC` pre-submit handle exhaustion alongside `_IOR` and `EFAULT` copy-out cleanup.
+- **Why**: The merged map/info arm had accumulated four `is_map` branches after `mappable` and per-arm `Arg::new` changes, `gpu_tests.rs` duplicated 48-byte blob struct packing, and the `ENOSPC` pre-submit guard lacked unit test coverage.
+- **Tradeoffs**: Exposes a narrow `#[cfg(test)]`-only `RenderFile::set_next_id` setter to exercise `u32::MAX` handle exhaustion directly without opening private fields outside `gpu.rs`.
+- **Watch out**: Any future change to `RenderFile::next_id` handle-allocation semantics must stay consistent with `set_next_id` in unit tests.
+- **Source**: 61ac6013
+
 ## Superseded
 
 - ~~`kernel/files` combined open descriptions, opening, data I/O, lseek, syncing, truncation, fallocate and shared helpers (D1, ce193253)~~ → replaced by **D1** in 4fcd3e13 (2026-11-23)
 - ~~Reporting EINVAL when querying seals on an ordinary tmpfs file~~ → replaced by **D11** in f6a8240a (2026-11-24)
 - ~~Rejecting `O_DIRECT` on tmpfs regular files, including `O_TMPFILE` opens (kernel/vfs D36)~~ → replaced by **D20** in 9123f950 (2026-11-29)
+- ~~Looking up render-node ioctls by type and number in a separate `COMMANDS` array (`f910029e`)~~ → replaced by **D41** in 61afa003 (2026-12-24)

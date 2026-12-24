@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/terminal"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D3 were seeded by hand from the retired design
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D3 were seeded by hand from the retired design
 > doc §11.5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -275,6 +275,14 @@
 - **Tradeoffs**: Adds new display strings across five locale files and keeps `gui_summary` focused on Wayland apps rather than naming `appine-x11` or Xwayland.
 - **Watch out**: Missing locale entries fail `lintDebug` under `warningsAsErrors = true`, and non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) plus large-font wrapping still need native-speaker and device review.
 - **Source**: de5bb148, 9de424ff, 23a6ba8d, 15cc0def
+
+### D83: `GPU dma-buf` stays untranslated while its Debugging copy is localized across all five locales
+
+- **What**: Mark `settings_gpu_dmabuf` (`GPU dma-buf`) `translatable="false"` and localize `gpu_dmabuf_summary`, `gpu_dmabuf_requires_gpu`, `gpu_dmabuf_enable_message`, and `gpu_dmabuf_disable_message` across `en`, `zh-rCN`, `zh-Hant`, `ja`, and `ko`.
+- **Why**: The Debugging preference and its restart dialogs need concise, consistent five-locale copy while keeping the technical `GPU dma-buf` title untranslated like `Vulkan GPU` (D71).
+- **Tradeoffs**: The technical term `dma-buf` remains in English across every supported locale.
+- **Watch out**: Non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) were verified with Android Lint only and still need native-speaker device review.
+- **Source**: 9a7d20f6
 
 ## Superseded
 

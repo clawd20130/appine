@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/build"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-24 (HEAD = d6abf024)
 >
 > Decisions on android/build made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D2–D7, D10, D12–D14, D20–D22, D24–D26, D28 and the dependency portion of D32.
 
@@ -58,11 +58,11 @@
 
 ### D7: The pinned virglrenderer Venus decoder is verified, patched separately and built with CMake
 
-- **What**: `scripts/fetch-virglrenderer` verifies the pinned virglrenderer 1.3.0 archive and re-extracts after clearing stale directories whenever `src/venus/vkr_renderer.c` is missing, CMake applies `android-blob.patch` and `venus-teardown.patch` as separate ordered inputs for debug and release APKs, and static notices and release sources include it.
-- **Why**: Debug and release APKs need reproducible Venus builds, independent patch tracking for blob allocation versus teardown, and recovery from partial trees left by `rust-cache` target cleaning.
-- **Tradeoffs**: Adds build prerequisites, tracks two separate patches tied to virglrenderer 1.3.0, and relies on `src/venus/vkr_renderer.c` rather than verifying every extracted file.
-- **Watch out**: Upgrading virglrenderer requires checking patch compatibility, attribution and the `vkr_renderer.c` layout check, and a partially corrupted tree containing that file will not trigger re-extraction.
-- **Source**: 87c7d9db, e94c49df, 87f1094f
+- **What**: `scripts/fetch-virglrenderer` verifies the pinned virglrenderer 1.3.0 archive and re-extracts after clearing stale directories whenever `src/venus/vkr_renderer.c` is missing, CMake applies `android-blob.patch`, `venus-teardown.patch`, and `dmabuf.patch` as separate ordered inputs while compiling `dmabuf.c` and `dmabuf_ahb.c` into `appine_venus` for debug and release APKs, and static notices and release sources include it.
+- **Why**: Debug and release APKs need reproducible Venus builds, independent patch tracking across blob allocation, teardown, and AHB dma-buf emulation, and recovery from partial trees left by `rust-cache` target cleaning.
+- **Tradeoffs**: Adds build prerequisites, tracks three ordered patches tied to virglrenderer 1.3.0, and relies on `src/venus/vkr_renderer.c` rather than verifying every extracted file.
+- **Watch out**: Upgrading virglrenderer requires refreshing all three patches together alongside attribution and the `vkr_renderer.c` layout check, and a partially corrupted tree containing that file will not trigger re-extraction.
+- **Source**: 87c7d9db, e94c49df, 87f1094f, 38b529d4
 
 ### D8: New Alpine installs package pinned offline OpenRC packages
 
@@ -199,6 +199,14 @@
 - **Tradeoffs**: Hiding an already-open terminal keyboard takes ~200 ms before the display surface reaches full height, while tapping text fields or the toolbar keyboard button still summons the IME with `adjustResize`.
 - **Watch out**: Automated tests capturing the first frame after `DisplayActivity` opens must wait for the IME hide transition to settle before asserting fullscreen height.
 - **Source**: d61dc77c
+
+### D25: R8 retains `MicrophonePermission.granted()` explicitly for audio JNI lookups
+
+- **What**: Add `-keep class io.github.mthli.appine.MicrophonePermission { public static boolean granted(); }` in `android/app/proguard-rules.pro`.
+- **Why**: Minified release builds must preserve the JNI-invoked `MicrophonePermission.granted()` entry point without keeping the entire class.
+- **Tradeoffs**: Any future JNI callbacks added to `MicrophonePermission` must be listed in `proguard-rules.pro` explicitly.
+- **Watch out**: Renaming `granted()` or changing its signature without updating `proguard-rules.pro` will silently break JNI lookup in release builds.
+- **Source**: aeab115c
 
 ## Superseded
 

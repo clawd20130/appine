@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/poll"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D6 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D6 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 >
@@ -198,6 +198,22 @@
 - **Tradeoffs**: `mark_epoll()` is sticky for the socket's lifetime even after `EPOLL_CTL_DEL`, while `ppoll`-driven loops stay lock-free.
 - **Watch out**: None known beyond the sticky fallback after epoll removal.
 - **Source**: a956e6b7
+
+### D27: `AlsaPcm` poll arrivals route by stream direction
+
+- **What**: Delegate `FileKind::AlsaPcm` in `arrivals_with` to `AlsaPcmFile::arrivals()` so capture increments the read slot (`[0]`) and playback increments the write slot (`[1]`).
+- **Why**: Hardcoding `AlsaPcm` arrivals to the write slot prevented `EPOLLIN | EPOLLET`, nested epoll, and `FASYNC` from re-arming when new capture frames arrived above `avail_min`.
+- **Tradeoffs**: `poll.rs` relies on `AlsaPcmFile::arrivals()` keeping its direction slots aligned with capture and playback readiness polarity.
+- **Watch out**: Any future bidirectional PCM file kind will need independent read and write arrival counters rather than one shared `wake_gen`.
+- **Source**: 4a106a98
+
+### D28: `watch_aio_poll` wakes immediately on `already_ready`, and `DmaBuf` fence-clone failures fall back to a 5 ms timer
+
+- **What**: Clamp `*timer = Some(Instant::now())` when `waits.already_ready` is set in `watch_aio_poll`, schedule a 5 ms fallback timer in `Waits::add_with_host` if `pending_fence` fails to clone a host fd, and document `Waits::already_ready` accordingly.
+- **Why**: Ignoring `already_ready` in `watch_aio_poll` could lose wakeups when a dma-buf fence or ALSA PCM turned ready before sleeping, and dropping a fence-clone error could stall waiters indefinitely.
+- **Tradeoffs**: Introduces a 5 ms periodic wake only under host fd-clone failure (`EMFILE`) instead of risking a permanent wait hang.
+- **Watch out**: Immediate re-polling on `already_ready` relies on `complete_polls` clearing the ready AIO poll on the next tick, matching `Waits::wait`.
+- **Source**: 9c63d02b
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D8 were seeded by hand from the design doc §13.3
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D8 were seeded by hand from the design doc §13.3
 > and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Constraint index (compressed active decisions)
@@ -187,6 +187,30 @@
 - **Tradeoffs**: Maintaining `wlcs.filters` and the standalone `tests/wlcs/integration/Cargo.lock` adds light upgrade maintenance, and nightly `full.yml` adds ~1–2 minutes on cache hits.
 - **Watch out**: Changes to `core/wayland` globals or error semantics intentionally fail `scripts/wlcs` when exact per-group pass counts in `wlcs.filters` change, and upgrading `scripts/build-wlcs` requires verifying bundled glibc/libstdc++ symbol compatibility with `ubuntu-24.04-arm`.
 - **Source**: ac392ed7
+
+### D50: Android CI runs host-compiled Venus dma-buf decoder diff tests after fetching virglrenderer
+
+- **What**: Run `hosts/android/gpu/tests/run` as a step in `.github/workflows/android.yml` after `scripts/fetch-virglrenderer`, building the Venus decoder with and without `dmabuf.patch` against `hosts/android/gpu/tests/decoder/fake_host.c` and diffing their execution traces.
+- **Why**: Verifying that off-by-default dma-buf emulation matches the unpatched decoder requires the Venus protocol headers and virglrenderer sources that only the Android workflow fetches.
+- **Tradeoffs**: The C tests run only when `android.yml` path filters match, require a host C compiler, and model a single Adreno host in `fake_host.c`.
+- **Watch out**: Runner `cc` upgrades can introduce warnings under `-Werror`, and virglrenderer updates may require extending `fake_host.c`.
+- **Source**: 38b529d4
+
+### D51: Venus PRIME dma-buf sharing is verified by `tests/guest/prime.c` and `worker_test`
+
+- **What**: Exercise guest Venus PRIME dma-buf sharing via `tests/guest/prime.c` and `hosts/cli/tests/gpu.rs` (built on arm64 with `musl-gcc` over `Machine::start_with_devices` and a fake renderer) and extend `hosts/android/gpu/tests/run` to build and run `worker_test`.
+- **Why**: `Machine::start_with_devices` lets `hosts/cli` host a fake renderer without production changes, enabling end-to-end guest PRIME coverage alongside host-side worker IPC tests.
+- **Tradeoffs**: The compiled guest PRIME test runs only on arm64 hosts.
+- **Watch out**: None noted at commit time.
+- **Source**: f25b5362
+
+### D52: Android CI runs pure-JVM unit tests via Gradle and labels the Venus dma-buf C test step
+
+- **What**: Run `./gradlew testDebugUnitTest assembleDebug lintDebug --console=plain` in `.github/workflows/android.yml`, rename the host C test step to `Venus dma-buf C tests` with an accurate description, and refresh `.agents/maps/harness.md`.
+- **Why**: Pure-JVM Android unit tests such as `GpuDmabufSettingsTest` need automated CI execution, and the Venus C test step description had fallen behind its expanded coverage.
+- **Tradeoffs**: Slightly extends the Android CI Gradle step in exchange for catching JVM unit-test regressions automatically.
+- **Watch out**: None noted (`testDebugUnitTest` completes locally in under a second).
+- **Source**: 9c63d02b
 
 ## Superseded
 

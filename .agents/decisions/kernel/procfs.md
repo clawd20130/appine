@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/procfs"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D8 were seeded by hand from the retired design
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D8 were seeded by hand from the retired design
 > doc §8.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -184,6 +184,14 @@
 - **Tradeoffs**: Alters the exact byte output of `Groups:` relative to earlier Appine releases while leaving whitespace-splitting callers unaffected.
 - **Watch out**: External scripts asserting exact string equality against the old non-Linux `Groups:` line without a trailing space will need updating.
 - **Source**: 581032d8
+
+### D55: `/proc/asound` PCM and substream `info` views share `format_asound_pcm_info`
+
+- **What**: Extract `format_asound_pcm_info` in `pseudo.rs` to format both `/proc/asound/card0/pcm0{p,c}/info` and `sub<n>/info`, and replace the iterator lookup in `asound_pcm_direction` with a direct two-arm `match`.
+- **Why**: Both PCM and substream `info` views previously duplicated the same multi-line format template, and `asound_pcm_direction` scanned a two-element array.
+- **Tradeoffs**: Adds one small internal formatting helper in `pseudo.rs`.
+- **Watch out**: Guard against formatting drift across playback and capture `info` views through the existing audio procfs and guest ALSA tests.
+- **Source**: 8626c734
 
 ## Superseded
 

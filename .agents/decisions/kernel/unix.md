@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/unix"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D3 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D3 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -153,6 +153,14 @@
 - **Tradeoffs**: Adds a third `HostFd` variant and acquires the per-inode `ShmGuard` write lock across `set_len` when shrinking an actively mapped `wl_shm` backing file.
 - **Watch out**: Any future kernel or host path shrinking a `FileKind::Regular` backing file outside `truncate_regular`, `Store::truncate`, or `Machine::truncate_host_object` must also wrap `set_len` in `with_shm_shrink_lock` to preserve `SIGBUS` safety.
 - **Source**: 5c5ec746
+
+### D21: `AF_UNIX` datagram and seqpacket sockets support `SO_TIMESTAMP*` receive timestamps
+
+- **What**: Store `Tstamp` alongside `Pass` on the receiving `Channel` (read and set via `receive_queue()`), stamp `Packet::time` with `CLOCK_REALTIME` on datagram and seqpacket sends (or lazily on first `recv_packet` read), and emit the timestamp control message ahead of credentials in `deliver` while accepting the options without delivery on stream sockets.
+- **Why**: Daemons such as `systemd-journald` fail to start when `unix::setsockopt` returns `ENOPROTOOPT` for `SO_TIMESTAMP` or fail to record `_SOURCE_REALTIME_TIMESTAMP` without `SCM_TIMESTAMP*` delivery.
+- **Tradeoffs**: Adds a `time` field to every `Packet` and `Received` literal (including tests in `kernel.rs` and `pseudo.rs`) and a `Tstamp` parameter to `deliver` defaulted on stream and host-stream reads.
+- **Watch out**: Only arm64 64-bit 16-byte control-message layouts are emitted (`SO_TIMESTAMPING` remains `ENOPROTOOPT`), and `Tstamp` must stay separate from `Pass` so `accept` does not inherit it from listeners.
+- **Source**: afb09da4
 
 ## Superseded
 

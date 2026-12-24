@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/settings"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-24 (HEAD = d6abf024)
 >
 > Decisions on android/settings made before it was split from android/setup keep their `android/setup` tags and live in `.agents/decisions/android/setup.md`: D10–D12, D21–D23, D25, D26, D28, D31–D33, D35, D36, D38, D41, and the Settings halves of D1, D3, D9, D14 and D15.
 
@@ -71,6 +71,22 @@
 - **Tradeoffs**: Toggling GUI mode requires confirming a kernel restart, and placing `gui` ahead of `gpu` prioritizes user availability over bottom-up stack order.
 - **Watch out**: CJK and Korean label wrapping at large font scales still needs visual review on physical devices, while `DisplayTest` and `GpuTest` look up preferences by key rather than row index.
 - **Source**: de5bb148, 15cc0def
+
+### D9: Settings exposes a `Vulkan GPU`-gated `GPU dma-buf` toggle in Debugging
+
+- **What**: Place `settings_gpu_dmabuf` below `settings_gpu` in the Debugging category, disable it with `gpu_dmabuf_requires_gpu` when `!s.gpu` while keeping its checked state visible, and confirm changes with a `showPrivate()` restart dialog before calling `service.setGpuDmabuf`.
+- **Why**: Users need an in-app dma-buf toggle whose dependency on `Vulkan GPU` is clear without hiding the saved preference.
+- **Tradeoffs**: Adds a permanent row to Debugging even while `Vulkan GPU` is turned off.
+- **Watch out**: Label wrapping and TalkBack behavior across all five locales have not been verified on physical devices.
+- **Source**: 9a7d20f6
+
+### D10: Restart-gated Settings toggles share `restartToggle` and `confirmRestart` helpers
+
+- **What**: Extract `SettingsFragment.restartToggle` and `confirmRestart` to centralize restart-gated switch wiring and confirmation dialogs across `tier`, `gui`, `gpu`, and `gpu_dmabuf` (re-reading `this.service` at click time and preserving `.showPrivate()` and `return false`), while trimming `FakeSharedPreferences` boilerplate and asserting `gpuDmabufSummary` in `GpuDmabufSettingsTest`.
+- **Why**: Removing duplicated inline switch listeners and `MaterialAlertDialogBuilder` blocks keeps restart confirmation behavior consistent across Debugging preferences and simplifies unit tests.
+- **Tradeoffs**: Introduces small fragment-private helper indirection while leaving `gpuDmabufEnabled` and `gpuDmabufSummary` test seams unchanged.
+- **Watch out**: The refactor was verified with `compileDebugKotlin` and `testDebugUnitTest` only, leaving `lintDebug` and on-device UI checks pending.
+- **Source**: 9c63d02b
 
 ## Superseded
 

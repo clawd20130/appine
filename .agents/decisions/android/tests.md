@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-24 (HEAD = d6abf024)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -207,3 +207,11 @@
 - **Tradeoffs**: Defers full end-to-end Chromium rendering checks (`DisplayTest#alpineChromiumWayland`) to a later phase rather than bundling them into this config change.
 - **Watch out**: The updated `DisplayTest` was compile-checked only (`:app:compileDebugAndroidTestKotlin`) without an attached emulator or device, so runtime execution remains pending.
 - **Source**: 0dec6ca9
+
+### D26: `AudioTest` verifies ALSA capture nodes and `RECORD_AUDIO` open gating
+
+- **What**: Extend `AudioTest.audioDevicesAndCleanShutdown` to assert `/dev/snd/pcmC0D0c`, `116:24`, `/proc/asound/card0/pcm0c/*`, and open results (`EACCES` vs. success) matching `MicrophonePermission.granted(context)`, and add `arecord -l` to `alpineAlsaPlaybackMixerConcurrentAndKill`.
+- **Why**: Capture device nodes, sysfs/procfs entries, and live `RECORD_AUDIO` open gating require regression coverage alongside playback in `AudioTest`.
+- **Tradeoffs**: Offline `AudioTest` adapts to the device's current grant state rather than toggling permissions via shell instrumentation, so end-to-end `arecord` capture still requires a `pm grant` run.
+- **Watch out**: The updated `AudioTest` was compile- and lint-checked only (`compileDebugAndroidTestKotlin`, `lintDebug`) and still needs physical-device execution.
+- **Source**: 4a106a98

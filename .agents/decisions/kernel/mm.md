@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -198,6 +198,14 @@
 - **Tradeoffs**: Queries mixing persistent and ephemeral inodes still scan `self.vmas` until persistent candidates are resolved, and `BTreeMap` frees and reallocates its root node when an address space toggles between zero and one ephemeral mapping.
 - **Watch out**: Every path mutating `self.vmas`, `v.ino`, or `v.fill` must go through `put_vma`/`take_vma`/`label`, and removing the `v.fill.is_none()` guard would misclassify FUSE VMAs whose daemon-chosen inode numbers fall in `[1 << 61, 1 << 62)`.
 - **Source**: 322045e6
+
+### D73: `Render`, `DmaBuf`, and `AlsaPcm` share one `mmap` admission arm
+
+- **What**: Consolidate `FileKind::Render`, `FileKind::DmaBuf`, and `FileKind::AlsaPcm` into a single `mmap` arm in `syscall/mem.rs` with a narrow inner match selecting `(mapping, label, set_mnt)`.
+- **Why**: Sharing the outer admission arm removes triplicated permission, flag, and `deny_write` checks across the three device-backed shared mapping kinds.
+- **Tradeoffs**: Adds slight nesting for per-variant mapping and label selection to keep access, execute, and grows-down validation synchronized.
+- **Watch out**: Preserve `file_mnt = None` for `DmaBuf` while keeping `Some(f.mnt)` for non-pseudo `Render` and `AlsaPcm` mappings.
+- **Source**: 9c63d02b
 
 ## Superseded
 
