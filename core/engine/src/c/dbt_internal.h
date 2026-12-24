@@ -541,6 +541,20 @@ _Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 
  * Fields are grouped by access pattern on 64-byte cache-line boundaries so hot lock-free dispatcher
  * and lookup reads never false-share with lock acquisitions, bump allocations, or table counters.
  */
+/* Direct Arena fault-table capacities: 2M entries = 32 MiB virtual (0 B until touched, only
+ * allocated when direct_arena_base != 0); at most 1024 faulting insns per block. */
+#define ARENA_FAULT_MAX (UINT32_C(1) << 21)
+#define ARENA_FAULT_BYTES ((size_t)ARENA_FAULT_MAX * sizeof(struct appine_arena_fault_entry))
+#define MAX_BLOCK_FAULTS 1024u
+
+struct xlate_fault {
+    uint16_t word_off;
+    uint16_t borrow_mask;
+    uint8_t flags;
+    uint8_t pad[3];
+    uint64_t guest_pc;
+};
+
 struct veneer_slot {
     const uint32_t *target;
     uint32_t *veneer;
@@ -580,6 +594,14 @@ struct appine_dbt {
     /* Verified immutable read-only (non-writable, never-written private file) mappings eligible
      * for compile-time .rodata constant folding (appine_dbt_set_ro_sources). */
     struct immutable_sources *ro_immutable;
+    /* 32 GiB Direct Arena configuration (0 = soft-MMU; non-zero = 32 GiB H_BASE). */
+    uint64_t direct_arena_base;
+    uint8_t direct_arena_imm_lsb;
+    uint8_t direct_arena_imm_ones;
+    /* Lazily mapped sorted fault-recovery table (ARENA_FAULT_MAX entries) for Direct Arena mode. */
+    struct appine_arena_fault_entry *arena_faults;
+    _Atomic size_t arena_fault_count;
+    size_t arena_fault_high; /* high-water mark for page reclaim on !keep */
     uint32_t *cache;    /* address for execution; every code pointer points here */
     intptr_t rw_delta;  /* writable alias minus execution address; 0 when mapped directly as RWX */
     struct written *written; /* pages written in the writable alias (note_written); NULL for RWX */
@@ -1179,6 +1201,8 @@ static inline uint32_t find_memop_in(const struct memop_table *m, uint64_t pc)
 /* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
 static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
 {
+    if (d->direct_arena_base)
+        return APPINE_MEMOP_NONE;
     return find_memop_in(__atomic_load_n(&d->memops, __ATOMIC_ACQUIRE), pc);
 }
 
@@ -1454,6 +1478,11 @@ struct xlate {
     /* SP's alignment was already checked in this block, and SP has since changed only by
      * multiples of 16 */
     bool sp_aligned;
+    /* SP was already range-checked (< 32 GiB) for Direct Arena and has not been modified since. */
+    bool sp_arena_ok;
+    /* Direct Arena faulting-instruction records for this block (copied to prep -> d->arena_faults). */
+    struct xlate_fault faults[MAX_BLOCK_FAULTS];
+    unsigned nfaults;
     /* General registers in this block whose values are known at translation time (set by
      * ADR/ADRP, plus immediates added to them); bit r stands for Xr, and the values are in kval
      * (konst_update) */
@@ -1491,6 +1520,7 @@ struct xlate {
     uint16_t fwd_pending;
     uint64_t join_seen[FWD_JOIN_WORDS];
     uint64_t join_sp_aligned[FWD_JOIN_WORDS];
+    uint64_t join_sp_arena_ok[FWD_JOIN_WORDS];
     int8_t join_grp_reg[MAX_FWD_JOINS][3];
     uint32_t join_konst[MAX_FWD_JOINS];
     uint64_t join_kval[MAX_FWD_JOINS][31];
@@ -1579,6 +1609,24 @@ static inline void dbt_fwd_reset(struct xlate *x)
     x->fwd_pending = 0;
     memset(x->join_seen, 0, sizeof(x->join_seen));
     memset(x->join_sp_aligned, 0, sizeof(x->join_sp_aligned));
+    memset(x->join_sp_arena_ok, 0, sizeof(x->join_sp_arena_ok));
+}
+
+/* Record a faulting native memory instruction at `x->n` for Direct Arena SIGSEGV recovery. */
+static inline void dbt_record_arena_fault(struct xlate *x, uint64_t guest_pc, bool is_write,
+                                          uint16_t borrow_mask, bool force_tier0)
+{
+    if (!x->d->direct_arena_base)
+        return;
+    if (x->nfaults >= MAX_BLOCK_FAULTS)
+        appine_guard_fail();
+    x->faults[x->nfaults++] = (struct xlate_fault){
+        .word_off = (uint16_t)x->n,
+        .borrow_mask = borrow_mask,
+        .flags = (uint8_t)((is_write ? ARENA_FAULT_WRITE : 0u) |
+                           (force_tier0 ? ARENA_FAULT_FORCE_TIER0 : 0u)),
+        .guest_pc = guest_pc,
+    };
 }
 
 /* Copy sparse block-local konst and affine state between translator state and a forward-join slot. */
@@ -2889,6 +2937,8 @@ struct prep {
     bool ro_folded;
     bool ro_cross_file;
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
+    struct xlate_fault faults[MAX_BLOCK_FAULTS];
+    unsigned nfaults;
 };
 
 static inline void dbt_prep_ro_reset(struct prep *p)
@@ -2896,6 +2946,31 @@ static inline void dbt_prep_ro_reset(struct prep *p)
     p->ro_folded = false;
     p->ro_cross_file = false;
     memset(p->ro_used_mask, 0, sizeof(p->ro_used_mask));
+}
+
+/* Append Direct Arena fault-recovery entries for `p` placed at `code` under `d->lock`.
+ * Monotonic cache allocation guarantees strict ascending order of `host_word_off`. */
+static inline void dbt_append_arena_faults_locked(struct appine_dbt *d, const uint32_t *code,
+                                                  const struct prep *p)
+{
+    if (!d->direct_arena_base || !p->nfaults)
+        return;
+    size_t out = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+    if (out + p->nfaults > ARENA_FAULT_MAX)
+        appine_guard_fail();
+    uint32_t base_off = (uint32_t)(code - d->cache);
+    if (out > 0 && base_off + p->faults[0].word_off <= d->arena_faults[out - 1].host_word_off)
+        appine_guard_fail();
+    for (unsigned j = 0; j < p->nfaults; j++) {
+        d->arena_faults[out++] = (struct appine_arena_fault_entry){
+            .host_word_off = base_off + p->faults[j].word_off,
+            .borrow_mask = p->faults[j].borrow_mask,
+            .flags = p->faults[j].flags,
+            .pad = 0,
+            .guest_pc = p->faults[j].guest_pc,
+        };
+    }
+    atomic_store_explicit(&d->arena_fault_count, out, memory_order_release);
 }
 
 struct fresh {

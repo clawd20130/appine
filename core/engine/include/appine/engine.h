@@ -386,6 +386,9 @@ enum appine_dbt_regs {
     APPINE_DBT_REGS_GO,
 };
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs);
+struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
+                                        uint64_t arena_base);
+uint64_t appine_dbt_arena_base(const struct appine_dbt *dbt);
 void appine_dbt_free(struct appine_dbt *dbt, uint64_t key);
 /* Releases pooled instances, spare thread workspaces and resident translation-template pages */
 void appine_dbt_trim(void);

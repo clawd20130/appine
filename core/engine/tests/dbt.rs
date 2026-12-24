@@ -13606,5 +13606,348 @@ fn code_group_private_invalidate_preserves_other_members() {
     assert_eq!(dbt2.stats().blocks, m2_blocks_before);
 }
 
+#[test]
+fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    // Non-contiguous bitmask bases (like 0x50_0000_0000) must be rejected; power-of-two /
+    // contiguous-run bases must be accepted.
+    assert!(DbtSpace::new_with_arena(0, DbtRegs::Default, 0x50_0000_0000).is_none());
+    assert!(DbtSpace::new_with_arena(0, DbtRegs::Default, 0x40_0000_1000).is_none());
+
+    const ARENA_SIZE: usize = 32 << 30;
+    const GUARD_BYTES: usize = 64 << 10;
+    const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
+    let candidates = [0x40_0000_0000u64, 0x60_0000_0000, 0x30_0000_0000, 0x20_0000_0000];
+    let mut arena_base = 0u64;
+    for base in candidates {
+        let start = (base - GUARD_BYTES as u64) as *mut libc::c_void;
+        let ptr = unsafe {
+            libc::mmap(
+                start,
+                ARENA_SIZE + 2 * GUARD_BYTES,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if ptr != libc::MAP_FAILED && ptr == start {
+            arena_base = base;
+            break;
+        }
+        if ptr != libc::MAP_FAILED {
+            unsafe { libc::munmap(ptr, ARENA_SIZE + 2 * GUARD_BYTES) };
+        }
+    }
+    assert_ne!(arena_base, 0, "could not reserve a 32 GiB Direct Arena slot");
+
+    struct ArenaDrop(u64);
+    impl Drop for ArenaDrop {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(
+                    (self.0 - GUARD_BYTES as u64) as *mut libc::c_void,
+                    ARENA_SIZE + 2 * GUARD_BYTES,
+                );
+            }
+        }
+    }
+    let _arena_guard = ArenaDrop(arena_base);
+
+    // Back 4 guest pages with a shared memfd mirrored into [arena_base + DATA, ...).
+    let memfd = unsafe { libc::memfd_create(c"direct-arena-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(memfd >= 0);
+    let data_len = 4 * PAGE_SIZE as usize;
+    assert_eq!(unsafe { libc::ftruncate(memfd, data_len as libc::off_t) }, 0);
+    let host_data = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            data_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            memfd,
+            0,
+        )
+    };
+    assert_ne!(host_data, libc::MAP_FAILED);
+    const DATA_GVA: u64 = 0x10_0000;
+    let mirror = unsafe {
+        libc::mmap(
+            (arena_base + DATA_GVA) as *mut libc::c_void,
+            data_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            memfd,
+            0,
+        )
+    };
+    assert_eq!(mirror, (arena_base + DATA_GVA) as *mut libc::c_void);
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space = DbtSpace::new_with_arena(0, regs, arena_base).expect("direct arena space");
+        assert_eq!(space.arena_base(), arena_base);
+        // Regression test: registered memops on a Direct Arena space must be ignored cleanly by
+        // both prepare_block and valid_prep (never spinning on STALE).
+        space.set_memops(&[DbtMemop {
+            pc: CODE,
+            kind: MEMOP_MEMCPY,
+            reserved: 0,
+        }]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    DATA_GVA,
+                    std::ptr::NonNull::new(host_data.cast()).unwrap(),
+                    data_len as u64,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+
+        // 1. Direct loads/stores, LDP/STP, unaligned page-crossing (4094), SIMD LDR/STR Q,
+        //    and TBI0-tagged pointer access (0xab00_...).
+        let prog = CODE;
+        g.code(
+            prog,
+            &[
+                0xf900_0001, // str x1, [x0, #0]
+                0xf940_0002, // ldr x2, [x0, #0]
+                0xa900_1403, // stp x3, x5, [x0, #0]  (actually offset 16 below)
+                0xf900_0404, // str x4, [x0, #8]
+                // Unaligned 8-byte store & load crossing 4 KiB page boundary at x6 = DATA + 4094
+                0xf900_00c7, // str x7, [x6, #0]
+                0xf940_00c8, // ldr x8, [x6, #0]
+                // TBI-tagged pointer load (x9 = 0xab00_0000_0010_0000) -> falls through to Tier 0!
+                0xf940_012a, // ldr x10, [x9, #0]
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 0x1111_2222_3333_4444;
+            s.x[3] = 0xaaaa_bbbb_cccc_dddd;
+            s.x[4] = 0x5555_6666_7777_8888;
+            s.x[5] = 0x9999_0000_1111_2222;
+            s.x[6] = DATA_GVA + PAGE_SIZE - 2;
+            s.x[7] = 0x0102_0304_0506_0708;
+            s.x[9] = (0xabu64 << 56) | DATA_GVA;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 0x1111_2222_3333_4444);
+        assert_eq!(g.cpu.state().x[8], 0x0102_0304_0506_0708);
+        assert_eq!(g.cpu.state().x[10], 0xaaaa_bbbb_cccc_dddd);
+
+        // 2. Precise SIGSEGV recovery: fault on PROT_NONE unmapped guest page preserves exact
+        //    pc, GPRs, sp, nzcv, and live SIMD v0, and reports exact fault_addr = gva!
+        const UNMAPPED_GVA: u64 = 0x20_0000;
+        let fault_prog = CODE + 0x100;
+        g.code(
+            fault_prog,
+            &[
+                0x3dc0_0000, // ldr q0, [x0, #0]  (activates dbt_fp_loaded = 1!)
+                0xf940_0022, // ldr x2, [x1, #0]  (faults at UNMAPPED_GVA!)
+                SVC,
+            ],
+        );
+        unsafe {
+            let p = host_data.cast::<u64>();
+            p.write_volatile(0x1234_5678_9abc_def0);
+            p.add(1).write_volatile(0x0fed_cba9_8765_4321);
+        }
+        {
+            let s = g.cpu.state_mut();
+            s.pc = fault_prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.nzcv = 0xa000_0000;
+            s.x[0] = DATA_GVA;
+            s.x[1] = UNMAPPED_GVA + 0x38;
+            s.x[11] = 0xdead_beef_1234_5678;
+        }
+        let exit = dbt.run(&mut g.cpu);
+        assert_eq!(
+            exit,
+            Exit::Fault {
+                addr: UNMAPPED_GVA + 0x38,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} direct-arena SIGSEGV must report exact fault_addr"
+        );
+        assert_eq!(g.cpu.state().pc, fault_prog + 4, "{regs:?} exact faulting pc");
+        assert_eq!(g.cpu.state().nzcv, 0xa000_0000, "{regs:?} nzcv preserved");
+        assert_eq!(g.cpu.state().x[11], 0xdead_beef_1234_5678, "{regs:?} GPR preserved");
+        assert_eq!(
+            g.cpu.state().v[0],
+            [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321],
+            "{regs:?} live SIMD v0 preserved across SIGSEGV"
+        );
+
+        // 3. Hot-trace (dbt_trace) fault recovery regression test (reproduces Geekbench 7 HTML5
+        //    Browser SIGSEGV): a 2-segment hot loop triggers trace compilation, then executes
+        //    `stp q1, q0, [x4, #0]` against UNMAPPED_GVA inside the compiled trace and must
+        //    recover cleanly with exact pc, GPRs, live SIMD v0/v1, and fault address.
+        let trace_prog = CODE + 0x200;
+        g.code(
+            trace_prog,
+            &[
+                0xf100_0421, // subs x1, x1, #1
+                0x5400_00e0, // b.eq +28 (done)
+                0x1400_0002, // b +8 (block_b; forces 2 trace segments)
+                0xd503_201f, // nop
+                0xf101_903f, // cmp x1, #100
+                0x9a80_0044, // csel x4, x2, x0, eq
+                0xad00_0081, // stp q1, q0, [x4, #0]
+                0x17ff_fff9, // b -28 (trace_prog)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = trace_prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 5000;
+            s.x[2] = UNMAPPED_GVA;
+            s.v[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+            s.v[1] = [0xaaaa_bbbb_cccc_dddd, 0x9999_8888_7777_6666];
+        }
+        let texit = loop {
+            match dbt.run(&mut g.cpu) {
+                Exit::Kick => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(
+            texit,
+            Exit::Fault {
+                addr: UNMAPPED_GVA,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} hot trace STP Q1, Q0 SIGSEGV must recover cleanly (never HostFault)"
+        );
+        assert!(
+            dbt.stats().traces >= 1,
+            "{regs:?} expected hot trace compilation before fault (traces={})",
+            dbt.stats().traces
+        );
+        assert_eq!(g.cpu.state().pc, trace_prog + 0x18, "{regs:?} exact trace fault pc");
+        assert_eq!(g.cpu.state().x[1], 100, "{regs:?} exact trace iteration count");
+        assert_eq!(
+            g.cpu.state().v[0],
+            [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            "{regs:?} v0 preserved across hot-trace fault"
+        );
+        assert_eq!(
+            g.cpu.state().v[1],
+            [0xaaaa_bbbb_cccc_dddd, 0x9999_8888_7777_6666],
+            "{regs:?} v1 preserved across hot-trace fault"
+        );
+
+        // 4. Hardware watchpoint fallback: setting a watchpoint on DATA_GVA must fire Watchpoint!
+        g.cpu
+            .state_mut()
+            .set_hw_debug(&[], &[(DATA_GVA, DATA_GVA + 8, WATCH_LOAD)]);
+        g.cpu.state_mut().pc = prog;
+        g.cpu.state_mut().x[0] = DATA_GVA;
+        let wexit = dbt.run(&mut g.cpu);
+        assert_eq!(
+            wexit,
+            Exit::Fault {
+                addr: DATA_GVA,
+                access: Access::Read,
+                kind: FaultKind::Watchpoint,
+            },
+            "{regs:?} watchpoint must fire even in Direct Arena space"
+        );
+        g.cpu.state_mut().set_hw_debug(&[], &[]);
+    }
+
+    // 4. Multi-threaded 8-thread concurrent LSE atomic LDADDAL on the same Direct Arena slot!
+    let space = DbtSpace::new_with_arena(0, DbtRegs::Default, arena_base).expect("mt arena space");
+    let mmu = std::sync::Arc::new(Mmu::new());
+    let mut code_page = vec![0u32; PAGE_SIZE as usize / 4];
+    // Loop: x1 iterations of `ldaddal x2, xzr, [x0]`; subs x1, x1, #1; b.ne -8; svc #0
+    code_page[0] = 0xf8e2_001f; // ldaddal x2, xzr, [x0]
+    code_page[1] = 0xf100_0421; // subs x1, x1, #1
+    code_page[2] = 0x54ff_ffc1; // b.ne -8
+    code_page[3] = SVC;
+    let code_host = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE_SIZE as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(code_host, libc::MAP_FAILED);
+    unsafe {
+        std::ptr::copy_nonoverlapping(code_page.as_ptr(), code_host.cast(), code_page.len());
+        mmu.map_shared(
+            CODE,
+            std::ptr::NonNull::new(code_host.cast()).unwrap(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map_shared(
+            DATA_GVA,
+            std::ptr::NonNull::new(host_data.cast()).unwrap(),
+            data_len as u64,
+            prot::READ | prot::WRITE,
+        )
+        .unwrap();
+        host_data.cast::<u64>().write_volatile(0);
+    }
+    const THREADS: u64 = 8;
+    const ITERS: u64 = 20_000;
+    std::thread::scope(|sc| {
+        for _ in 0..THREADS {
+            let sp = space.clone();
+            let mmu_ptr = &*mmu as *const Mmu as usize;
+            sc.spawn(move || {
+                let mut dbt = Dbt::attach(&sp, 0).unwrap();
+                let mmu_ref = unsafe { &*(mmu_ptr as *const Mmu) };
+                let mut cpu = unsafe { Cpu::new(mmu_ref) };
+                {
+                    let s = cpu.state_mut();
+                    s.pc = CODE;
+                    s.sp = DATA_GVA + 3 * PAGE_SIZE;
+                    s.x[0] = DATA_GVA;
+                    s.x[1] = ITERS;
+                    s.x[2] = 1;
+                }
+                loop {
+                    match dbt.run(&mut cpu) {
+                        Exit::Svc { .. } => break,
+                        Exit::Kick => continue,
+                        other => panic!("unexpected mt exit: {other:?}"),
+                    }
+                }
+            });
+        }
+    });
+    let final_sum = unsafe { host_data.cast::<u64>().read_volatile() };
+    assert_eq!(final_sum, THREADS * ITERS, "8-thread direct-arena LDADDAL lost updates");
+
+    unsafe {
+        libc::munmap(code_host, PAGE_SIZE as usize);
+        libc::munmap(host_data, data_len);
+        libc::close(memfd);
+    }
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;
