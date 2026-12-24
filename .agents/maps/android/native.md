@@ -5,11 +5,11 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 3 confirmed bugs, 3 hardware/device residuals)
 >
-> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: AAudio input streams for guest capture (`VOICE_RECOGNITION`) and the `RECORD_AUDIO` check behind `AudioBackend::capture_access`)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: switched guest `RECORD_AUDIO` check to JNI `MicrophonePermission.granted()`)
 
 ## Responsibilities
 
-Runtime JNI, app startup, Venus GPU bridge, in-process AAudio playback and microphone capture, lazy EGL/GLES 3.0 Wayland display rendering, and the guest browser client: `Native.kt`, `GpuService.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu,audio,display}.rs`, `hosts/android/open-url.c`, and C sources/headers/patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifests, Gradle packaging, and generated assets belong to `android/build`; guest shell scripts to `android/setup`; terminal fonts to `android/vtrender`; instrumentation to `android/tests`; terminal shim/JNI to `android/vtcore`, `android/vtview`, `android/vtgestures`, `android/vtrender`.
+Runtime JNI, app startup, Venus GPU bridge, in-process AAudio playback and microphone capture, lazy EGL/GLES 3.0 Wayland display rendering, and the guest browser client: `Native.kt`, `GpuService.kt`, `MicrophonePermission.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu,audio,display}.rs`, `hosts/android/open-url.c`, and C sources/headers/patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifests, Gradle packaging, and generated assets belong to `android/build`; guest shell scripts to `android/setup`; terminal fonts to `android/vtrender`; instrumentation to `android/tests`; terminal shim/JNI to `android/vtcore`, `android/vtview`, `android/vtgestures`, `android/vtrender`.
 
 ## Key types
 
@@ -17,7 +17,7 @@ Runtime JNI, app startup, Venus GPU bridge, in-process AAudio playback and micro
 - `CANCEL_FLAGS` (`Mutex<BTreeMap<jlong, Arc<AtomicBool>>>`) — backup cancel handles (`NEXT_CANCEL_FLAG` starts at 1; handle 0 is uncancellable, missing nonzero is canceled).
 - `STORE_SESSIONS` / `StoreSessionGuard` — thread-local `RefCell<BTreeMap<jlong, ActiveStoreSession>>` scoping synchronous `withStore` callbacks against re-entrancy (`in_use`) and cross-thread/closed use (`EBADF`).
 - `AndroidRenderer` / `Channel` / `ProbeRoute` / `AndroidContext` / `AndroidMapping` / `CpuExports` (`gpu.rs`) — Venus IPC channel (`GpuConnection`), forward/reverse `GpuRoute` probe result, refcounted Vulkan/AHB/SHM `Backing`, and reverse allocation queue.
-- `AndroidAudioBackend` / `AndroidAudioStream` / `ReconnectQueue` (`audio.rs`) — NDK `libaaudio` playback and capture backend implementing `appine_kernel::audio::{AudioBackend, AudioStream}` with RT `SharedRing` callback and background `"audio-reconnect"` worker.
+- `AndroidAudioBackend` / `AndroidAudioStream` / `PermissionBridge` / `ReconnectQueue` (`audio.rs`) — NDK `libaaudio` playback and capture backend implementing `appine_kernel::audio::{AudioBackend, AudioStream}` with RT `SharedRing` callback, JNI `MicrophonePermission.granted()` bridge, and background `"audio-reconnect"` worker.
 - `AndroidDisplay` / `DisplayShared` / `AndroidDisplaySink` / `GlRenderer` / `SurfaceTex` / `PresentedScene` (`display.rs`) — `DisplayBackend` wrapping `Arc<appine_wayland::Compositor>` with a lazy `"appine-gles"` EGL 1.4 / GLES 3.0 render thread.
 - `Native.{DisplayWindow, DisplayListener, BackupProgress, PortMapping, PollBatch}` — Kotlin JNI data/callback types preserved in `proguard-rules.pro`.
 
@@ -77,11 +77,11 @@ Paths encode `%`, controls, and invalid UTF-8 as `%XX`; new names are literal UT
 
 ### Process entry and stderr
 
-`MainApplication.onCreate()` returns early in `"$packageName:venus"`; otherwise sets `GpuService.app`, calls `Privacy.install` then `Diagnostics.install`. `Native.init` runs `redirect_stderr()` once (`pipe` -> `"stderr-log"` -> `dup2(write_end, 2)` -> close `write_end`; pipe/spawn error leaves fd 2 untouched; logs LF lines without NUL under `"appine"`) and sets `APPINE_LOG=1` when `verbose`.
+`MainApplication.onCreate()` returns early in `"$packageName:venus"`; otherwise sets `GpuService.app`, installs `MicrophonePermission`, calls `Privacy.install` then `Diagnostics.install`. `Native.init` runs `redirect_stderr()` once (`pipe` -> `"stderr-log"` -> `dup2(write_end, 2)` -> close `write_end`; pipe/spawn error leaves fd 2 untouched; logs LF lines without NUL under `"appine"`) and sets `APPINE_LOG=1` when `verbose`.
 
 ### Machine lifetime and locking
 
-`start` passes `exception_trace = true`, optional `gpu::renderer`, `AndroidAudioBackend::new()`, and optional `AndroidDisplay::new` to `Machine::start_with_devices`; unavailable GPU yields `None` without failing start. `shutdown` clones `Arc<Machine>`, runs `Machine::shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)` (30 s inittab + SIGTERM + 1 s grace + `kill_all`), then removes from `MACHINES`; `stop` removes first then calls `kill_all`.
+`start` passes `exception_trace = true`, optional `gpu::renderer`, `AndroidAudioBackend::new(&mut env)`, and optional `AndroidDisplay::new` to `Machine::start_with_devices`; unavailable GPU yields `None` without failing start. `shutdown` clones `Arc<Machine>`, runs `Machine::shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)` (30 s inittab + SIGTERM + 1 s grace + `kill_all`), then removes from `MACHINES`; `stop` removes first then calls `kill_all`.
 
 Missing handle returns: `openConsole`/`spawn` throw `"the machine is stopped"`; `read`/`write`/`guestCpuTime` return `-1`; `waitFor` `-9`; `hasGpu`/`hasGui` `false`; `takePower`/`processes` `0`; `takeListens`/`takeKills`/`takeChangedDirs` empty `String[]`; `consoleCwd`/`bklStall`/`portMappings`/`loginRuleInputs`/`displayWindows`/`pollBatch` `null`; void calls no-op.
 
@@ -108,7 +108,7 @@ Browse opens a fresh `Store` per call (live kernels commit on open and suspend d
 
 `open_playback` and `open_capture` share `open_stream`, which lazily spawns `"audio-reconnect"` and eagerly opens `NativeStream` (`SHARED`, `USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, float preferred with `i16` fallback, adaptive `NONE`/`LOW_LATENCY`); `start()` opens only if `slot.native` is `None`. RT `data_callback` estimates delay and renders from `SharedRing` lock-free; `error_callback` / `AAUDIO_ERROR_DISCONNECTED` retry 5 times (`20..200 ms`, `Condvar`-interruptible) before marking `DISCONNECTED`. `shutdown` joins `"audio-reconnect"` and stops/closes all weak-upgraded streams before freeing `CallbackCtx`.
 
-Capture streams use `AAUDIO_DIRECTION_INPUT` with `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (no usage/content type); `data_callback` hands each input burst to `SharedRing::capture_f32` / `capture_i16` with `getFramesWritten - getFramesRead` as the host delay, and reconnect restarts a capture stream only when it was `RUNNING`. `capture_access` (called by the kernel before a capture slot is taken) returns `ENODEV` after `shutdown` and `EACCES` when `APermissionManager_checkPermission` (resolved with `dlopen("libandroid.so")` + `dlsym`, API 31+) reports `RECORD_AUDIO` denied, logging once; when the check is unavailable (API 30) the open proceeds and AAudio's own check fails `NativeStream::open` (`ENODEV`).
+Capture streams use `AAUDIO_DIRECTION_INPUT` with `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (no usage/content type); `data_callback` hands each input burst to `SharedRing::capture_f32` / `capture_i16` with `getFramesWritten - getFramesRead` as the host delay, and reconnect restarts a capture stream only when it was `RUNNING`. `capture_access` (called by the kernel before a capture slot is taken) returns `ENODEV` after `shutdown` and `EACCES` when `PermissionBridge` calling `MicrophonePermission.granted()` (`Context.checkSelfPermission(RECORD_AUDIO)`, preserved in `proguard-rules.pro`) reports `RECORD_AUDIO` denied across API 30+, logging once; on unexpected JNI failure the open proceeds and AAudio's own check decides at `NativeStream::open` (`ENODEV`).
 
 ### Lazy EGL/GLES 3.0 Wayland display (`display.rs`)
 
@@ -152,5 +152,5 @@ Validates `http://` or `https://` URL `<= 8192` B (excluding `<= 0x20` and `0x7f
 
 - Both AHB routes, guest `mmap`, and teardown on physical 16 KiB-page hardware (incl. driver stalls and OEM-delayed binds).
 - Packaged browser client on Debian and 16 KiB-page Android; AAudio route-change reconnect, background playback, and Debian audio on 16 KiB-page hardware.
-- Microphone capture on hardware: `APermissionManager_checkPermission` results across `pm grant`/revoke, stereo and non-48 kHz `VOICE_RECOGNITION` input, `LOW_LATENCY` input, capture delay accuracy, background silence, and route-change reconnect of input streams.
+- Microphone capture on hardware: `MicrophonePermission.granted()` JNI check across `pm grant`/revoke (incl. R8 release APK), stereo and non-48 kHz `VOICE_RECOGNITION` input, `LOW_LATENCY` input, capture delay accuracy, background silence, and route-change reconnect of input streams.
 - `AndroidDisplay` / `appine-gles` on Mali GPUs, physical 16 KiB-page devices, and physical-device scroll/fling feel.

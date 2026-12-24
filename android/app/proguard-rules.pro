@@ -10,6 +10,7 @@
 
 -keep class io.github.mthli.appine.GpuService { *; }
 -keep class io.github.mthli.appine.GpuConnection { public void close(); }
+-keep class io.github.mthli.appine.MicrophonePermission { public static boolean granted(); }
 -keep class io.github.mthli.appine.BackupProgress { public void onProgress(long, long, long); }
 -keep class io.github.mthli.appine.DisplayListener {
     public void onWindowsChanged(int, long);

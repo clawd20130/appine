@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 2 refuted counts corrected, 1 device-test residual)
 >
-> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: manifest declares `RECORD_AUDIO` and an optional `android.hardware.microphone` feature for guest capture)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `proguard-rules.pro` keeps `MicrophonePermission.granted()` for JNI capture permission checks)
 
 ## Responsibilities
 
@@ -29,7 +29,7 @@ Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libgh
 
 - Gradle 9.9.1 / AGP 9.4.1 (built-in Kotlin, Java 17), `compileSdk = 37`, `minSdk = 30`, `targetSdk = 37`, `ndkVersion = "29.0.14206865"`, `versionCode = 6`, `versionName = "1.4.0"` (matches workspace `Cargo.toml`), strict repositories (`google()`, `mavenCentral()`, `FAIL_ON_PROJECT_REPOS`). `libs.versions.toml` pins AndroidX (`biometric:1.1.0`, `browser:1.10.0`, `core:1.19.1`, `preference:1.2.1`, `recyclerview:1.2.1`, `webkit:1.18.0`), `material:1.14.0`, and test deps (`junit:4.13.2`, `runner:1.7.0`, `ext:junit:1.3.0`). Kotlin `allWarningsAsErrors = true`; lint `warningsAsErrors = true` (ignoring `GradleDependency`, `AndroidGradlePluginVersion`, `OldTargetApi`, `ExpiringTargetSdkVersion`, `OutdatedLibrary`).
 - Zig resolves from trimmed non-empty `zig.path` in `android/local.properties`, then `ZIG`, then `PATH`. `BrowserAssetTask` builds `hosts/android/open-url.c` (`-std=c11 -Wall -Wextra -Werror`) into `appine-open-url`.
-- `debug` builds `--profile release --features test-hooks,borrow-check` (`applicationIdSuffix = ".debug"`, `127.0.0.1` cleartext network security config, `#F5DF4D` `ic_foreground_stroke_color`). `release` selects Cargo `[profile.android-release]` (`lto = true`, `codegen-units = 1`), `isMinifyEnabled = true`, `isShrinkResources = true`, debug signing, and `proguard-rules.pro` (keeping `io.github.mthli.appine.*` native methods, `VtSession.on*(...)`, `GpuService { *; }`, `GpuConnection.close()`, `BackupProgress.onProgress(long, long, long)`, and `DisplayListener`'s four callbacks).
+- `debug` builds `--profile release --features test-hooks,borrow-check` (`applicationIdSuffix = ".debug"`, `127.0.0.1` cleartext network security config, `#F5DF4D` `ic_foreground_stroke_color`). `release` selects Cargo `[profile.android-release]` (`lto = true`, `codegen-units = 1`), `isMinifyEnabled = true`, `isShrinkResources = true`, debug signing, and `proguard-rules.pro` (keeping `io.github.mthli.appine.*` native methods, `VtSession.on*(...)`, `GpuService { *; }`, `GpuConnection.close()`, `MicrophonePermission.granted()`, `BackupProgress.onProgress(long, long, long)`, and `DisplayListener`'s four callbacks).
 
 ### Native build (`hosts/android/build.rs`, `gpu/CMakeLists.txt`)
 

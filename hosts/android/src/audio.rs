@@ -12,7 +12,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ use appine_kernel::audio::{
     pcm_state,
 };
 use appine_kernel::errno::Errno;
+use jni::objects::{GlobalRef, JClass};
+use jni::{JNIEnv, JavaVM};
 
 // ---- NDK libaaudio FFI (API 26–30 compatible; minSdk = 30) ----
 
@@ -150,52 +152,51 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-// ---- RECORD_AUDIO permission (NDK libandroid, API 31+) ----
+// ---- RECORD_AUDIO permission (JNI -> MicrophonePermission.granted) ----
 
-type CheckPermission = unsafe extern "C" fn(
-    permission: *const c_char,
-    pid: libc::pid_t,
-    uid: libc::uid_t,
-    out_result: *mut i32,
-) -> i32;
-
-const PERMISSION_MANAGER_PERMISSION_GRANTED: i32 = 0;
-const PERMISSION_MANAGER_STATUS_OK: i32 = 0;
-
-/// `APermissionManager_checkPermission`, looked up at run time because it is API 31 and minSdk
-/// is 30.
-fn check_permission_fn() -> Option<CheckPermission> {
-    static CHECK: OnceLock<Option<CheckPermission>> = OnceLock::new();
-    *CHECK.get_or_init(|| {
-        // SAFETY: libandroid is a public NDK library already loaded in every app process.
-        let lib = unsafe { libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW) };
-        if lib.is_null() {
-            return None;
-        }
-        let sym = unsafe { libc::dlsym(lib, c"APermissionManager_checkPermission".as_ptr()) };
-        // SAFETY: the symbol has the C signature declared in <android/permission_manager.h>.
-        (!sym.is_null())
-            .then(|| unsafe { std::mem::transmute::<*mut c_void, CheckPermission>(sym) })
-    })
+struct PermissionBridge {
+    vm: JavaVM,
+    class: GlobalRef,
 }
 
-/// Whether this app holds `RECORD_AUDIO` right now (a Binder call to the permission service, so
-/// it sees `pm grant` and Settings changes at once). `None` when the platform cannot tell (API 30,
-/// service unavailable): AAudio's own check then decides when the stream opens.
-fn record_audio_granted() -> Option<bool> {
-    let check = check_permission_fn()?;
-    let mut result = -1;
-    // SAFETY: valid NUL-terminated permission name and out pointer for the duration of the call.
-    let status = unsafe {
-        check(
-            c"android.permission.RECORD_AUDIO".as_ptr(),
-            libc::getpid(),
-            libc::getuid(),
-            &mut result,
-        )
-    };
-    (status == PERMISSION_MANAGER_STATUS_OK)
-        .then_some(result == PERMISSION_MANAGER_PERMISSION_GRANTED)
+impl PermissionBridge {
+    fn new(env: &mut JNIEnv<'_>) -> Option<Self> {
+        let class = match env.find_class("io/github/mthli/appine/MicrophonePermission") {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return None;
+            }
+        };
+        let vm = env.get_java_vm().ok()?;
+        let class = match env.new_global_ref(class) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return None;
+            }
+        };
+        Some(Self { vm, class })
+    }
+
+    /// Whether this app holds `RECORD_AUDIO` right now, checked through
+    /// `MicrophonePermission.granted()` (`Context.checkSelfPermission`), so it sees `pm grant`
+    /// and Settings changes at once on every supported Android version (API 30+). `None` only on
+    /// an unexpected JNI failure, in which case AAudio's own check decides when the stream opens.
+    fn record_audio_granted(&self) -> Option<bool> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let class: &JClass = self.class.as_obj().into();
+        match env
+            .call_static_method(class, "granted", "()Z", &[])
+            .and_then(|v| v.z())
+        {
+            Ok(granted) => Some(granted),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
 }
 
 // ---- Callback context & native stream wrapper ----
@@ -635,6 +636,7 @@ impl Drop for AndroidAudioStream {
 
 /// Process-local Android NDK AAudio backend attached to a `Machine`.
 pub(super) struct AndroidAudioBackend {
+    permission: Option<PermissionBridge>,
     shutdown: Arc<AtomicBool>,
     reconnect_queue: Arc<ReconnectQueue>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -642,8 +644,9 @@ pub(super) struct AndroidAudioBackend {
 }
 
 impl AndroidAudioBackend {
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(env: &mut JNIEnv<'_>) -> Arc<Self> {
         Arc::new(Self {
+            permission: PermissionBridge::new(env),
             shutdown: Arc::new(AtomicBool::new(false)),
             reconnect_queue: ReconnectQueue::new(),
             worker: Mutex::new(None),
@@ -764,7 +767,12 @@ impl AudioBackend for AndroidAudioBackend {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(Errno::ENODEV);
         }
-        if record_audio_granted() == Some(false) {
+        if self
+            .permission
+            .as_ref()
+            .and_then(PermissionBridge::record_audio_granted)
+            == Some(false)
+        {
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Ordering::Relaxed) {
                 eprintln!(
