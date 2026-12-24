@@ -127,14 +127,18 @@ static int submit_fence(struct worker *w, uint32_t ring) {
     return pair[0];
 }
 
+static bool dmabuf_enabled(const struct vkr_context *ctx) {
+    return ctx->appine_dmabuf == 1 && !ctx->appine_allocator;
+}
+
 // GPU_IMPORT: adds a resource for another context's guest dma-buf from the
 // AHB that socket carries. Closes socket.
 static int import_resource(struct vkr_context *ctx, uint32_t id, uint64_t size, int socket) {
     struct timeval timeout = {.tv_sec = 2};
     AHardwareBuffer *buffer = NULL;
     int error = 0;
-    // The guest cannot have a dma-buf with the switch off.
-    if (ctx->appine_dmabuf != 1)
+    // The guest cannot have a dma-buf with the switch off or on the reverse route.
+    if (!dmabuf_enabled(ctx))
         error = ENOTSUP;
     else if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
              AHardwareBuffer_recvHandleFromUnixSocket(socket, &buffer))
@@ -189,9 +193,9 @@ static bool run(struct worker *w, struct render_socket *socket) {
             break;
         }
         case GPU_CREATE: {
-            // With the dma-buf switch off every blob is MAPPABLE only, whatever the guest asked for.
+            // With the dma-buf switch off (or on the reverse route) every blob is MAPPABLE only.
             const uint32_t flags =
-                w->ctx->appine_dmabuf == 1 ? req.flags : VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE;
+                dmabuf_enabled(w->ctx) ? req.flags : VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE;
             struct virgl_context_blob blob;
             if (!vkr_context_create_resource(w->ctx, req.id, req.blob, req.size, flags, &blob)) {
                 reply.error = ENOMEM;

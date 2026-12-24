@@ -45,6 +45,16 @@ const SEEK_SET: u32 = 0;
 const SEEK_CUR: u32 = 1;
 const SEEK_END: u32 = 2;
 const PAGE: u64 = 4096;
+const SYNC_READ: u32 = 1;
+const SYNC_WRITE: u32 = 2;
+const SYNC_RW: u32 = SYNC_READ | SYNC_WRITE;
+const POLLIN: i16 = 0x001;
+const POLLOUT: i16 = 0x004;
+const POLLRDNORM: i16 = 0x040;
+const POLLWRNORM: i16 = 0x100;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_MOD: u32 = 3;
+const EPOLLET: u32 = 1 << 31;
 
 /// What the fake host was asked to do, and what it still holds.
 #[derive(Default)]
@@ -940,13 +950,32 @@ pub(super) fn dma_buf_file(buffer: Arc<dyn SharedBuffer>, flags: u32) -> crate::
     OpenFile::new(FileKind::DmaBuf(crate::dmabuf::DmaBuf::new(buffer)), flags)
 }
 
-const POLLIN: i16 = 0x001;
-const POLLOUT: i16 = 0x004;
-const POLLRDNORM: i16 = 0x040;
-const POLLWRNORM: i16 = 0x100;
-const EPOLL_CTL_ADD: u32 = 1;
-const EPOLL_CTL_MOD: u32 = 3;
-const EPOLLET: u32 = 1 << 31;
+fn dmabuf_of(cx: &Cx<'_>, fd: i32) -> Arc<crate::dmabuf::DmaBuf> {
+    match &cx.fds().get(fd).unwrap().borrow().kind {
+        FileKind::DmaBuf(d) => d.clone(),
+        _ => panic!("expected DmaBuf"),
+    }
+}
+
+fn export_sync_status(cx: &mut Cx<'_>, io: u64, fd: i32, flags: u32) -> i32 {
+    let ex = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, flags, -1).unwrap();
+    let (status, count) = fence_info(cx, io, ex, 0).unwrap();
+    assert_eq!(count, 1, "flags={flags}");
+    fs::close(cx, ex).unwrap();
+    status
+}
+
+fn next_free_fd(cx: &mut Cx<'_>) -> i32 {
+    let fd = cx.reserve_fd().unwrap();
+    cx.fds_mut().unreserve(fd);
+    fd
+}
+
+fn write_ro(cx: &mut Cx<'_>, ro: u64, bytes: &[u8]) {
+    mem::mprotect(cx, ro, PAGE, READ | WRITE).unwrap();
+    write(cx, ro, bytes);
+    mem::mprotect(cx, ro, PAGE, READ).unwrap();
+}
 
 /// Non-blocking `ppoll` on one fd with `events` and a `timeout_ms` millisecond timeout.
 fn ppoll_one(cx: &mut Cx<'_>, io: u64, fd: i32, events: i16, timeout_ms: i64) -> (u64, i16) {
@@ -988,73 +1017,73 @@ fn dma_buf_tracks_write_and_read_fences_separately() {
         let render = open_render(cx, io);
         let handle = create(cx, io, render, BLOB_SHAREABLE, PAGE).unwrap();
         let fd = export(cx, io, render, handle, DRM_RDWR).unwrap();
-        let dmabuf = match &cx.fds().get(fd).unwrap().borrow().kind {
-            FileKind::DmaBuf(d) => d.clone(),
-            _ => panic!("expected DmaBuf"),
-        };
+        let dmabuf = dmabuf_of(cx, fd);
 
         // 1. Unsignaled write fence blocks READ, WRITE, RW exports and DmaBuf::fence().
         let wf = execbuffer(cx, io, render, &[handle], true).unwrap();
         assert_eq!(
-            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf),
+            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, SYNC_WRITE, wf),
             Ok(wf)
         );
         assert!(dmabuf.fence().unwrap().is_some());
-        for flags in [1u32, 2, 3] {
-            let ex = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, flags, -1).unwrap();
-            assert_eq!(fence_info(cx, io, ex, 0), Ok((0, 1)), "flags={flags}");
-            fs::close(cx, ex).unwrap();
+        for flags in [SYNC_READ, SYNC_WRITE, SYNC_RW] {
+            assert_eq!(export_sync_status(cx, io, fd, flags), 0, "flags={flags}");
         }
 
         // 2. Importing a READ fence or an already-signaled WRITE fence must NOT clobber the
         //    unsignaled write fence.
         let rf = execbuffer(cx, io, render, &[handle], true).unwrap();
         assert_eq!(
-            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 1, rf),
+            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, SYNC_READ, rf),
             Ok(rf)
         );
         let other_h = create(cx, io, render, BLOB_SHAREABLE, PAGE).unwrap();
         let other_db = export(cx, io, render, other_h, 0).unwrap();
-        let ready = sync_file(cx, io, other_db, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 1, -1).unwrap();
+        let ready = sync_file(
+            cx,
+            io,
+            other_db,
+            DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
+            SYNC_READ,
+            -1,
+        )
+        .unwrap();
         assert_eq!(fence_info(cx, io, ready, 0), Ok((1, 1)));
         assert_eq!(
-            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, ready),
+            sync_file(
+                cx,
+                io,
+                fd,
+                DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
+                SYNC_WRITE,
+                ready
+            ),
             Ok(ready)
         );
         // Write fence is still pending.
-        let ex_r = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 1, -1).unwrap();
-        assert_eq!(fence_info(cx, io, ex_r, 0), Ok((0, 1)));
-        fs::close(cx, ex_r).unwrap();
+        assert_eq!(export_sync_status(cx, io, fd, SYNC_READ), 0);
 
         // 3. Retire ONLY the write fence; the read fence remains pending.
         assert!(guests.context(0).retire_one());
         // READ export (and compositor DmaBuf::fence()) only wait on write fences -> signaled now.
         assert!(dmabuf.fence().unwrap().is_none());
-        let ex_r = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 1, -1).unwrap();
-        assert_eq!(fence_info(cx, io, ex_r, 0), Ok((1, 1)));
-        fs::close(cx, ex_r).unwrap();
+        assert_eq!(export_sync_status(cx, io, fd, SYNC_READ), 1);
         // WRITE and RW exports still see the unsignaled read fence.
-        for flags in [2u32, 3] {
-            let ex = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, flags, -1).unwrap();
-            assert_eq!(fence_info(cx, io, ex, 0), Ok((0, 1)), "flags={flags}");
-            fs::close(cx, ex).unwrap();
+        for flags in [SYNC_WRITE, SYNC_RW] {
+            assert_eq!(export_sync_status(cx, io, fd, flags), 0, "flags={flags}");
         }
 
         // Importing a signaled READ fence must not clobber the pending read fence.
         assert_eq!(
-            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 1, ready),
+            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, SYNC_READ, ready),
             Ok(ready)
         );
-        let ex_w = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 2, -1).unwrap();
-        assert_eq!(fence_info(cx, io, ex_w, 0), Ok((0, 1)));
-        fs::close(cx, ex_w).unwrap();
+        assert_eq!(export_sync_status(cx, io, fd, SYNC_WRITE), 0);
 
         // 4. Retire the read fence: all exports are now signaled.
         assert!(guests.context(0).retire_one());
-        for flags in [1u32, 2, 3] {
-            let ex = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, flags, -1).unwrap();
-            assert_eq!(fence_info(cx, io, ex, 0), Ok((1, 1)), "flags={flags}");
-            fs::close(cx, ex).unwrap();
+        for flags in [SYNC_READ, SYNC_WRITE, SYNC_RW] {
+            assert_eq!(export_sync_status(cx, io, fd, flags), 1, "flags={flags}");
         }
     });
 }
@@ -1076,13 +1105,13 @@ fn dma_buf_ppoll_and_epoll_follow_write_and_read_fences() {
 
         // Unsignaled write fence: neither readable nor writable.
         let wf = execbuffer(cx, io, render, &[handle], true).unwrap();
-        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, SYNC_WRITE, wf).unwrap();
         assert_eq!(ppoll_one(cx, io, fd, all, 0), (0, 0));
         assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
 
         // Also attach an unsignaled read fence.
         let rf = execbuffer(cx, io, render, &[handle], true).unwrap();
-        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 1, rf).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, SYNC_READ, rf).unwrap();
         assert_eq!(ppoll_one(cx, io, fd, all, 0), (0, 0));
         assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
 
@@ -1120,12 +1149,9 @@ fn dma_buf_ppoll_and_epoll_follow_write_and_read_fences() {
 
         // Now test blocking ppoll woken by a background thread signaling a write fence, even if
         // another thread replaces the fence slot (dropping DmaBuf's OwnedFd) while sleeping.
-        let dmabuf = match &cx.fds().get(fd).unwrap().borrow().kind {
-            FileKind::DmaBuf(d) => d.clone(),
-            _ => panic!("expected DmaBuf"),
-        };
+        let dmabuf = dmabuf_of(cx, fd);
         let wf2 = execbuffer(cx, io, render, &[handle], true).unwrap();
-        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf2).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, SYNC_WRITE, wf2).unwrap();
         let ctx = guests.context(0);
         let dmabuf_bg = dmabuf.clone();
         let t = std::thread::spawn(move || {
@@ -1148,7 +1174,7 @@ fn dma_buf_ppoll_and_epoll_follow_write_and_read_fences() {
         assert_eq!(epoll_wait_one(cx, io, ep, 0), Some((POLLIN as u32, 44)));
         assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
         let wf3 = execbuffer(cx, io, render, &[handle], true).unwrap();
-        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf3).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, SYNC_WRITE, wf3).unwrap();
         assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
         assert!(guests.context(0).retire_one());
         assert_eq!(epoll_wait_one(cx, io, ep, 0), Some((POLLIN as u32, 44)));
@@ -1180,8 +1206,7 @@ fn prime_import_and_fd_returning_ioctls_do_not_leak_on_efault() {
         //    leaking a GEM handle or host Resource.
         let mut import_req = [0u8; 12];
         import_req[8..].copy_from_slice(&dmabuf_fd.to_le_bytes());
-        write(cx, ro, &import_req);
-        mem::mprotect(cx, ro, PAGE, READ).unwrap();
+        write_ro(cx, ro, &import_req);
         let before_resources = guests.log().live_resources.load(Ordering::SeqCst);
         assert_eq!(
             fs::ioctl(cx, other, DRM_PRIME_FD_TO_HANDLE, ro),
@@ -1201,55 +1226,43 @@ fn prime_import_and_fd_returning_ioctls_do_not_leak_on_efault() {
         );
 
         // 2. DRM_IOCTL_PRIME_HANDLE_TO_FD on a read-only mapping must not leak an fd slot.
-        mem::mprotect(cx, ro, PAGE, READ | WRITE).unwrap();
         let mut export_req = [0u8; 12];
         export_req[..4].copy_from_slice(&handle.to_le_bytes());
         export_req[4..8].copy_from_slice(&DRM_CLOEXEC.to_le_bytes());
-        write(cx, ro, &export_req);
-        mem::mprotect(cx, ro, PAGE, READ).unwrap();
-        let next_fd = cx.reserve_fd().unwrap();
-        cx.fds_mut().unreserve(next_fd);
+        write_ro(cx, ro, &export_req);
+        let next_fd = next_free_fd(cx);
         assert_eq!(
             fs::ioctl(cx, render, DRM_PRIME_HANDLE_TO_FD, ro),
             Err(Errno::EFAULT)
         );
         assert_eq!(cx.fds().get(next_fd).err(), Some(Errno::EBADF));
-        let probed = cx.reserve_fd().unwrap();
-        cx.fds_mut().unreserve(probed);
         assert_eq!(
-            probed, next_fd,
+            next_free_fd(cx),
+            next_fd,
             "reserved fd slot must be released on EFAULT"
         );
 
         // 3. DMA_BUF_IOCTL_EXPORT_SYNC_FILE on a read-only mapping must not leak an fd slot.
-        mem::mprotect(cx, ro, PAGE, READ | WRITE).unwrap();
         let mut sync_req = [0u8; 8];
-        sync_req[..4].copy_from_slice(&1u32.to_le_bytes());
+        sync_req[..4].copy_from_slice(&SYNC_READ.to_le_bytes());
         sync_req[4..].copy_from_slice(&(-1i32).to_le_bytes());
-        write(cx, ro, &sync_req);
-        mem::mprotect(cx, ro, PAGE, READ).unwrap();
+        write_ro(cx, ro, &sync_req);
         assert_eq!(
             fs::ioctl(cx, dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, ro),
             Err(Errno::EFAULT)
         );
-        let probed = cx.reserve_fd().unwrap();
-        cx.fds_mut().unreserve(probed);
-        assert_eq!(probed, next_fd);
+        assert_eq!(next_free_fd(cx), next_fd);
 
         // 4. VIRTGPU_EXECBUFFER with out-fence on a read-only mapping must not leak an fd slot.
-        mem::mprotect(cx, ro, PAGE, READ | WRITE).unwrap();
         let mut exec_req = [0u8; 64];
         exec_req[..4].copy_from_slice(&2u32.to_le_bytes());
         exec_req[28..32].copy_from_slice(&(-1i32).to_le_bytes());
-        write(cx, ro, &exec_req);
-        mem::mprotect(cx, ro, PAGE, READ).unwrap();
+        write_ro(cx, ro, &exec_req);
         assert_eq!(
             fs::ioctl(cx, render, VIRTGPU_EXECBUFFER, ro),
             Err(Errno::EFAULT)
         );
-        let probed = cx.reserve_fd().unwrap();
-        cx.fds_mut().unreserve(probed);
-        assert_eq!(probed, next_fd);
+        assert_eq!(next_free_fd(cx), next_fd);
     });
 }
 

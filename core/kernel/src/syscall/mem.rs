@@ -302,43 +302,34 @@ pub(super) fn mmap(
                 label = Some((f.path.clone(), st.st_ino));
                 Some((raw, offset, f.writable()))
             }
-            FileKind::Render { ino, file } => {
+            FileKind::Render { .. } | FileKind::DmaBuf(_) | FileKind::AlsaPcm { .. } => {
                 if !f.readable() || (shared_write && !f.writable()) {
                     return Err(Errno::EACCES);
                 }
                 if !shared || prot & prot::EXEC != 0 || growsdown {
                     return Err(Errno::EINVAL);
                 }
-                gpu_mapping = Some(file.mapping(offset, len)?);
-                label = Some((f.path.clone(), *ino));
-                if !f.pseudo {
-                    file_mnt = Some(f.mnt);
-                }
-                deny_write = !f.writable();
-                None
-            }
-            FileKind::DmaBuf(dmabuf) => {
-                if !f.readable() || (shared_write && !f.writable()) {
-                    return Err(Errno::EACCES);
-                }
-                if !shared || prot & prot::EXEC != 0 || growsdown {
-                    return Err(Errno::EINVAL);
-                }
-                gpu_mapping = Some(dmabuf.mapping(offset, len)?);
-                label = Some((Some(dmabuf.path().into()), dmabuf.ino()));
-                deny_write = !f.writable();
-                None
-            }
-            FileKind::AlsaPcm { ino, file } => {
-                if !f.readable() || (shared_write && !f.writable()) {
-                    return Err(Errno::EACCES);
-                }
-                if !shared || prot & prot::EXEC != 0 || growsdown {
-                    return Err(Errno::EINVAL);
-                }
-                gpu_mapping = Some(file.mapping(offset, len)?);
-                label = Some((f.path.clone(), *ino));
-                if !f.pseudo {
+                let (mapping, map_label, set_mnt) = match &f.kind {
+                    FileKind::Render { ino, file } => (
+                        file.mapping(offset, len)?,
+                        (f.path.clone(), *ino),
+                        !f.pseudo,
+                    ),
+                    FileKind::DmaBuf(dmabuf) => (
+                        dmabuf.mapping(offset, len)?,
+                        (Some(dmabuf.path().into()), dmabuf.ino()),
+                        false,
+                    ),
+                    FileKind::AlsaPcm { ino, file } => (
+                        file.mapping(offset, len)?,
+                        (f.path.clone(), *ino),
+                        !f.pseudo,
+                    ),
+                    _ => unreachable!(),
+                };
+                gpu_mapping = Some(mapping);
+                label = Some(map_label);
+                if set_mnt {
                     file_mnt = Some(f.mnt);
                 }
                 deny_write = !f.writable();

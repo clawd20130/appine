@@ -204,38 +204,25 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             Toast.makeText(requireContext(), getString(R.string.login_changed, who), Toast.LENGTH_SHORT).show()
         }
         tier = action(R.string.settings_tier) { onTier() }
-        gpu = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_gpu).apply {
-            widgetLayoutResource = R.layout.preference_switch
-            setOnPreferenceChangeListener { _, value ->
-                val s = service ?: return@setOnPreferenceChangeListener false
-                if (s.machine == 0L || s.switching != null) return@setOnPreferenceChangeListener false
-                confirmGpu(value as Boolean)
-                // Only the service's restart changes the saved value and switch state.
-                false
-            }
-        }
-        gpuDmabuf = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_gpu_dmabuf).apply {
-            widgetLayoutResource = R.layout.preference_switch
-            setOnPreferenceChangeListener { _, value ->
-                val s = service ?: return@setOnPreferenceChangeListener false
-                if (!gpuDmabufEnabled(s.machine != 0L, s.switching != null, s.gpu, s.gpuAvailable)) {
-                    return@setOnPreferenceChangeListener false
-                }
-                confirmGpuDmabuf(value as Boolean)
-                // Only the service's restart changes the saved value and switch state.
-                false
-            }
-        }
-        gui = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_gui).apply {
-            widgetLayoutResource = R.layout.preference_switch
-            setOnPreferenceChangeListener { _, value ->
-                val s = service ?: return@setOnPreferenceChangeListener false
-                if (s.machine == 0L || s.switching != null) return@setOnPreferenceChangeListener false
-                confirmGui(value as Boolean)
-                // Only the service's restart changes the saved value and switch state.
-                false
-            }
-        }
+        gpu = restartToggle(
+            R.string.settings_gpu,
+            R.string.gpu_enable_message,
+            R.string.gpu_disable_message,
+            apply = TerminalService::setGpu,
+        )
+        gpuDmabuf = restartToggle(
+            R.string.settings_gpu_dmabuf,
+            R.string.gpu_dmabuf_enable_message,
+            R.string.gpu_dmabuf_disable_message,
+            canChange = { gpuDmabufEnabled(it.machine != 0L, it.switching != null, it.gpu, it.gpuAvailable) },
+            apply = TerminalService::setGpuDmabuf,
+        )
+        gui = restartToggle(
+            R.string.settings_gui,
+            R.string.gui_enable_message,
+            R.string.gui_disable_message,
+            apply = TerminalService::setGui,
+        )
         export = action(R.string.settings_export_logs) {
             chooseLogExport()
         }.apply {
@@ -492,6 +479,33 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
                 true
             }
         }
+
+    private fun restartToggle(
+        title: Int,
+        enableMessage: Int,
+        disableMessage: Int,
+        canChange: (TerminalService) -> Boolean = { it.machine != 0L && it.switching == null },
+        apply: (TerminalService, Boolean) -> Unit,
+    ): SwitchPreferenceCompat = SwitchPreferenceCompat(requireContext()).configure(title).apply {
+        widgetLayoutResource = R.layout.preference_switch
+        setOnPreferenceChangeListener { _, value ->
+            val s = service ?: return@setOnPreferenceChangeListener false
+            if (!canChange(s)) return@setOnPreferenceChangeListener false
+            val enabled = value as Boolean
+            confirmRestart(if (enabled) enableMessage else disableMessage) { apply(it, enabled) }
+            // Only the service's restart changes the saved value and switch state.
+            false
+        }
+    }
+
+    private fun confirmRestart(message: Int, apply: (TerminalService) -> Unit) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.restart_title)
+            .setMessage(message)
+            .setPositiveButton(R.string.restart) { _, _ -> service?.let(apply) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
 
     private fun choice(title: Int, change: (TerminalService, String) -> Unit): ListPreference =
         ListPreference(requireContext()).configure(title).apply {
@@ -905,40 +919,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             .setSingleChoiceItems(labels, tiers.indexOf(s.tier)) { dialog, i ->
                 dialog.dismiss()
                 if (tiers[i] == s.tier) return@setSingleChoiceItems
-                MaterialAlertDialogBuilder(requireContext())
-                    .setTitle(R.string.restart_title)
-                    .setMessage(R.string.restart_message)
-                    .setPositiveButton(R.string.restart) { _, _ -> service?.setTier(tiers[i]) }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .showPrivate()
+                confirmRestart(R.string.restart_message) { it.setTier(tiers[i]) }
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .showPrivate()
-    }
-
-    private fun confirmGpu(enabled: Boolean) {
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.restart_title)
-            .setMessage(if (enabled) R.string.gpu_enable_message else R.string.gpu_disable_message)
-            .setPositiveButton(R.string.restart) { _, _ -> service?.setGpu(enabled) }
-            .setNegativeButton(android.R.string.cancel, null)
-            .showPrivate()
-    }
-
-    private fun confirmGpuDmabuf(enabled: Boolean) {
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.restart_title)
-            .setMessage(if (enabled) R.string.gpu_dmabuf_enable_message else R.string.gpu_dmabuf_disable_message)
-            .setPositiveButton(R.string.restart) { _, _ -> service?.setGpuDmabuf(enabled) }
-            .setNegativeButton(android.R.string.cancel, null)
-            .showPrivate()
-    }
-
-    private fun confirmGui(enabled: Boolean) {
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.restart_title)
-            .setMessage(if (enabled) R.string.gui_enable_message else R.string.gui_disable_message)
-            .setPositiveButton(R.string.restart) { _, _ -> service?.setGui(enabled) }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
     }

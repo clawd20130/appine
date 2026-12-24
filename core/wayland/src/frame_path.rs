@@ -21,18 +21,6 @@ pub struct FrameUploads {
     pub import_failures: u32,
 }
 
-impl FrameUploads {
-    pub fn add(&mut self, other: &Self) {
-        self.import_layers += other.import_layers;
-        self.copy_layers += other.copy_layers;
-        self.cpu_layers += other.cpu_layers;
-        self.upload_bytes += other.upload_bytes;
-        self.avoided_bytes += other.avoided_bytes;
-        self.fence_waits += other.fence_waits;
-        self.import_failures += other.import_failures;
-    }
-}
-
 /// Presented frames by path, and the sums of their [`FrameUploads`], since the last log line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FramePathStats {
@@ -120,8 +108,13 @@ mod tests {
             import_failures: 1,
             ..FrameUploads::default()
         };
-        let mut mixed = import;
-        mixed.add(&shm);
+        let mixed = FrameUploads {
+            import_layers: import.import_layers,
+            copy_layers: shm.copy_layers,
+            upload_bytes: shm.upload_bytes,
+            avoided_bytes: import.avoided_bytes,
+            ..FrameUploads::default()
+        };
         let wait = FrameUploads {
             fence_waits: 1,
             ..FrameUploads::default()

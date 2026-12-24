@@ -15,6 +15,13 @@
 // VIRTGPU_RESOURCE_CREATE_BLOB refuses other sizes (core/kernel/src/syscall/gpu.rs).
 #define APPINE_DMABUF_PAGE 4096ull
 
+static inline bool appine_dmabuf_align_page(uint64_t size, uint64_t *aligned) {
+    if (size > UINT64_MAX - (APPINE_DMABUF_PAGE - 1))
+        return false;
+    *aligned = (size + APPINE_DMABUF_PAGE - 1) & ~(APPINE_DMABUF_PAGE - 1);
+    return true;
+}
+
 // AHardwareBuffer_Format and AHardwareBuffer_UsageFlags values from the NDK.
 // B8G8R8A8 is gralloc's HAL_PIXEL_FORMAT_BGRA_8888, which the NDK does not name.
 enum {

@@ -6,6 +6,8 @@
 //!
 //! Any failure prints the exact seed and 1-command reproduction invocation.
 
+mod common;
+
 #[path = "fuzz/harness.rs"]
 mod harness;
 #[path = "fuzz/prng.rs"]

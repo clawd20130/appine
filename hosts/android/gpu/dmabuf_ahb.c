@@ -74,9 +74,9 @@ VkResult appine_dmabuf_import(VkDevice device, AHardwareBuffer *buffer, uint32_t
                               const VkMemoryAllocateInfo *info, VkDeviceMemory *memory, VkDeviceSize *size) {
     VkAndroidHardwareBufferPropertiesANDROID props = {
         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+    uint64_t aligned = 0;
     if (index >= 32 || ahb_properties(device, buffer, &props) != VK_SUCCESS ||
-        props.allocationSize > UINT64_MAX - (APPINE_DMABUF_PAGE - 1) ||
-        ((props.allocationSize + APPINE_DMABUF_PAGE - 1) & ~(APPINE_DMABUF_PAGE - 1)) < info->allocationSize ||
+        !appine_dmabuf_align_page(props.allocationSize, &aligned) || aligned < info->allocationSize ||
         !(props.memoryTypeBits & (1u << index)))
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     VkImportAndroidHardwareBufferInfoANDROID import = {

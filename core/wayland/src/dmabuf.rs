@@ -80,8 +80,8 @@ pub trait DmabufPlatform: Send + Sync {
 }
 
 /// Whether an image of `width` by `height` with a row pitch of `stride` bytes fits an image
-/// AHB of `desc_width` by `desc_height` whose rows are `desc_stride` pixels of 4 bytes, as step
-/// 1's export reports them (`rowPitch = stride * 4`).
+/// AHB of `desc_width` by `desc_height` whose rows are `desc_stride` pixels of 4 bytes, as the
+/// Venus AHB export reports them (`rowPitch = stride * 4`).
 pub fn ahb_layout_fits(
     width: i32,
     height: i32,
@@ -93,6 +93,7 @@ pub fn ahb_layout_fits(
     width > 0
         && height > 0
         && width as u32 <= desc_width
+        && width as u32 <= desc_stride
         && height as u32 <= desc_height
         && u64::from(stride) == u64::from(desc_stride) * 4
 }
@@ -226,13 +227,10 @@ impl DmaBufBuffer {
                 );
             }
         }
-        let bgra = is_bgra_format(self.format);
-        let opaque = self.is_opaque_format();
-        for px in out.chunks_exact_mut(4) {
-            if bgra {
-                px.swap(0, 2);
-            }
-            if opaque {
+        if is_bgra_format(self.format) {
+            crate::shm::bgra_to_rgba_in_place(&mut out, self.is_opaque_format());
+        } else if self.is_opaque_format() {
+            for px in out.chunks_exact_mut(4) {
                 px[3] = 0xff;
             }
         }

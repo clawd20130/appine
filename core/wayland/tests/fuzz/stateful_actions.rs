@@ -88,24 +88,25 @@ impl FuzzClient {
     /// `zwp_linux_dmabuf_v1` params, plane adds of guest dma-bufs or other fds, creates, and
     /// feedback, mostly valid; created buffers join the ones surfaces attach.
     fn act_dmabuf(&mut self, rng: &mut Rng) {
-        let Some(&dmabuf) = rng.choose(&self.obj.dmabufs) else {
+        let Some(&(dmabuf, ver)) = rng.choose(&self.obj.dmabufs) else {
             return;
         };
+        let can_immed = ver >= zwp_linux_dmabuf_v1::CREATE_IMMED_SINCE_VERSION;
         match rng.gen_usize(8) {
-            0..=3 if self.obj.buffers.len() < 16 => {
+            0 | 1 if self.obj.buffers.len() < 16 => {
                 let w = rng.pick(&[2i32, 3, 4, 16, 32, 64]);
                 let h = rng.pick(&[1i32, 4, 16, 32]);
                 let format = rng.pick(&FORMATS);
-                let immed = rng.chance(3, 4);
+                let immed = can_immed && rng.chance(3, 4);
                 if let Some(bid) = self.create_dmabuf_buffer(dmabuf, w, h, format, immed, rng) {
                     self.obj.buffers.push(bid);
                 }
             }
-            0 if self.obj.dmabuf_params.len() < 8 => {
+            2 if self.obj.dmabuf_params.len() < 8 => {
                 let id = self.create_u32(dmabuf, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS, rng);
                 self.obj.dmabuf_params.push(id);
             }
-            1..=3 => {
+            3 | 4 => {
                 let Some(params) = self.pick_or_bad(rng, &self.obj.dmabuf_params) else {
                     return;
                 };
@@ -145,7 +146,9 @@ impl FuzzClient {
                         (w as i32, h as i32)
                     };
                     let flags = if rng.chance(1, 10) { 1 } else { 0 };
-                    if rng.gen_bool() {
+                    let use_immed =
+                        (can_immed && rng.gen_bool()) || (!can_immed && rng.chance(1, 20));
+                    if use_immed {
                         let bid = self.alloc_id(rng);
                         self.send_enc(
                             wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED; u32(bid), i32(cw), i32(ch), u32(format), u32(flags)),
@@ -162,12 +165,12 @@ impl FuzzClient {
                     }
                 }
             }
-            4 if !self.obj.dmabuf_params.is_empty() => {
+            5 if !self.obj.dmabuf_params.is_empty() => {
                 let idx = rng.gen_usize(self.obj.dmabuf_params.len());
                 let id = self.obj.dmabuf_params.remove(idx);
                 self.send0(id, zwp_linux_buffer_params_v1::REQ_DESTROY, rng);
             }
-            5 if self.obj.dmabuf_feedbacks.len() < 4 => {
+            6 if self.obj.dmabuf_feedbacks.len() < 4 && (ver >= 4 || rng.chance(1, 20)) => {
                 let id = if let Some(&sid) = rng.choose(&self.obj.surfaces)
                     && rng.gen_bool()
                 {
@@ -187,7 +190,7 @@ impl FuzzClient {
                     self.send0(id, zwp_linux_dmabuf_feedback_v1::REQ_DESTROY, rng);
                 } else if rng.chance(1, 20) {
                     self.send0(dmabuf, zwp_linux_dmabuf_v1::REQ_DESTROY, rng);
-                    self.obj.dmabufs.retain(|&x| x != dmabuf);
+                    self.obj.dmabufs.retain(|&(x, _)| x != dmabuf);
                 }
             }
         }

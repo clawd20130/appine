@@ -167,23 +167,6 @@ static bool plain_2d(VkImageType type, VkFormat format, VkImageCreateFlags flags
     return type == VK_IMAGE_TYPE_2D && !(flags & unsupported) && appine_dmabuf_format(format, NULL, NULL);
 }
 
-// Points the external-memory struct of chain at AHBs, or chains local. Fails
-// for a handle type other than DMA_BUF.
-static bool use_ahb(void *chain, VkStructureType type, VkExternalMemoryHandleTypeFlags *handles,
-                    VkBaseOutStructure *local) {
-    if (handles) {
-        if (*handles & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
-            return false;
-        *handles = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-        return true;
-    }
-    VkBaseOutStructure *head = chain;
-    local->sType = type;
-    local->pNext = head->pNext;
-    head->pNext = local;
-    return true;
-}
-
 // An SRGB image's host image takes the UNORM format of its AHB, mutable with
 // SRGB views: VUID-VkImageCreateInfo-pNext-02396 forbids MUTABLE_FORMAT only
 // with an external format, and "AHardwareBuffer Usage Equivalence" recommends a
@@ -216,8 +199,8 @@ static bool srgb_views(VkImageCreateInfo *info, struct appine_dmabuf_chain *loca
             return false;
         local->formats[count++] = guest->pViewFormats[i];
     }
-    while (unlink_struct(info, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL))
-        ;
+    if (guest)
+        unlink_struct(info, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL);
     local->list = (VkImageFormatListCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
                                                 .pNext = info->pNext,
                                                 .viewFormatCount = count,
@@ -273,11 +256,16 @@ VkResult appine_dmabuf_rewrite_image(VkImageCreateInfo *info, struct appine_dmab
         (void *)find(info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
     if (external && find(external, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (!use_ahb(info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-                 external ? &external->handleTypes : NULL, (VkBaseOutStructure *)&local->external))
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (!external)
-        local->external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    if (external) {
+        if (external->handleTypes & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        external->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    } else {
+        local->external = (VkExternalMemoryImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+        relink((VkBaseOutStructure *)info, (VkBaseOutStructure *)&local->external);
+    }
     if (!srgb_views(info, local))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     // AHB images take their layout from the buffer; external formats require
@@ -312,16 +300,20 @@ VkResult appine_dmabuf_image_format_properties(PFN_vkGetPhysicalDeviceImageForma
                                                VkPhysicalDevice device,
                                                VkPhysicalDeviceImageFormatInfo2 *info,
                                                VkImageFormatProperties2 *props) {
-    VkPhysicalDeviceExternalImageFormatInfo *external =
-        (void *)find(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
-    const bool dup_external =
-        external && find(external, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) != NULL;
+    VkPhysicalDeviceExternalImageFormatInfo *external = NULL;
+    bool dup_external = false;
     bool any_dma_buf = false;
-    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
-        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO &&
-            ((const VkPhysicalDeviceExternalImageFormatInfo *)s)->handleType ==
-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+    for (VkBaseOutStructure *s = (void *)info->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO)
+            continue;
+        VkPhysicalDeviceExternalImageFormatInfo *e = (void *)s;
+        if (!external)
+            external = e;
+        else
+            dup_external = true;
+        if (e->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
             any_dma_buf = true;
+    }
     const bool dma_buf = external && external->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     if (info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
         // Only modifier images can be dma-bufs, and modifier structs cannot reach the host.
@@ -333,7 +325,9 @@ VkResult appine_dmabuf_image_format_properties(PFN_vkGetPhysicalDeviceImageForma
     VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier = (void *)unlink_struct(
         info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &prev);
     VkResult result = VK_ERROR_FORMAT_NOT_SUPPORTED;
-    VkPhysicalDeviceExternalImageFormatInfo local = {0};
+    VkPhysicalDeviceExternalImageFormatInfo local = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
     const VkExternalMemoryHandleTypeFlagBits handle = external ? external->handleType : 0;
     if (!modifier || find(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT) ||
         dup_external || modifier->drmFormatModifier != APPINE_DRM_FORMAT_MOD_LINEAR ||
@@ -343,8 +337,7 @@ VkResult appine_dmabuf_image_format_properties(PFN_vkGetPhysicalDeviceImageForma
     if (external)
         external->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
     else
-        use_ahb(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, NULL, (void *)&local);
-    local.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+        relink((VkBaseOutStructure *)info, (VkBaseOutStructure *)&local);
     // The host image is what appine_dmabuf_rewrite_image creates.
     const VkFormat format = info->format;
     const VkImageCreateFlags flags = info->flags;
@@ -478,7 +471,7 @@ uint32_t appine_dmabuf_import_memory_type(uint32_t index, uint32_t allowed,
 }
 
 void appine_dmabuf_image_requirements(const struct appine_dmabuf_image *img, VkMemoryRequirements2 *reqs) {
-    VkMemoryRequirements *r = &reqs->memoryRequirements;
+    VkDeviceSize size;
     if (img->explicit_layout) {
         // The size is known once the imported AHB is bound; this lower bound
         // passes the import check, which takes the AHB's own size.
@@ -487,13 +480,12 @@ void appine_dmabuf_image_requirements(const struct appine_dmabuf_image *img, VkM
             plane = img->height && img->plane.rowPitch <= UINT64_MAX / img->height
                         ? img->plane.rowPitch * img->height
                         : UINT64_MAX;
-        const VkDeviceSize size =
-            img->plane.offset <= UINT64_MAX - plane ? img->plane.offset + plane : UINT64_MAX;
-        *r = (VkMemoryRequirements){.size = size, .alignment = 4096, .memoryTypeBits = img->memory_types};
-    } else {
-        const VkDeviceSize size = (img->size + APPINE_DMABUF_PAGE - 1) & ~(APPINE_DMABUF_PAGE - 1);
-        *r = (VkMemoryRequirements){.size = size, .alignment = 4096, .memoryTypeBits = img->memory_types};
+        size = img->plane.offset <= UINT64_MAX - plane ? img->plane.offset + plane : UINT64_MAX;
+    } else if (!appine_dmabuf_align_page(img->size, &size)) {
+        size = UINT64_MAX;
     }
+    reqs->memoryRequirements = (VkMemoryRequirements){
+        .size = size, .alignment = APPINE_DMABUF_PAGE, .memoryTypeBits = img->memory_types};
     VkMemoryDedicatedRequirements *dedicated = (void *)find(reqs, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
     if (dedicated) {
         // "Android Hardware Buffer Image Resources": AHB images require it.

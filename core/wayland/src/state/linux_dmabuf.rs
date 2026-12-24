@@ -250,22 +250,19 @@ impl CompositorState {
                             p.accepts(d, args.format, args.width, args.height, *stride)
                         })
                 });
-                let id = match buffer_id {
-                    Some(id) => {
-                        if !client.alloc_object(id, ObjectKind::Buffer) {
-                            return Ok(());
-                        }
-                        id
-                    }
-                    None if accepted.is_some() => client.alloc_server_object(ObjectKind::Buffer),
-                    None => 0,
-                };
+                if let Some(id) = buffer_id
+                    && !client.alloc_object(id, ObjectKind::Buffer)
+                {
+                    return Ok(());
+                }
                 let Some((d, stride)) = accepted else {
                     // An invalid wl_buffer after create_immed: it has no backing, so attaching
                     // it is an unknown wl_buffer.
                     client.send(WireEncoder::new(object_id, params::EVT_FAILED));
                     return Ok(());
                 };
+                let id =
+                    buffer_id.unwrap_or_else(|| client.alloc_server_object(ObjectKind::Buffer));
                 let token = BufferReleaseToken::new(client_id, id);
                 let buffer =
                     DmaBufBuffer::new(d, args.format, args.width, args.height, stride, token);

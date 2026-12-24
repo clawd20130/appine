@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{SysResult, get, put};
 use crate::cell::RefCell;
-use crate::dmabuf::{DmaBuf, NAME_LEN, SYNC_RW, host_errno};
+use crate::dmabuf::{DmaBuf, NAME_LEN, SYNC_RW, host_errno, poll_fence};
 use crate::errno::Errno;
 use crate::fd::{FileKind, OpenFile, oflags};
 use crate::gpu::{BLOB_MAPPABLE, BLOB_SHAREABLE, Context, Mapping, Renderer, Resource};
@@ -116,8 +116,31 @@ impl RenderFile {
 fn u32_at(bytes: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
 }
+fn i32_at(bytes: &[u8], i: usize) -> i32 {
+    i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
+}
 fn u64_at(bytes: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
+}
+
+/// Reserves an fd slot, writes it back to user space via `write_fd` (unreserving on fault so no
+/// fd slot or `kind` resource leaks), and installs the new open file description.
+fn install_fd(
+    cx: &mut Cx<'_>,
+    kind: FileKind,
+    flags: u32,
+    cloexec: bool,
+    mut write_fd: impl FnMut(&Cx<'_>, i32) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    let fd = cx.reserve_fd()?;
+    if let Err(e) = super::copy_result(cx, |cx| write_fd(cx, fd)) {
+        cx.fds_mut().unreserve(fd);
+        return Err(e);
+    }
+    let f = OpenFile::new(kind, flags);
+    cx.record_opener(&f);
+    cx.fds_mut().fill(fd, f, cloexec);
+    Ok(())
 }
 
 fn version(cx: &Cx<'_>, arg: u64) -> SysResult {
@@ -183,9 +206,14 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     let size = u64_at(&req, 16);
     let blob = u64_at(&req, 40);
     // MAPPABLE alone unless the dma-buf switch is on; CROSS_DEVICE never.
-    let known = flags == BLOB_MAPPABLE || file.dmabuf && matches!(flags, BLOB_SHAREABLE | 3);
+    let allowed = if file.dmabuf {
+        BLOB_MAPPABLE | BLOB_SHAREABLE
+    } else {
+        BLOB_MAPPABLE
+    };
     if u32_at(&req, 0) != 2
-        || !known
+        || flags == 0
+        || flags & !allowed != 0
         || size == 0
         || size > u32::MAX as u64
         || size & 4095 != 0
@@ -262,14 +290,13 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: u64, size: usize) -> SysResul
     let fence = cx.unlocked(|| ctx.submit(ring, &command, flags & 2 != 0, buffers))?;
     if let Some(fence) = fence {
         let out_addr = arg.checked_add(28).ok_or(Errno::EFAULT)?;
-        let fd = cx.reserve_fd()?;
-        if let Err(e) = super::copy_result(cx, |cx| put(cx, out_addr, fd.to_le_bytes())) {
-            cx.fds_mut().unreserve(fd);
-            return Err(e);
-        }
-        let f = OpenFile::new(FileKind::GpuFence(fence), oflags::O_RDONLY);
-        cx.record_opener(&f);
-        cx.fds_mut().fill(fd, f, true);
+        install_fd(
+            cx,
+            FileKind::GpuFence(fence),
+            oflags::O_RDONLY,
+            true,
+            |cx, fd| put(cx, out_addr, fd.to_le_bytes()),
+        )?;
     }
     Ok(0)
 }
@@ -286,16 +313,16 @@ fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
         let gem = gems.get(&u32_at(&req, 0)).ok_or(Errno::ENOENT)?;
         gem.dmabuf.clone().ok_or(Errno::EINVAL)?
     };
-    let access = flags & oflags::O_RDWR;
-    let fd = cx.reserve_fd()?;
-    req[8..12].copy_from_slice(&fd.to_le_bytes());
-    if let Err(e) = super::copy_result(cx, |cx| put(cx, arg, req)) {
-        cx.fds_mut().unreserve(fd);
-        return Err(e);
-    }
-    let f = OpenFile::new(FileKind::DmaBuf(dmabuf), access);
-    cx.record_opener(&f);
-    cx.fds_mut().fill(fd, f, flags & oflags::O_CLOEXEC != 0);
+    install_fd(
+        cx,
+        FileKind::DmaBuf(dmabuf),
+        flags & oflags::O_RDWR,
+        flags & oflags::O_CLOEXEC != 0,
+        |cx, fd| {
+            req[8..12].copy_from_slice(&fd.to_le_bytes());
+            put(cx, arg, req)
+        },
+    )?;
     Ok(0)
 }
 
@@ -303,10 +330,12 @@ fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
 /// the first time.
 fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     let mut req: [u8; 12] = get(cx, arg)?;
+    let write_handle = |cx: &mut Cx<'_>, req: &mut [u8; 12], handle: u32| {
+        req[..4].copy_from_slice(&handle.to_le_bytes());
+        super::copy_result(cx, |cx| put(cx, arg, *req))
+    };
     let dmabuf = {
-        let f = cx
-            .fds()
-            .get(i32::from_le_bytes(req[8..12].try_into().unwrap()))?;
+        let f = cx.fds().get(i32_at(&req, 8))?;
         let f = f.borrow();
         match &f.kind {
             _ if f.flags & oflags::O_PATH != 0 => return Err(Errno::EBADF),
@@ -315,32 +344,29 @@ fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
         }
     };
     if let Some(handle) = file.handles.borrow().get(&dmabuf.ino()).copied() {
-        req[..4].copy_from_slice(&handle.to_le_bytes());
-        super::copy_result(cx, |cx| put(cx, arg, req))?;
+        write_handle(cx, &mut req, handle)?;
         return Ok(0);
     }
     let ctx = file.context()?;
     let id = file.next_id()?;
     let buffer = dmabuf.buffer().clone();
-    let mut pending = Some(cx.unlocked(|| ctx.import(id, &buffer))?);
+    let pending = cx.unlocked(|| ctx.import(id, &buffer))?;
     // Write the handle before publishing it in `handles`/`gems`, so an EFAULT drops `pending`
     // without leaking a GEM handle or host resource. Re-check after `copy_result`, which may
     // drop the BKL on a FUSE page fault while another thread imports the same dma-buf.
     loop {
         if let Some(handle) = file.handles.borrow().get(&dmabuf.ino()).copied() {
-            drop(pending.take());
-            req[..4].copy_from_slice(&handle.to_le_bytes());
-            super::copy_result(cx, |cx| put(cx, arg, req))?;
+            drop(pending);
+            write_handle(cx, &mut req, handle)?;
             return Ok(0);
         }
-        req[..4].copy_from_slice(&id.to_le_bytes());
-        super::copy_result(cx, |cx| put(cx, arg, req))?;
+        write_handle(cx, &mut req, id)?;
         if file.handles.borrow().contains_key(&dmabuf.ino()) {
             continue;
         }
         file.handles.borrow_mut().insert(dmabuf.ino(), id);
         let gem = Gem {
-            resource: pending.take().unwrap(),
+            resource: pending,
             mapping: buffer.mapping(),
             size: dmabuf.size(),
             dmabuf: Some(dmabuf),
@@ -460,22 +486,23 @@ pub(super) fn dmabuf_ioctl(cx: &mut Cx<'_>, dmabuf: &DmaBuf, cmd: u32, arg: u64)
                 Some(fence) => fence,
                 None => signaled()?,
             };
-            let fd = cx.reserve_fd()?;
-            req[4..8].copy_from_slice(&fd.to_le_bytes());
-            if let Err(e) = super::copy_result(cx, |cx| put(cx, arg, req)) {
-                cx.fds_mut().unreserve(fd);
-                return Err(e);
-            }
-            let f = OpenFile::new(FileKind::GpuFence(fence), oflags::O_RDONLY);
-            cx.record_opener(&f);
-            cx.fds_mut().fill(fd, f, true);
+            install_fd(
+                cx,
+                FileKind::GpuFence(fence),
+                oflags::O_RDONLY,
+                true,
+                |cx, fd| {
+                    req[4..8].copy_from_slice(&fd.to_le_bytes());
+                    put(cx, arg, req)
+                },
+            )?;
             Ok(0)
         }
         DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
             let req: [u8; 8] = get(cx, arg)?;
             let flags = u32_at(&req, 0);
             sync_flags(flags)?;
-            let fd = i32::from_le_bytes(req[4..8].try_into().unwrap());
+            let fd = i32_at(&req, 4);
             // `sync_file_get_fence`: a bad fd is no sync file either.
             let file = cx.fds().get(fd).map_err(|_| Errno::EINVAL)?;
             let fence = match &file.borrow().kind {
@@ -516,14 +543,7 @@ pub(super) fn fence_info(cx: &mut Cx<'_>, fence: i32, arg: u64) -> SysResult {
     if u32_at(&info, 36) != 0 || u32_at(&info, 44) != 0 {
         return Err(Errno::EINVAL);
     }
-    let mut p = [(fence, 1i16, 0i16)];
-    let ready = loop {
-        match appine_hal::poll(&mut p, Some(std::time::Duration::ZERO)) {
-            Ok(n) => break n > 0,
-            Err(e) if e == Errno::EINTR.0 => continue,
-            Err(e) => return Err(Errno(e)),
-        }
-    };
+    let ready = poll_fence(fence)?;
     let status = i32::from(ready);
     if u32_at(&info, 40) != 0 {
         let mut one = [0u8; 80];

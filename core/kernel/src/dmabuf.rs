@@ -58,16 +58,22 @@ pub(crate) fn host_errno(e: std::io::Error) -> Errno {
     e.raw_os_error().map_or(Errno::EIO, Errno)
 }
 
-/// Whether a GPU fence fd (a pipe whose read end turns readable on retirement) has signaled.
-pub(crate) fn fence_signaled(fd: RawFd) -> bool {
+/// Polls a GPU fence fd (a pipe whose read end turns readable on retirement) without blocking,
+/// retrying `EINTR`.
+pub(crate) fn poll_fence(fd: RawFd) -> Result<bool, Errno> {
     let mut p = [(fd, 1i16, 0i16)];
     loop {
         match appine_hal::poll(&mut p, Some(Duration::ZERO)) {
-            Ok(n) => return n > 0,
+            Ok(n) => return Ok(n > 0),
             Err(e) if e == Errno::EINTR.0 => continue,
-            Err(_) => return true,
+            Err(e) => return Err(Errno(e)),
         }
     }
+}
+
+/// Whether a GPU fence fd has signaled (bad fds count as signaled so pruning never stalls).
+fn fence_signaled(fd: RawFd) -> bool {
+    poll_fence(fd).unwrap_or(true)
 }
 
 fn prune_signaled(slot: &mut Option<OwnedFd>) {
@@ -107,15 +113,26 @@ impl DmaBuf {
         &self.buffer
     }
 
-    /// The pending write fence readers (such as the compositor) must wait on, if any.
-    pub fn fence(&self) -> Result<Option<OwnedFd>, Errno> {
+    /// Clones the pending write fence, or (when `include_read` is set) the pending read fence if
+    /// no write fence is pending, pruning already-signaled slots first.
+    fn clone_pending(&self, include_read: bool) -> Result<Option<OwnedFd>, Errno> {
         let mut fences = locked(&self.fences);
         prune_signaled(&mut fences.write);
-        fences
-            .write
-            .as_ref()
-            .map(|f| f.try_clone().map_err(host_errno))
-            .transpose()
+        if let Some(f) = &fences.write {
+            return f.try_clone().map(Some).map_err(host_errno);
+        }
+        if include_read {
+            prune_signaled(&mut fences.read);
+            if let Some(f) = &fences.read {
+                return f.try_clone().map(Some).map_err(host_errno);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The pending write fence readers (such as the compositor) must wait on, if any.
+    pub fn fence(&self) -> Result<Option<OwnedFd>, Errno> {
+        self.clone_pending(false)
     }
 
     /// Attaches `fence` as a write fence (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` with
@@ -157,18 +174,7 @@ impl DmaBuf {
     /// - `DMA_BUF_SYNC_WRITE` / `DMA_BUF_SYNC_RW` exports a pending write or read fence,
     ///   preferring an unsignaled write fence when both are pending.
     pub(crate) fn export_fence(&self, flags: u32) -> Result<Option<OwnedFd>, Errno> {
-        let mut fences = locked(&self.fences);
-        prune_signaled(&mut fences.write);
-        if let Some(f) = &fences.write {
-            return f.try_clone().map(Some).map_err(host_errno);
-        }
-        if flags & SYNC_WRITE != 0 {
-            prune_signaled(&mut fences.read);
-            if let Some(f) = &fences.read {
-                return f.try_clone().map(Some).map_err(host_errno);
-            }
-        }
-        Ok(None)
+        self.clone_pending(flags & SYNC_WRITE != 0)
     }
 
     /// Returns `(write_pending, read_pending)` after pruning any already-signaled fences.
@@ -189,19 +195,7 @@ impl DmaBuf {
         if !want_in && !want_out {
             return Ok(None);
         }
-        let mut fences = locked(&self.fences);
-        prune_signaled(&mut fences.write);
-        if let Some(f) = &fences.write {
-            return f.try_clone().map(Some).map_err(host_errno);
-        }
-        if want_in {
-            return Ok(None);
-        }
-        prune_signaled(&mut fences.read);
-        if let Some(f) = &fences.read {
-            return f.try_clone().map(Some).map_err(host_errno);
-        }
-        Ok(None)
+        self.clone_pending(!want_in && want_out)
     }
 
     /// Directional fence-import generations for `EPOLLET` (`[read_dir, write_dir]`).

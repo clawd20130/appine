@@ -103,7 +103,6 @@ unsafe extern "C" {
         level: GLint,
     );
     fn glCheckFramebufferStatus(target: GLenum) -> GLenum;
-    fn glBindAttribLocation(program: GLuint, index: GLuint, name: *const GLchar);
     fn glFlush();
     fn glFinish();
 }
@@ -250,36 +249,15 @@ void main() {\n\
 }\n\0";
 
 unsafe fn build_copy_program(fragment: &str) -> GLuint {
+    // The renderer's VAO: position at 0, texture coordinates at 1.
     unsafe {
-        let Some(vs) = compile_shader(GL_VERTEX_SHADER, COPY_VERTEX_SRC) else {
-            return 0;
-        };
-        let Some(fs) = compile_shader(GL_FRAGMENT_SHADER, fragment) else {
-            glDeleteShader(vs);
-            return 0;
-        };
-        let prog = glCreateProgram();
-        glAttachShader(prog, vs);
-        glAttachShader(prog, fs);
-        // The renderer's VAO: position at 0, texture coordinates at 1.
-        glBindAttribLocation(prog, 0, c"a_pos".as_ptr());
-        glBindAttribLocation(prog, 1, c"a_uv".as_ptr());
-        glLinkProgram(prog);
-        glDeleteShader(vs);
-        glDeleteShader(fs);
-        let mut ok = 0;
-        glGetProgramiv(prog, GL_LINK_STATUS, &mut ok);
-        if ok == 0 {
-            eprintln!("appine-display: dma-buf copy program link failed");
-            glDeleteProgram(prog);
-            return 0;
-        }
-        glUseProgram(prog);
-        let u_src = glGetUniformLocation(prog, c"u_src".as_ptr());
-        if u_src >= 0 {
-            glUniform1i(u_src, 0);
-        }
-        prog
+        link_shader_program(
+            COPY_VERTEX_SRC,
+            fragment,
+            &[(0, c"a_pos"), (1, c"a_uv")],
+            c"u_src",
+        )
+        .unwrap_or(0)
     }
 }
 
@@ -436,7 +414,9 @@ unsafe fn import_image(
     unsafe {
         let mut desc = AHardwareBufferDesc::default();
         AHardwareBuffer_describe(ahb.as_ptr().cast(), &mut desc);
-        if desc.width == 0 || desc.height == 0 {
+        // BLOB AHBs (e.g. Mesa PRIME blit targets) cannot be imported as EGL images; skip
+        // directly to the CPU path without spamming `eglCreateImageKHR failed`.
+        if desc.width == 0 || desc.height == 0 || desc.format == AHB_FORMAT_BLOB {
             return imported;
         }
         imported.ahb_width = desc.width;
@@ -503,7 +483,8 @@ impl DmabufPlatform for AhbPlatform {
         let mut d = AHardwareBufferDesc::default();
         // SAFETY: the AHB lives as long as `dmabuf`.
         unsafe { AHardwareBuffer_describe(ahb.as_ptr().cast(), &mut d) };
-        let fits = || ahb_layout_fits(width, height, stride, d.width, d.height, d.stride);
+        let fits =
+            || d.layers == 1 && ahb_layout_fits(width, height, stride, d.width, d.height, d.stride);
         let ok = match d.format {
             // The decoder's image AHBs: AR24/XR24 are B8G8R8A8, AB24/XB24 R8G8B8A8 or R8G8B8X8.
             AHB_FORMAT_B8G8R8A8 => is_bgra_format(format) && fits(),
@@ -695,31 +676,7 @@ impl GlRenderer {
             });
         }
 
-        if size_changed {
-            let prev_serial = if let Some(old) = self.textures.remove(&uid) {
-                unsafe { old.delete_all() };
-                old.content_serial
-            } else {
-                0
-            };
-            self.textures.insert(
-                uid,
-                SurfaceTex {
-                    slots: [tex_id, 0],
-                    active: 0,
-                    last_drawn_slot: None,
-                    width: w,
-                    height: h,
-                    generation: layer.buffer_generation,
-                    content_serial: prev_serial.wrapping_add(1),
-                },
-            );
-        } else if let Some(t) = self.textures.get_mut(&uid) {
-            t.slots[slot] = tex_id;
-            t.active = slot;
-            t.generation = layer.buffer_generation;
-            t.content_serial = t.content_serial.wrapping_add(1);
-        }
+        self.commit_surface_tex(layer, size_changed, slot, tex_id);
     }
 
     /// Draws the buffer's image into `tex_id` (allocated here if `needs_alloc`). `false` if it

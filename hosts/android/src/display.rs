@@ -18,7 +18,7 @@
 //! - Guest dma-buf layers exist only with the GPU's dma-buf switch on; [`import`] shows them.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -192,6 +192,7 @@ unsafe extern "C" {
     fn glDeleteShader(shader: GLuint);
     fn glCreateProgram() -> GLuint;
     fn glAttachShader(program: GLuint, shader: GLuint);
+    fn glBindAttribLocation(program: GLuint, index: GLuint, name: *const GLchar);
     fn glLinkProgram(program: GLuint);
     fn glGetProgramiv(program: GLuint, pname: GLenum, params: *mut GLint);
     fn glGetProgramInfoLog(
@@ -498,6 +499,14 @@ pub struct AndroidDisplay {
     render_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Whether the Android system property `name` is "1".
+fn property_is_one(name: &CStr) -> bool {
+    let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: the name is NUL-terminated and value holds PROP_VALUE_MAX bytes.
+    let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    len == 1 && value[0] == b'1' as libc::c_char
+}
+
 impl AndroidDisplay {
     /// `dmabuf`: the GPU's dma-buf switch is on and the machine has a GPU renderer; then the
     /// compositor offers `zwp_linux_dmabuf_v1` and the renderer imports its buffers.
@@ -505,7 +514,7 @@ impl AndroidDisplay {
         let vm = env.get_java_vm().ok();
         let options = RenderOptions {
             dmabuf,
-            stats: dmabuf || crate::gpu::property_is_one(c"debug.appine.display.stats"),
+            stats: dmabuf || property_is_one(c"debug.appine.display.stats"),
         };
         let shared = Arc::new(DisplayShared {
             vm,
@@ -1312,11 +1321,44 @@ impl GlRenderer {
         }
     }
 
-    fn upload_layer(&mut self, layer: &SceneLayer) -> Result<bool, ShmError> {
-        // Guest dma-bufs are drawn by `import` (GPU copy or CPU read), never uploaded here.
-        if layer.buffer.as_dmabuf().is_some() {
-            return Ok(false);
+    fn commit_surface_tex(
+        &mut self,
+        layer: &SceneLayer,
+        size_changed: bool,
+        slot: usize,
+        tex_id: GLuint,
+    ) {
+        let uid = layer.surface_uid;
+        if size_changed {
+            let prev_serial = if let Some(old) = self.textures.remove(&uid) {
+                unsafe { old.delete_all() };
+                old.content_serial
+            } else {
+                0
+            };
+            self.textures.insert(
+                uid,
+                SurfaceTex {
+                    slots: [tex_id, 0],
+                    active: 0,
+                    last_drawn_slot: None,
+                    width: layer.buffer.width(),
+                    height: layer.buffer.height(),
+                    generation: layer.buffer_generation,
+                    content_serial: prev_serial.wrapping_add(1),
+                },
+            );
+        } else if let Some(tex) = self.textures.get_mut(&uid) {
+            tex.slots[slot] = tex_id;
+            tex.active = slot;
+            tex.generation = layer.buffer_generation;
+            tex.content_serial = tex.content_serial.wrapping_add(1);
         }
+    }
+
+    fn upload_layer(&mut self, layer: &SceneLayer) -> Result<bool, ShmError> {
+        // Guest dma-bufs are dispatched to `upload_dmabuf_layer` in `upload_snapshot`.
+        debug_assert!(layer.buffer.as_dmabuf().is_none());
         let buf_w = layer.buffer.width();
         let buf_h = layer.buffer.height();
 
@@ -1417,31 +1459,7 @@ impl GlRenderer {
             }
         }
 
-        if size_changed {
-            let prev_serial = if let Some(old) = self.textures.remove(&layer.surface_uid) {
-                unsafe { old.delete_all() };
-                old.content_serial
-            } else {
-                0
-            };
-            self.textures.insert(
-                layer.surface_uid,
-                SurfaceTex {
-                    slots: [tex_id, 0],
-                    active: 0,
-                    last_drawn_slot: None,
-                    width: buf_w,
-                    height: buf_h,
-                    generation: layer.buffer_generation,
-                    content_serial: prev_serial.wrapping_add(1),
-                },
-            );
-        } else if let Some(tex) = self.textures.get_mut(&layer.surface_uid) {
-            tex.slots[target_slot] = tex_id;
-            tex.active = target_slot;
-            tex.generation = layer.buffer_generation;
-            tex.content_serial = tex.content_serial.wrapping_add(1);
-        }
+        self.commit_surface_tex(layer, size_changed, target_slot, tex_id);
         if let Some(stats) = &mut self.stats {
             let frame = stats.frame();
             frame.copy_layers += 1;
@@ -1712,16 +1730,24 @@ unsafe fn compile_shader(shader_type: GLenum, src: &str) -> Option<GLuint> {
     }
 }
 
-unsafe fn build_shader_program() -> Option<(GLuint, GLint)> {
+unsafe fn link_shader_program(
+    vs_src: &str,
+    fs_src: &str,
+    attribs: &[(GLuint, &CStr)],
+    sampler: &CStr,
+) -> Option<GLuint> {
     unsafe {
-        let vs = compile_shader(GL_VERTEX_SHADER, VERTEX_SHADER_SRC)?;
-        let Some(fs) = compile_shader(GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC) else {
+        let vs = compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let Some(fs) = compile_shader(GL_FRAGMENT_SHADER, fs_src) else {
             glDeleteShader(vs);
             return None;
         };
         let prog = glCreateProgram();
         glAttachShader(prog, vs);
         glAttachShader(prog, fs);
+        for &(index, name) in attribs {
+            glBindAttribLocation(prog, index, name.as_ptr());
+        }
         glLinkProgram(prog);
         glDeleteShader(vs);
         glDeleteShader(fs);
@@ -1743,10 +1769,17 @@ unsafe fn build_shader_program() -> Option<(GLuint, GLint)> {
             return None;
         }
         glUseProgram(prog);
-        let u_tex = glGetUniformLocation(prog, c"u_tex".as_ptr());
-        if u_tex >= 0 {
-            glUniform1i(u_tex, 0);
+        let loc = glGetUniformLocation(prog, sampler.as_ptr());
+        if loc >= 0 {
+            glUniform1i(loc, 0);
         }
+        Some(prog)
+    }
+}
+
+unsafe fn build_shader_program() -> Option<(GLuint, GLint)> {
+    unsafe {
+        let prog = link_shader_program(VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC, &[], c"u_tex")?;
         let u_opaque = glGetUniformLocation(prog, c"u_opaque".as_ptr());
         Some((prog, u_opaque))
     }

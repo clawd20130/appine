@@ -1138,12 +1138,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             None
         };
         let has_gpu = renderer.is_some();
+        let dmabuf_active = renderer.as_ref().is_some_and(|r| r.dmabuf());
         let audio = Some(
             audio::AndroidAudioBackend::new(&mut env) as Arc<dyn appine_kernel::audio::AudioBackend>,
         );
         let display_host = if gui != 0 {
             // The compositor offers guest dma-bufs only where the kernel can make them.
-            Some(display::AndroidDisplay::new(&env, dmabuf && has_gpu))
+            Some(display::AndroidDisplay::new(&env, dmabuf_active))
         } else {
             None
         };

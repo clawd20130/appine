@@ -21,6 +21,7 @@
 
 void appine_venus_worker(int fd);
 int appine_gpu_open(int fd, int probe, int dmabuf, struct gpu_route *route);
+int appine_gpu_reverse_allocator(int fd, const struct gpu_route *route);
 int appine_gpu_create(int fd, uint32_t id, uint64_t blob, uint64_t size, uint32_t flags, int *type,
                       uint8_t uuid[16], uint32_t *index, uint64_t *allocation, int *handle);
 int appine_gpu_import(int fd, uint32_t id, uint64_t size, int ahb);
@@ -343,8 +344,32 @@ static void import_adds_a_resource_holding_the_ahb(void) {
     close(socket);
     EXPECT(calls.imports == before && refs(ahb) == 1);
     disconnect(&c);
+    // A context on the reverse route ignores dmabuf=1: GPU_CREATE clamps to MAPPABLE and
+    // GPU_IMPORT fails without receiving the AHB.
+    c = open_worker(1);
+    struct gpu_route route = {.cpu_type = 4, .gpu_type = 0};
+    int alloc_fd = appine_gpu_reverse_allocator(c.fd, &route);
+    EXPECT(alloc_fd >= 0);
+    int type = -1, handle = -1;
+    uint8_t uuid[16];
+    uint32_t index = 0;
+    uint64_t allocation = 0;
+    calls.flags = 0xdead;
+    EXPECT(appine_gpu_create(c.fd, 1, 99, 8192, VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE, &type, uuid, &index,
+                             &allocation, &handle) == 0);
+    EXPECT(calls.flags == VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE);
+    if (handle >= 0)
+        close(handle);
+    socket = export_ahb(ahb);
+    EXPECT(appine_gpu_import(c.fd, 45, 4096, socket) == EIO);
+    close(socket);
+    EXPECT(calls.imports == before && refs(ahb) == 1);
+    if (alloc_fd >= 0)
+        close(alloc_fd);
+    disconnect(&c);
+
     AHardwareBuffer_release(ahb);
-    printf("import: resource holds the AHB until GPU_RELEASE; refused, empty and switch-off imports fail\n");
+    printf("import: resource holds the AHB until GPU_RELEASE; refused, empty, switch-off and reverse-route imports fail\n");
 }
 
 // Only GPU_IMPORT carries an fd, and always one; anything else ends the

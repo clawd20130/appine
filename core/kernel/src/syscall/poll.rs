@@ -2289,8 +2289,8 @@ struct Waits {
     /// Files of `EPOLLEXCLUSIVE` interests: not waited on directly, but registered on their
     /// exclusive gates ([`ExGate`]).
     gated: Vec<GatedFile>,
-    /// Set when an ALSA PCM wakeup eventfd drain raced with a fresh callback wakeup that made
-    /// the substream ready right before sleeping; skips blocking so the caller rescans immediately.
+    /// Set when an ALSA PCM wakeup drain or a `DmaBuf` fence check raced with a wakeup/signal
+    /// that made the file ready right before sleeping; skips blocking so the caller rescans.
     already_ready: bool,
 }
 
@@ -2322,7 +2322,10 @@ impl Waits {
                     match d.pending_fence(want_in, want_out) {
                         Ok(Some(fence)) => self.owned_host.push((fence, POLLIN)),
                         Ok(None) => self.already_ready = true,
-                        Err(_) => {}
+                        Err(_) => {
+                            let soon = Instant::now() + Duration::from_millis(5);
+                            self.timer = Some(self.timer.map_or(soon, |e| e.min(soon)));
+                        }
                     }
                 }
             }
@@ -2608,7 +2611,9 @@ pub(super) fn watch_aio_poll(
     let mut waits = Waits::default();
     waits.add(f, events, 0);
     host.append(&mut waits.host);
-    if !waits.owned_host.is_empty() {
+    if waits.already_ready {
+        *timer = Some(Instant::now());
+    } else if !waits.owned_host.is_empty() {
         let soon = Instant::now() + Duration::from_millis(5);
         *timer = Some(timer.map_or(soon, |e| e.min(soon)));
     }

@@ -1,5 +1,7 @@
 //! Comprehensive headless protocol, scene-graph, and pixel verification tests for `appine-wayland`.
 
+mod common;
+
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4246,12 +4248,9 @@ fn pointer_constraints_unlock_on_window_switch_unmap_sync_hint_and_release_relat
 // ---- zwp_linux_dmabuf_v1, offered only with the GPU's dma-buf switch on ----
 
 mod linux_dmabuf {
-    use std::ptr::NonNull;
     use std::sync::atomic::AtomicBool;
 
     use appine_kernel::dmabuf::DmaBuf;
-    use appine_kernel::gpu::{Mapping, SharedBuffer};
-    use appine_wayland::SurfaceBuffer;
     use appine_wayland::dmabuf::{
         DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_XRGB8888,
         DmabufPlatform, FORMAT_TABLE_ENTRY, FORMATS, MAIN_DEVICE, ahb_blob_fits, ahb_layout_fits,
@@ -4262,72 +4261,8 @@ mod linux_dmabuf {
         zwp_linux_dmabuf_feedback_v1 as feedback, zwp_linux_dmabuf_v1,
     };
 
+    use super::common::fake_dmabuf;
     use super::*;
-
-    /// Anonymous page-aligned memory standing in for a host buffer's CPU mapping.
-    struct AnonMapping {
-        base: NonNull<u8>,
-        size: usize,
-    }
-    unsafe impl Send for AnonMapping {}
-    unsafe impl Sync for AnonMapping {}
-    unsafe impl Mapping for AnonMapping {
-        fn base(&self) -> NonNull<u8> {
-            self.base
-        }
-        fn size(&self) -> usize {
-            self.size
-        }
-    }
-    impl Drop for AnonMapping {
-        fn drop(&mut self) {
-            unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
-        }
-    }
-
-    struct FakeBuffer {
-        size: u64,
-        mapping: Option<Arc<AnonMapping>>,
-    }
-    impl SharedBuffer for FakeBuffer {
-        fn size(&self) -> u64 {
-            self.size
-        }
-        fn mapping(&self) -> Option<Arc<dyn Mapping>> {
-            self.mapping.clone().map(|m| m as Arc<dyn Mapping>)
-        }
-    }
-
-    /// A guest dma-buf of `size` bytes whose pixels are all `px`; unmapped if `px` is `None`.
-    fn fake_dmabuf(size: usize, px: Option<[u8; 4]>) -> Arc<DmaBuf> {
-        let mapping = px.map(|px| {
-            let len = size.next_multiple_of(4096);
-            let base = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            assert_ne!(base, libc::MAP_FAILED);
-            let base = NonNull::new(base.cast::<u8>()).unwrap();
-            for i in 0..len / 4 {
-                unsafe {
-                    base.as_ptr()
-                        .add(i * 4)
-                        .copy_from_nonoverlapping(px.as_ptr(), 4)
-                };
-            }
-            Arc::new(AnonMapping { base, size: len })
-        });
-        DmaBuf::new(Arc::new(FakeBuffer {
-            size: size as u64,
-            mapping,
-        }))
-    }
 
     /// One `accepts` call: the dma-buf's inode, format, width, height, stride.
     type AcceptsCall = (u64, u32, i32, i32, u32);
@@ -4362,8 +4297,10 @@ mod linux_dmabuf {
         )
     }
 
-    fn decode<'a>(e: &'a Event, q: &'a mut VecDeque<HostFd>) -> WireDecoder<'a> {
-        WireDecoder::new(&e.payload, q)
+    fn decode<R>(e: &Event, f: impl FnOnce(&mut WireDecoder<'_>) -> R) -> R {
+        let mut q = VecDeque::new();
+        let mut d = WireDecoder::new(&e.payload, &mut q);
+        f(&mut d)
     }
 
     /// The registry's `(name, interface, version)` events, and the registry's id.
@@ -4377,9 +4314,9 @@ mod linux_dmabuf {
             .iter()
             .filter(|e| e.object_id == reg && e.opcode == wl_registry::EVT_GLOBAL)
             .map(|e| {
-                let mut q = VecDeque::new();
-                let mut d = decode(e, &mut q);
-                (d.u32().unwrap(), d.string().unwrap(), d.u32().unwrap())
+                decode(e, |d| {
+                    (d.u32().unwrap(), d.string().unwrap(), d.u32().unwrap())
+                })
             })
             .collect();
         (reg, globals)
@@ -4423,6 +4360,12 @@ mod linux_dmabuf {
         c.send(a);
     }
 
+    fn create(c: &TestClient, p: u32, w: i32, h: i32, format: u32, flags: u32) {
+        let mut cr = WireEncoder::new(p, params::REQ_CREATE);
+        cr.i32(w).i32(h).u32(format).u32(flags);
+        c.send(cr);
+    }
+
     fn create_immed(c: &mut TestClient, p: u32, w: i32, h: i32, format: u32, flags: u32) -> u32 {
         let id = c.alloc_id();
         let mut ci = WireEncoder::new(p, params::REQ_CREATE_IMMED);
@@ -4451,11 +4394,7 @@ mod linux_dmabuf {
         assert!(c.eof, "the client must be disconnected");
         evs.iter()
             .find(|e| e.object_id == 1 && e.opcode == wl_display::EVT_ERROR)
-            .map(|e| {
-                let mut q = VecDeque::new();
-                let mut d = decode(e, &mut q);
-                (d.u32().unwrap(), d.u32().unwrap())
-            })
+            .map(|e| decode(e, |d| (d.u32().unwrap(), d.u32().unwrap())))
     }
 
     fn released(evs: &[Event], buf: u32) -> bool {
@@ -4500,10 +4439,12 @@ mod linux_dmabuf {
             .iter()
             .find(|e| e.object_id == 1 && e.opcode == wl_display::EVT_ERROR)
             .expect("bind of name 16 must fail");
-        let mut q = VecDeque::new();
-        let mut d = decode(err, &mut q);
         assert_eq!(
-            (d.u32().unwrap(), d.u32().unwrap(), d.string().unwrap()),
+            decode(err, |d| (
+                d.u32().unwrap(),
+                d.u32().unwrap(),
+                d.string().unwrap()
+            )),
             (
                 1,
                 wl_display::ERR_INVALID_OBJECT,
@@ -4577,17 +4518,14 @@ mod linux_dmabuf {
                 ]
             );
 
-            let mut q = VecDeque::new();
-            let size = decode(&evs[0], &mut q).u32().unwrap();
+            let size = decode(&evs[0], |d| d.u32().unwrap());
             let HostFd::Memfd(table) = c.rx_fds.pop_front().expect("format table fd") else {
                 panic!("format table must be a memfd");
             };
             let mut bytes = vec![0u8; size as usize + 1];
-            let n = unsafe {
-                libc::pread(table.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len(), 0)
-            };
-            assert_eq!(n, size as isize);
-            bytes.truncate(n as usize);
+            let n = appine_hal::pread(table.as_raw_fd(), &mut bytes, 0).unwrap();
+            assert_eq!(n, size as usize);
+            bytes.truncate(n);
             assert_eq!(bytes, format_table());
             assert_eq!(bytes.len(), FORMATS.len() * FORMAT_TABLE_ENTRY);
             for (i, entry) in bytes.chunks_exact(FORMAT_TABLE_ENTRY).enumerate() {
@@ -4601,20 +4539,18 @@ mod linux_dmabuf {
             assert_ne!(seals & libc::F_SEAL_WRITE, 0, "the table is sealed");
 
             for ev in &evs[1..3] {
-                let mut q = VecDeque::new();
-                assert_eq!(
-                    decode(ev, &mut q).array().unwrap(),
-                    MAIN_DEVICE.to_ne_bytes()
-                );
+                decode(ev, |d| {
+                    assert_eq!(d.array().unwrap(), MAIN_DEVICE.to_ne_bytes());
+                });
             }
             assert_eq!(MAIN_DEVICE, (226 << 8) | 128);
-            let mut q = VecDeque::new();
-            assert_eq!(decode(&evs[3], &mut q).u32().unwrap(), 0);
-            let mut q = VecDeque::new();
-            assert_eq!(
-                decode(&evs[4], &mut q).array().unwrap(),
-                [0u16, 1, 2, 3].map(u16::to_ne_bytes).concat()
-            );
+            assert_eq!(decode(&evs[3], |d| d.u32().unwrap()), 0);
+            decode(&evs[4], |d| {
+                assert_eq!(
+                    d.array().unwrap(),
+                    [0u16, 1, 2, 3].map(u16::to_ne_bytes).concat()
+                );
+            });
         }
         comp.stop();
     }
@@ -4634,19 +4570,16 @@ mod linux_dmabuf {
             let formats: Vec<u32> = evs
                 .iter()
                 .filter(|e| e.opcode == zwp_linux_dmabuf_v1::EVT_FORMAT)
-                .map(|e| {
-                    let mut q = VecDeque::new();
-                    decode(e, &mut q).u32().unwrap()
-                })
+                .map(|e| decode(e, |d| d.u32().unwrap()))
                 .collect();
             assert_eq!(formats, FORMATS, "v{version} must emit format events");
             let modifiers: Vec<(u32, u32, u32)> = evs
                 .iter()
                 .filter(|e| e.opcode == zwp_linux_dmabuf_v1::EVT_MODIFIER)
                 .map(|e| {
-                    let mut q = VecDeque::new();
-                    let mut d = decode(e, &mut q);
-                    (d.u32().unwrap(), d.u32().unwrap(), d.u32().unwrap())
+                    decode(e, |d| {
+                        (d.u32().unwrap(), d.u32().unwrap(), d.u32().unwrap())
+                    })
                 })
                 .collect();
             if version >= 3 {
@@ -4701,7 +4634,7 @@ mod linux_dmabuf {
         let d = fake_dmabuf(16 * 16 * 4, Some([0; 4]));
         let fd = || HostFd::DmaBuf(Arc::clone(&d));
         type Case = fn(&mut TestClient, u32, &dyn Fn() -> HostFd);
-        let cases: [(&str, u32, Case); 9] = [
+        let cases: [(&str, u32, Case); 10] = [
             ("plane 1", params::ERR_PLANE_IDX, |c, p, fd| {
                 add(c, p, fd(), 1, 0, 64, 0)
             }),
@@ -4728,6 +4661,10 @@ mod linux_dmabuf {
                 add(c, p, fd(), 0, 4096, 64, 0);
                 create_immed(c, p, 16, 16, DRM_FORMAT_ARGB8888, 0);
             }),
+            ("short stride", params::ERR_OUT_OF_BOUNDS, |c, p, fd| {
+                add(c, p, fd(), 0, 0, 60, 0);
+                create_immed(c, p, 16, 16, DRM_FORMAT_ARGB8888, 0);
+            }),
             ("size", params::ERR_OUT_OF_BOUNDS, |c, p, fd| {
                 add(c, p, fd(), 0, 0, 64, 0);
                 create_immed(c, p, 16, 17, DRM_FORMAT_ARGB8888, 0);
@@ -4745,13 +4682,7 @@ mod linux_dmabuf {
             case(&mut c, p, &fd);
             assert_eq!(protocol_error(&mut c), Some((p, code)), "{what}");
         }
-        // A short stride is out of bounds too, and version 3 may leave the modifier implicit.
-        let mut c = TestClient::connect(&comp);
-        let dmabuf = bind_dmabuf(&mut c, 3);
-        let p = create_params(&mut c, dmabuf);
-        add(&c, p, fd(), 0, 0, 60, 0);
-        create_immed(&mut c, p, 16, 16, DRM_FORMAT_ARGB8888, 0);
-        assert_eq!(protocol_error(&mut c), Some((p, params::ERR_OUT_OF_BOUNDS)));
+        // Version 3 may leave the modifier implicit.
         let mut c = TestClient::connect(&comp);
         let dmabuf = bind_dmabuf(&mut c, 3);
         let p = create_params(&mut c, dmabuf);
@@ -4807,9 +4738,7 @@ mod linux_dmabuf {
             64,
             0,
         );
-        let mut cr = WireEncoder::new(p2, params::REQ_CREATE);
-        cr.i32(16).i32(16).u32(DRM_FORMAT_ARGB8888).u32(0);
-        c.send(cr);
+        create(&c, p2, 16, 16, DRM_FORMAT_ARGB8888, 0);
         let evs = c.roundtrip();
         for id in [p, p2] {
             assert!(
@@ -4823,16 +4752,13 @@ mod linux_dmabuf {
         // create without failure answers created with a server-side wl_buffer.
         let p3 = create_params(&mut c, dmabuf);
         add(&c, p3, HostFd::DmaBuf(Arc::clone(&d)), 0, 0, 64, 0);
-        let mut cr = WireEncoder::new(p3, params::REQ_CREATE);
-        cr.i32(16).i32(16).u32(DRM_FORMAT_ARGB8888).u32(0);
-        c.send(cr);
+        create(&c, p3, 16, 16, DRM_FORMAT_ARGB8888, 0);
         let evs = c.roundtrip();
         let created = evs
             .iter()
             .find(|e| e.object_id == p3 && e.opcode == params::EVT_CREATED)
             .expect("created");
-        let mut q = VecDeque::new();
-        assert!(decode(created, &mut q).u32().unwrap() >= MIN_SERVER_OBJECT_ID);
+        assert!(decode(created, |d| d.u32().unwrap()) >= MIN_SERVER_OBJECT_ID);
 
         // The refused buffer exists but cannot be attached.
         let (surf, ..) = c.create_configured_toplevel(&g, "t", "t", None);
@@ -4984,6 +4910,10 @@ mod linux_dmabuf {
         assert!(ahb_layout_fits(64, 32, 256, 64, 32, 64));
         assert!(ahb_layout_fits(60, 30, 256, 64, 32, 64));
         assert!(!ahb_layout_fits(64, 32, 252, 64, 32, 64), "stride");
+        assert!(
+            !ahb_layout_fits(64, 32, 240, 64, 32, 60),
+            "desc_stride < width"
+        );
         assert!(!ahb_layout_fits(65, 32, 256, 64, 32, 64), "width");
         assert!(!ahb_layout_fits(64, 33, 256, 64, 32, 64), "height");
         assert!(!ahb_layout_fits(0, 32, 256, 64, 32, 64), "empty");

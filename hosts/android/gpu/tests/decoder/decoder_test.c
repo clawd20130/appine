@@ -385,6 +385,28 @@ static uint32_t linear_modifiers(VkFormat format) {
                : 0;
 }
 
+static VkResult dispatch_modifier_image(vkr_object_id id, VkFormat format, const void *modifier_chain) {
+    VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                              .pNext = modifier_chain,
+                              .imageType = VK_IMAGE_TYPE_2D,
+                              .format = format,
+                              .extent = {1080, 2400, 1},
+                              .mipLevels = 1,
+                              .arrayLayers = 1,
+                              .samples = VK_SAMPLE_COUNT_1_BIT,
+                              .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkImage temp = (VkImage)(uintptr_t)id;
+    DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &info, .pImage = &temp);
+    printf("ret=%d\n", last_ret);
+    return last_ret;
+}
+
+static void destroy_image(vkr_object_id id) {
+    printf("== vkDestroyImage id=%llu\n", (unsigned long long)id);
+    DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(id));
+}
+
 // A WSI-style swapchain image: LINEAR from a modifier list, exportable as a
 // dma-buf.
 static VkResult create_modifier_image(vkr_object_id id, VkFormat format) {
@@ -398,20 +420,7 @@ static VkResult create_modifier_image(vkr_object_id id, VkFormat format) {
         .pNext = &external,
         .drmFormatModifierCount = 1,
         .pDrmFormatModifiers = &linear};
-    VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                              .pNext = &list,
-                              .imageType = VK_IMAGE_TYPE_2D,
-                              .format = format,
-                              .extent = {1080, 2400, 1},
-                              .mipLevels = 1,
-                              .arrayLayers = 1,
-                              .samples = VK_SAMPLE_COUNT_1_BIT,
-                              .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-                              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
-    VkImage temp = (VkImage)(uintptr_t)id;
-    DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &info, .pImage = &temp);
-    printf("ret=%d\n", last_ret);
-    return last_ret;
+    return dispatch_modifier_image(id, format, &list);
 }
 
 static VkMemoryRequirements image_requirements(vkr_object_id id) {
@@ -460,20 +469,7 @@ static VkResult create_explicit_modifier_image(vkr_object_id id, VkFormat format
         .drmFormatModifier = 0,
         .drmFormatModifierPlaneCount = 1,
         .pPlaneLayouts = &plane};
-    VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                              .pNext = &explicit_info,
-                              .imageType = VK_IMAGE_TYPE_2D,
-                              .format = format,
-                              .extent = {1080, 2400, 1},
-                              .mipLevels = 1,
-                              .arrayLayers = 1,
-                              .samples = VK_SAMPLE_COUNT_1_BIT,
-                              .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-                              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
-    VkImage temp = (VkImage)(uintptr_t)id;
-    DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &info, .pImage = &temp);
-    printf("ret=%d\n", last_ret);
-    return last_ret;
+    return dispatch_modifier_image(id, format, &explicit_info);
 }
 
 // Tests dmabuf qualification on fresh contexts (reverse-route, Vulkan 1.1 with/without
@@ -545,13 +541,8 @@ static void dmabuf_qualification_scenarios(void) {
     device = saved_dev;
 }
 
-// The emulation's own scenarios, which the switch-off and base builds have
-// nothing to compare with. *id is the next free memory id.
-static void dmabuf_scenarios(vkr_object_id *id) {
-    EXPECT(has_extension("VK_EXT_external_memory_dma_buf"));
-    EXPECT(has_extension("VK_EXT_image_drm_format_modifier"));
-
-    // The Wayland WSI offers B8G8R8A8_SRGB first; R8G8B8A8_SRGB too.
+// The Wayland WSI offers B8G8R8A8_SRGB first; R8G8B8A8_SRGB too.
+static void dmabuf_srgb_scenarios(vkr_object_id *id) {
     const VkFormat srgb[] = {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB};
     const VkFormat unorm[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
     for (size_t i = 0; i < 2; i++) {
@@ -598,10 +589,12 @@ static void dmabuf_scenarios(vkr_object_id *id) {
         // Another context imports the AHB through the resource.
         EXPECT(allocate_dedicated((*id)++, lowest_type(reqs.memoryTypeBits), reqs.size, 0, res, true, image));
     }
+}
 
-    // Mappable blobs need a coherent type. The host's type 3 is visible and
-    // cached only, which android-blob.patch already shows the guest as
-    // device-local; the emulation refuses it even when visible.
+// Mappable blobs need a coherent type; cross-device blobs need a real dma-buf.
+static void dmabuf_blob_flag_scenarios(vkr_object_id *id) {
+    // The host's type 3 is visible and cached only, which android-blob.patch
+    // already shows the guest as device-local; the emulation refuses it even when visible.
     const vkr_object_id cached = (*id)++;
     if (allocate(cached, 3, 65536, DMA_BUF, 0, false)) {
         EXPECT(!export_blob(520, cached, 65536, VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE));
@@ -614,7 +607,6 @@ static void dmabuf_scenarios(vkr_object_id *id) {
     } else {
         EXPECT(!"type 3 allocation");
     }
-    // A cross-device blob needs a real dma-buf.
     const vkr_object_id cross = (*id)++;
     if (allocate(cross, 4, 65536, DMA_BUF, 0, false)) {
         EXPECT(!export_blob(521, cross, 65536,
@@ -624,10 +616,12 @@ static void dmabuf_scenarios(vkr_object_id *id) {
     } else {
         EXPECT(!"type 4 allocation");
     }
+}
 
-    // Resources from another context's AHBs: BLOBs up to their page-rounded size,
-    // and linear images at least as large as their pixel bytes (including
-    // page-rounded props.allocationSize > stride*height*bpp).
+// Resources from another context's AHBs, explicit-modifier imports, and NULL handle guards.
+static void dmabuf_android_import_scenarios(vkr_object_id *id) {
+    // BLOBs up to their page-rounded size, and linear images at least as large as their pixel
+    // bytes (including page-rounded props.allocationSize > stride*height*bpp).
     EXPECT(import_android(530, 65536, 1, AHARDWAREBUFFER_FORMAT_BLOB, 65536));
     uint32_t res_types = 0;
     uint64_t res_size = 0;
@@ -675,74 +669,77 @@ static void dmabuf_scenarios(vkr_object_id *id) {
     DISPATCH(vkGetImageDrmFormatModifierPropertiesEXT, .device = device, .image = VK_NULL_HANDLE,
              .pProperties = &null_mod);
     EXPECT(last_ret == VK_ERROR_UNKNOWN);
+}
 
-    // Non-modifier DMA_BUF image creation and device image queries are rejected before host.
-    {
-        fake_host_reset_image_calls();
-        VkExternalMemoryImageCreateInfo dmabuf_ext = {
-            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = DMA_BUF};
-        VkImageCreateInfo opt_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                                      .pNext = &dmabuf_ext,
-                                      .imageType = VK_IMAGE_TYPE_2D,
-                                      .format = VK_FORMAT_R8G8B8A8_UNORM,
-                                      .extent = {64, 64, 1},
-                                      .mipLevels = 1,
-                                      .arrayLayers = 1,
-                                      .samples = VK_SAMPLE_COUNT_1_BIT,
-                                      .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                      .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
-        VkImage opt_img = (VkImage)(uintptr_t)504;
-        DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &opt_info, .pImage = &opt_img);
-        EXPECT(last_ret == VK_ERROR_FORMAT_NOT_SUPPORTED);
+// Non-modifier DMA_BUF image creation and device image queries are rejected before host.
+static void dmabuf_non_modifier_scenarios(void) {
+    fake_host_reset_image_calls();
+    VkExternalMemoryImageCreateInfo dmabuf_ext = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = DMA_BUF};
+    VkImageCreateInfo opt_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                  .pNext = &dmabuf_ext,
+                                  .imageType = VK_IMAGE_TYPE_2D,
+                                  .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                  .extent = {64, 64, 1},
+                                  .mipLevels = 1,
+                                  .arrayLayers = 1,
+                                  .samples = VK_SAMPLE_COUNT_1_BIT,
+                                  .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                  .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkImage opt_img = (VkImage)(uintptr_t)504;
+    DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &opt_info, .pImage = &opt_img);
+    EXPECT(last_ret == VK_ERROR_FORMAT_NOT_SUPPORTED);
 
-        VkDeviceImageMemoryRequirements dev_req_info = {
-            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &opt_info};
-        VkMemoryRequirements2 dev_reqs = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
-                                          .memoryRequirements = {.size = 1234, .memoryTypeBits = 0xf}};
-        DISPATCH_VOID(vkGetDeviceImageMemoryRequirements, .device = device, .pInfo = &dev_req_info,
-                      .pMemoryRequirements = &dev_reqs);
-        EXPECT(dev_reqs.memoryRequirements.size == 0 && dev_reqs.memoryRequirements.memoryTypeBits == 0);
+    VkDeviceImageMemoryRequirements dev_req_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &opt_info};
+    VkMemoryRequirements2 dev_reqs = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+                                      .memoryRequirements = {.size = 1234, .memoryTypeBits = 0xf}};
+    DISPATCH_VOID(vkGetDeviceImageMemoryRequirements, .device = device, .pInfo = &dev_req_info,
+                  .pMemoryRequirements = &dev_reqs);
+    EXPECT(dev_reqs.memoryRequirements.size == 0 && dev_reqs.memoryRequirements.memoryTypeBits == 0);
 
-        VkImageSubresource2 sub2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2,
-                                    .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}};
-        VkDeviceImageSubresourceInfo dev_sub_info = {
-            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO,
-            .pCreateInfo = &opt_info,
-            .pSubresource = &sub2};
-        VkSubresourceLayout2 dev_layout = {.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2,
-                                           .subresourceLayout = {.rowPitch = 9999}};
-        DISPATCH_VOID(vkGetDeviceImageSubresourceLayout, .device = device, .pInfo = &dev_sub_info,
-                      .pLayout = &dev_layout);
-        EXPECT(dev_layout.subresourceLayout.rowPitch == 0);
-        EXPECT(fake_host_image_calls() == 0);
+    VkImageSubresource2 sub2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2,
+                                .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}};
+    VkDeviceImageSubresourceInfo dev_sub_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO,
+        .pCreateInfo = &opt_info,
+        .pSubresource = &sub2};
+    VkSubresourceLayout2 dev_layout = {.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2,
+                                       .subresourceLayout = {.rowPitch = 9999}};
+    DISPATCH_VOID(vkGetDeviceImageSubresourceLayout, .device = device, .pInfo = &dev_sub_info,
+                  .pLayout = &dev_layout);
+    EXPECT(dev_layout.subresourceLayout.rowPitch == 0);
+    EXPECT(fake_host_image_calls() == 0);
 
-        // Failed modifier vkGetDeviceImageSubresourceLayout zeroes output instead of returning stale plane.
-        VkSubresourceLayout plane = {.offset = 0, .rowPitch = 4352};
-        VkExternalMemoryImageCreateInfo bad_ext = {
-            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = OPAQUE_FD};
-        VkImageDrmFormatModifierExplicitCreateInfoEXT exp_mod = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-            .pNext = &bad_ext,
-            .drmFormatModifier = 0,
-            .drmFormatModifierPlaneCount = 1,
-            .pPlaneLayouts = &plane};
-        VkImageCreateInfo mod_info = opt_info;
-        mod_info.extent = (VkExtent3D){1080, 2400, 1};
-        mod_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-        mod_info.pNext = &exp_mod;
-        dev_sub_info.pCreateInfo = &mod_info;
-        dev_layout.subresourceLayout.rowPitch = 9999;
-        DISPATCH_VOID(vkGetDeviceImageSubresourceLayout, .device = device, .pInfo = &dev_sub_info,
-                      .pLayout = &dev_layout);
-        EXPECT(dev_layout.subresourceLayout.rowPitch == 0 && dev_layout.subresourceLayout.size == 0);
-    }
+    // Failed modifier vkGetDeviceImageSubresourceLayout zeroes output instead of returning stale plane.
+    VkSubresourceLayout plane = {.offset = 0, .rowPitch = 4352};
+    VkExternalMemoryImageCreateInfo bad_ext = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = OPAQUE_FD};
+    VkImageDrmFormatModifierExplicitCreateInfoEXT exp_mod = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+        .pNext = &bad_ext,
+        .drmFormatModifier = 0,
+        .drmFormatModifierPlaneCount = 1,
+        .pPlaneLayouts = &plane};
+    VkImageCreateInfo mod_info = opt_info;
+    mod_info.extent = (VkExtent3D){1080, 2400, 1};
+    mod_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    mod_info.pNext = &exp_mod;
+    dev_sub_info.pCreateInfo = &mod_info;
+    dev_layout.subresourceLayout.rowPitch = 9999;
+    DISPATCH_VOID(vkGetDeviceImageSubresourceLayout, .device = device, .pInfo = &dev_sub_info,
+                  .pLayout = &dev_layout);
+    EXPECT(dev_layout.subresourceLayout.rowPitch == 0 && dev_layout.subresourceLayout.size == 0);
+}
 
+// Failed exports (zombie memory guards, zero-handleTypes non-export, failed BLOB/import)
+// and BLOB memory-type remapping (as on Adreno 829).
+static void dmabuf_failed_export_and_remap_scenarios(vkr_object_id *id) {
     // Failed exports, sent as Mesa's Venus sends them (vn_device_memory_alloc_export):
     // without asking for a reply, then the blob, whose failure the guest's
     // vkAllocateMemory returns, then vkFreeMemory through the decoder. A phone
     // (Adreno 829) lost its context to that vkFreeMemory ("failed to look up
     // object 43 of type 8") when the memory had no object.
-    // A WSI swapchain image whose AHB the host refuses to import:
     EXPECT(create_modifier_image(502, VK_FORMAT_B8G8R8A8_UNORM) == VK_SUCCESS);
     const VkMemoryRequirements wsi = image_requirements(502);
     const vkr_object_id refused = (*id)++;
@@ -839,15 +836,24 @@ static void dmabuf_scenarios(vkr_object_id *id) {
         EXPECT(decode_free_memory(refused_type));
     }
     fake_host_blob_memory_types(0);
-    printf("== vkDestroyImage id=503\n");
-    DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(503));
-    printf("== vkDestroyImage id=502\n");
-    DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(502));
+}
 
-    for (size_t i = 0; i < 2; i++) {
-        printf("== vkDestroyImage id=%llu\n", (unsigned long long)(500 + i));
-        DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(500 + i));
-    }
+// The emulation's own scenarios, which the switch-off and base builds have
+// nothing to compare with. *id is the next free memory id.
+static void dmabuf_scenarios(vkr_object_id *id) {
+    EXPECT(has_extension("VK_EXT_external_memory_dma_buf"));
+    EXPECT(has_extension("VK_EXT_image_drm_format_modifier"));
+
+    dmabuf_srgb_scenarios(id);
+    dmabuf_blob_flag_scenarios(id);
+    dmabuf_android_import_scenarios(id);
+    dmabuf_non_modifier_scenarios();
+    dmabuf_failed_export_and_remap_scenarios(id);
+
+    destroy_image(503);
+    destroy_image(502);
+    for (size_t i = 0; i < 2; i++)
+        destroy_image(500 + i);
 
     dmabuf_qualification_scenarios();
 }

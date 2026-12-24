@@ -1,7 +1,7 @@
 //! Android Hardware Buffer mapping and private Venus worker connections.
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, mpsc};
@@ -94,8 +94,6 @@ pub extern "system" fn Java_io_github_mthli_appine_GpuService_runWorker(
 struct Service {
     vm: JavaVM,
     class: GlobalRef,
-    /// The dma-buf emulation switch every context's GPU_OPEN carries.
-    dmabuf: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -112,7 +110,7 @@ struct Channel {
 }
 
 impl Service {
-    fn connect(self: &Arc<Self>, probe: bool) -> Result<Channel, Errno> {
+    fn connect(self: &Arc<Self>, probe: bool, dmabuf: bool) -> Result<Channel, Errno> {
         let mut pair = [-1; 2];
         // SAFETY: socketpair initializes both slots on success and transfers ownership.
         if unsafe {
@@ -171,7 +169,7 @@ impl Service {
             probe: None,
         };
         let mut route = GpuRoute::default();
-        let dmabuf = i32::from(self.dmabuf);
+        let dmabuf = i32::from(dmabuf);
         match unsafe {
             appine_gpu_open(channel.fd.as_raw_fd(), i32::from(probe), dmabuf, &mut route)
         } {
@@ -219,14 +217,8 @@ struct AndroidRenderer {
     mapper: Arc<Mapper>,
     caps: Vec<u8>,
     reverse: Option<GpuRoute>,
-}
-
-/// Whether the Android system property `name` is "1".
-pub(super) fn property_is_one(name: &CStr) -> bool {
-    let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
-    // SAFETY: the name is NUL-terminated and value holds PROP_VALUE_MAX bytes.
-    let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
-    len == 1 && value[0] == b'1' as libc::c_char
+    /// Effective dma-buf emulation switch: requires the user setting and the forward AHB route.
+    dmabuf: bool,
 }
 
 /// The AHB behind a guest dma-buf's buffer, which the display imports; `None` for a buffer
@@ -241,11 +233,10 @@ pub(super) fn renderer(env: &mut JNIEnv, dmabuf: bool) -> Option<Arc<dyn Rendere
     let service = Arc::new(Service {
         vm: env.get_java_vm().ok()?,
         class: env.new_global_ref(class).ok()?,
-        dmabuf,
     });
     // The probe runs in the private renderer process. The socket deadline also
     // bounds a driver stall during probe cleanup.
-    let probe = service.connect(true).ok()?.probe;
+    let probe = service.connect(true, false).ok()?.probe;
     let (mapper_route, reverse) = match probe {
         Some(ProbeRoute::Forward(route)) => (Some(route), None),
         Some(ProbeRoute::Reverse(route)) => (Some(route), Some(route)),
@@ -262,6 +253,7 @@ pub(super) fn renderer(env: &mut JNIEnv, dmabuf: bool) -> Option<Arc<dyn Rendere
         service,
         mapper,
         caps,
+        dmabuf: dmabuf && reverse.is_none(),
         reverse,
     }))
 }
@@ -271,10 +263,10 @@ impl Renderer for AndroidRenderer {
         &self.caps
     }
     fn dmabuf(&self) -> bool {
-        self.service.dmabuf
+        self.dmabuf
     }
     fn open(&self) -> Result<Arc<dyn Context>, Errno> {
-        let channel = self.service.connect(false)?;
+        let channel = self.service.connect(false, self.dmabuf)?;
         let fd = channel.fd.try_clone().map_err(|_| Errno::EMFILE)?;
         let lock = Arc::new(Mutex::new(()));
         let exports = self

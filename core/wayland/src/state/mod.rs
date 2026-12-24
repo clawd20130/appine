@@ -733,23 +733,23 @@ impl ClientState {
         self.destroy_object(fb_id);
     }
 
-    fn emit_buffer_release(&self, token: &BufferReleaseToken) {
-        if token.client_id == self.id
-            && token.claim_release()
-            && self.objects.contains_key(&token.object_id)
-        {
+    fn emit_release_if(&self, token: &BufferReleaseToken, claimed: bool) {
+        if claimed && self.objects.contains_key(&token.object_id) {
             self.send(WireEncoder::new(token.object_id, wl_buffer::EVT_RELEASE));
+        }
+    }
+
+    fn emit_buffer_release(&self, token: &BufferReleaseToken) {
+        if token.client_id == self.id {
+            self.emit_release_if(token, token.claim_release());
         }
     }
 
     /// `wl_buffer.release` for a buffer a commit replaced, unless the host GPU still reads it:
     /// the renderer's upload ack releases that one ([`BufferReleaseToken::begin_gpu_read`]).
     fn emit_superseded_release(&self, token: &BufferReleaseToken) {
-        if token.client_id == self.id
-            && token.claim_release_unless_reading()
-            && self.objects.contains_key(&token.object_id)
-        {
-            self.send(WireEncoder::new(token.object_id, wl_buffer::EVT_RELEASE));
+        if token.client_id == self.id {
+            self.emit_release_if(token, token.claim_release_unless_reading());
         }
     }
 
@@ -952,6 +952,11 @@ impl CompositorState {
         let Some(client) = self.clients.remove(&client_id) else {
             return effects;
         };
+        for surf in client.surfaces.values() {
+            if let Some(buf) = &surf.committed.buffer {
+                let _ = buf.release_token().claim_release_unless_reading();
+            }
+        }
         if !client.failed {
             client.transport.close_from_server(false);
         }

@@ -50,7 +50,7 @@ unsafe impl Mapping for Memory {
 }
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: mapped by appine_hal::map_anonymous in `Memory::new`.
+        // SAFETY: mapped by appine_hal::map_anonymous in `FakeContext::create`.
         unsafe { appine_hal::unmap(self.base, self.len) };
     }
 }

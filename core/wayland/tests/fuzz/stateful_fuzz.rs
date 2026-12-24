@@ -18,7 +18,7 @@ use appine_wayland::dmabuf::DRM_FORMAT_XRGB8888;
 use appine_wayland::protocol::{
     DMABUF_GLOBAL, GLOBALS, MAX_CLIENT_OBJECT_ID, WL_DISPLAY_ID, wl_compositor, wl_data_device,
     wl_data_device_manager, wl_data_source, wl_display, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface, xdg_surface, xdg_wm_base, zwp_text_input_manager_v3,
+    wl_surface, xdg_surface, xdg_wm_base, zwp_linux_buffer_params_v1, zwp_text_input_manager_v3,
 };
 use appine_wayland::wire::{HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
 use appine_wayland::{Compositor, DmabufPlatform, OutputConfig, PresentTime, ShmError};
@@ -78,7 +78,8 @@ pub(crate) struct Objects {
     pub constraints: Vec<(u32, bool)>,
     pub relative_pointer_mgrs: Vec<u32>,
     pub relative_pointers: Vec<u32>,
-    pub dmabufs: Vec<u32>,
+    /// `(object, version)` for `zwp_linux_dmabuf_v1`.
+    pub dmabufs: Vec<(u32, u32)>,
     pub dmabuf_params: Vec<u32>,
     pub dmabuf_feedbacks: Vec<u32>,
 }
@@ -247,13 +248,11 @@ impl FuzzClient {
             self.send_enc_clean(wl_msg!(reg, wl_registry::REQ_BIND; u32(g.name as u32), string(g.interface), u32(ver), u32(id)));
             self.obj.record_global(g.interface, id, usize::MAX);
         }
-        let mut dmabuf_ver = 0;
         if self.dmabuf {
             let ver = 1 + (rng.next_u32() % DMABUF_GLOBAL.version);
             let id = self.alloc_id(rng);
             self.send_enc_clean(wl_msg!(reg, wl_registry::REQ_BIND; u32(DMABUF_GLOBAL.name as u32), string(DMABUF_GLOBAL.interface), u32(ver), u32(id)));
-            self.obj.dmabufs.push(id);
-            dmabuf_ver = ver;
+            self.obj.dmabufs.push((id, ver));
         }
 
         if let (Some(&comp_id), Some(&shm_id), Some(&wm_id)) = (
@@ -278,7 +277,7 @@ impl FuzzClient {
             let mut buf_id = self.alloc_id(rng);
             self.send_enc_clean(wl_msg!(pool_id, wl_shm_pool::REQ_CREATE_BUFFER; u32(buf_id), i32(0), i32(w), i32(h), i32(w * 4), u32(wl_shm::FORMAT_ARGB8888)));
             self.obj.buffers.push(buf_id);
-            if let Some(&dmabuf) = self.obj.dmabufs.first()
+            if let Some(&(dmabuf, dmabuf_ver)) = self.obj.dmabufs.first()
                 && dmabuf_ver
                     >= appine_wayland::protocol::zwp_linux_dmabuf_v1::CREATE_IMMED_SINCE_VERSION
                 && let Some(id) =
@@ -403,6 +402,15 @@ impl FuzzClient {
                 && !self.obj.data_offers.contains(&offer_id)
             {
                 self.obj.data_offers.push(offer_id);
+            }
+        } else if opcode == zwp_linux_buffer_params_v1::EVT_CREATED
+            && self.obj.dmabuf_params.contains(&oid)
+        {
+            if let Ok(buf_id) = dec.u32()
+                && self.obj.buffers.len() < 16
+                && !self.obj.buffers.contains(&buf_id)
+            {
+                self.obj.buffers.push(buf_id);
             }
         } else if opcode == wl_data_source::EVT_SEND
             && self.obj.data_sources.contains(&oid)
