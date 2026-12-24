@@ -767,6 +767,10 @@ void dbt_flush_locked(struct appine_dbt *d)
     if (nf > d->arena_fault_high)
         d->arena_fault_high = nf;
     atomic_store_explicit(&d->arena_fault_count, 0, memory_order_relaxed);
+    size_t nfx = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+    if (nfx > d->arena_fast_fixup_high)
+        d->arena_fast_fixup_high = nfx;
+    atomic_store_explicit(&d->arena_fast_fixup_count, 0, memory_order_relaxed);
     __atomic_store_n(&d->bg_prewarm_words, 0, __ATOMIC_RELAXED);
     dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);

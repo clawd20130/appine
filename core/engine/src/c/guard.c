@@ -249,12 +249,40 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
         return APPINE_ARENA_RECOVER_NONE;
 
     const ucontext_t *u = (const ucontext_t *)uc;
-    uint32_t skip = a->stolen_mask | (uint32_t)e->borrow_mask;
-    for (unsigned r = 0; r < 31; r++) {
-        if (!((skip >> r) & 1u))
-            cpu->x[r] = u->uc_mcontext.regs[r];
+    if (UNLIKELY(e->flags & ARENA_FAULT_FAST_LOOP)) {
+        size_t nfx = a->fast_fixup_count
+                         ? atomic_load_explicit(a->fast_fixup_count, memory_order_acquire)
+                         : 0;
+        if (!a->fast_fixups || (size_t)e->borrow_mask >= nfx)
+            return APPINE_ARENA_RECOVER_NONE;
+        const struct appine_arena_fast_fixup *fx = &a->fast_fixups[e->borrow_mask];
+        uint32_t skip = a->stolen_mask | fx->borrow_mask;
+        for (unsigned r = 0; r < 31; r++) {
+            if (!((skip >> r) & 1u))
+                cpu->x[r] = u->uc_mcontext.regs[r];
+        }
+        cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
+        for (unsigned k = 0; k < fx->npin && k < ARENA_FAST_FIXUP_MAX_PINS; k++) {
+            unsigned gr = fx->pin_reg[k];
+            unsigned hr = fx->pin_host[k];
+            if (gr < 31 && hr < 31)
+                cpu->x[gr] = u->uc_mcontext.regs[hr];
+        }
+        uint32_t sh = fx->shifted_mask;
+        for (uint32_t bits = sh & UINT32_C(0x7fffffff); bits; bits &= bits - 1) {
+            unsigned r = (unsigned)__builtin_ctz(bits);
+            cpu->x[r] -= a->arena_base;
+        }
+        if (sh & UINT32_C(0x80000000))
+            cpu->sp -= a->arena_base;
+    } else {
+        uint32_t skip = a->stolen_mask | (uint32_t)e->borrow_mask;
+        for (unsigned r = 0; r < 31; r++) {
+            if (!((skip >> r) & 1u))
+                cpu->x[r] = u->uc_mcontext.regs[r];
+        }
+        cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
     }
-    cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
     cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
     if (cpu->dbt_fp_loaded)
         save_ucontext_fpsimd(cpu, u);

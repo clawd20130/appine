@@ -1888,6 +1888,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->sp_aligned = false;
     x->sp_arena_ok = false;
     x->nfaults = 0;
+    x->nfast_fixups = 0;
     x->konst = 0;
     x->affine_valid = 0;
     x->active_groups = 0;

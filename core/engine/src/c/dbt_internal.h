@@ -547,6 +547,11 @@ _Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 
 #define ARENA_FAULT_MAX (UINT32_C(1) << 21)
 #define ARENA_FAULT_BYTES ((size_t)ARENA_FAULT_MAX * sizeof(struct appine_arena_fault_entry))
 #define MAX_BLOCK_FAULTS 1024u
+/* Direct Arena fast-loop fixup table: 64K entries = 1.5 MiB virtual (0 B until touched). */
+#define ARENA_FAST_FIXUP_MAX (UINT32_C(1) << 16)
+#define ARENA_FAST_FIXUP_BYTES                                                                     \
+    ((size_t)ARENA_FAST_FIXUP_MAX * sizeof(struct appine_arena_fast_fixup))
+#define MAX_BLOCK_FAST_FIXUPS 64u
 
 struct xlate_fault {
     uint16_t word_off;
@@ -603,6 +608,9 @@ struct appine_dbt {
     struct appine_arena_fault_entry *arena_faults;
     _Atomic size_t arena_fault_count;
     size_t arena_fault_high; /* high-water mark for page reclaim on !keep */
+    struct appine_arena_fast_fixup *arena_fast_fixups;
+    _Atomic size_t arena_fast_fixup_count;
+    size_t arena_fast_fixup_high;
     uint32_t *cache;    /* address for execution; every code pointer points here */
     intptr_t rw_delta;  /* writable alias minus execution address; 0 when mapped directly as RWX */
     struct written *written; /* pages written in the writable alias (note_written); NULL for RWX */
@@ -1484,6 +1492,8 @@ struct xlate {
     /* Direct Arena faulting-instruction records for this block (copied to prep -> d->arena_faults). */
     struct xlate_fault faults[MAX_BLOCK_FAULTS];
     unsigned nfaults;
+    struct appine_arena_fast_fixup fast_fixups[MAX_BLOCK_FAST_FIXUPS];
+    unsigned nfast_fixups;
     /* General registers in this block whose values are known at translation time (set by
      * ADR/ADRP, plus immediates added to them); bit r stands for Xr, and the values are in kval
      * (konst_update) */
@@ -1625,6 +1635,37 @@ static inline void dbt_record_arena_fault(struct xlate *x, uint64_t guest_pc, bo
         .word_off = (uint16_t)x->n,
         .borrow_mask = borrow_mask,
         .flags = (uint8_t)(is_write ? ARENA_FAULT_WRITE : 0u),
+        .guest_pc = guest_pc,
+    };
+}
+
+/* Deduplicate and append a fast-loop register-unshifting fixup descriptor for this block. */
+static inline int dbt_add_arena_fast_fixup(struct xlate *x,
+                                           const struct appine_arena_fast_fixup *fx)
+{
+    for (unsigned i = 0; i < x->nfast_fixups; i++) {
+        if (memcmp(&x->fast_fixups[i], fx, sizeof(*fx)) == 0)
+            return (int)i;
+    }
+    if (x->nfast_fixups >= MAX_BLOCK_FAST_FIXUPS)
+        return -1;
+    unsigned idx = x->nfast_fixups++;
+    x->fast_fixups[idx] = *fx;
+    return (int)idx;
+}
+
+/* Record a faulting native memory instruction inside a Direct Arena fast_loop body. */
+static inline void dbt_record_arena_fault_fast(struct xlate *x, uint64_t guest_pc, bool is_write,
+                                               uint16_t local_fixup_idx)
+{
+    if (!x->d->direct_arena_base)
+        return;
+    if (x->nfaults >= MAX_BLOCK_FAULTS)
+        appine_guard_fail();
+    x->faults[x->nfaults++] = (struct xlate_fault){
+        .word_off = (uint16_t)x->n,
+        .borrow_mask = local_fixup_idx,
+        .flags = (uint8_t)((is_write ? ARENA_FAULT_WRITE : 0u) | ARENA_FAULT_FAST_LOOP),
         .guest_pc = guest_pc,
     };
 }
@@ -2939,6 +2980,8 @@ struct prep {
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
     struct xlate_fault faults[MAX_BLOCK_FAULTS];
     unsigned nfaults;
+    struct appine_arena_fast_fixup fast_fixups[MAX_BLOCK_FAST_FIXUPS];
+    unsigned nfast_fixups;
 };
 
 static inline void dbt_prep_ro_reset(struct prep *p)
@@ -2953,6 +2996,9 @@ static inline void dbt_prep_copy_faults(struct prep *p, const struct xlate *x)
     if (x->nfaults)
         memcpy(p->faults, x->faults, x->nfaults * sizeof(x->faults[0]));
     p->nfaults = x->nfaults;
+    if (x->nfast_fixups)
+        memcpy(p->fast_fixups, x->fast_fixups, x->nfast_fixups * sizeof(x->fast_fixups[0]));
+    p->nfast_fixups = x->nfast_fixups;
 }
 
 /* Append Direct Arena fault-recovery entries for `p` placed at `code` under `d->lock`.
@@ -2962,6 +3008,16 @@ static inline void dbt_append_arena_faults_locked(struct appine_dbt *d, const ui
 {
     if (!d->direct_arena_base || !p->nfaults)
         return;
+    size_t fx_base = 0;
+    if (p->nfast_fixups) {
+        fx_base = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+        if (fx_base + p->nfast_fixups > ARENA_FAST_FIXUP_MAX)
+            appine_guard_fail();
+        memcpy(&d->arena_fast_fixups[fx_base], p->fast_fixups,
+               p->nfast_fixups * sizeof(p->fast_fixups[0]));
+        atomic_store_explicit(&d->arena_fast_fixup_count, fx_base + p->nfast_fixups,
+                              memory_order_release);
+    }
     size_t out = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
     if (out + p->nfaults > ARENA_FAULT_MAX)
         appine_guard_fail();
@@ -2969,9 +3025,12 @@ static inline void dbt_append_arena_faults_locked(struct appine_dbt *d, const ui
     if (out > 0 && base_off + p->faults[0].word_off <= d->arena_faults[out - 1].host_word_off)
         appine_guard_fail();
     for (unsigned j = 0; j < p->nfaults; j++) {
+        uint16_t bm = p->faults[j].borrow_mask;
+        if (p->faults[j].flags & ARENA_FAULT_FAST_LOOP)
+            bm = (uint16_t)(fx_base + bm);
         d->arena_faults[out++] = (struct appine_arena_fault_entry){
             .host_word_off = base_off + p->faults[j].word_off,
-            .borrow_mask = p->faults[j].borrow_mask,
+            .borrow_mask = bm,
             .flags = p->faults[j].flags,
             .pad = 0,
             .guest_pc = p->faults[j].guest_pc,
