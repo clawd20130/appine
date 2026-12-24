@@ -425,9 +425,9 @@ class TerminalService : Service() {
         fun onNotice() {}
 
         /**
-         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, or graphical
-         * display setting changed in Settings. All sessions have ended; the kernel shuts down and
-         * starts again (followed by [onMachineReady]).
+         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, GPU dma-buf,
+         * or graphical display setting changed in Settings. All sessions have ended; the kernel
+         * shuts down and starts again (followed by [onMachineReady]).
          */
         fun onRestarting() {}
 
@@ -1008,7 +1008,13 @@ class TerminalService : Service() {
     }
 
     /** Owns the new handle and browser endpoint until both can be handed to the main thread. */
-    private fun startKernel(tier: Int, gpu: Boolean, gui: Boolean, importing: Boolean): StartedKernel {
+    private fun startKernel(
+        tier: Int,
+        gpu: Boolean,
+        gui: Boolean,
+        gpuDmabuf: Boolean,
+        importing: Boolean,
+    ): StartedKernel {
         val store = Rootfs.store(this).path
         val distro = Rootfs.installed(this) ?: Rootfs.Distro.ALPINE
         var openRcDone = false
@@ -1041,7 +1047,9 @@ class TerminalService : Service() {
         var handle = 0L
         try {
             // Exclude DocumentsProvider opens while the kernel opens the store.
-            handle = Rootfs.access.write { Native.start(store, tier, gpu, gui) }
+            handle = Rootfs.access.write {
+                Native.start(store, tier, gpu = gpu, gui = gui, dmabuf = gpuDmabuf)
+            }
             val gpuAvailable = gpu && Native.hasGpu(handle)
             val guiAvailable = gui && Native.hasGui(handle)
             var setupError: String? = null
@@ -1071,6 +1079,7 @@ class TerminalService : Service() {
         if (distro != null) preparing(getString(R.string.preparing, distro.label))
         val tier = tier
         val gpu = gpu
+        val gpuDmabuf = gpu && gpuDmabuf
         val gui = gui
         thread(name = "appine-start") {
             val result = runCatching {
@@ -1080,7 +1089,7 @@ class TerminalService : Service() {
                         main.post { if (!lifecycle.destroyed) preparing(text) }
                     })
                 }
-                startKernel(tier, gpu, gui, importing = distro != null)
+                startKernel(tier, gpu = gpu, gui = gui, gpuDmabuf = gpuDmabuf, importing = distro != null)
             }
             main.post {
                 lifecycle.completeStart(
@@ -1723,6 +1732,18 @@ class TerminalService : Service() {
         if (on == gpu) return
         Settings.setGpu(this, on)
         restart()
+    }
+
+    val gpuDmabuf: Boolean get() = Settings.gpuDmabuf(this)
+
+    /**
+     * The experimental GPU dma-buf toggle was changed in Settings: record it, and restart the
+     * kernel when Vulkan GPU is enabled.
+     */
+    fun setGpuDmabuf(on: Boolean) {
+        if (on == gpuDmabuf) return
+        Settings.setGpuDmabuf(this, on)
+        if (gpu) restart() else settingsChanged()
     }
 
     val gui: Boolean get() = Settings.gui(this)

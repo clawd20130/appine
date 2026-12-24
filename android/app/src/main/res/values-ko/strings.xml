@@ -275,6 +275,11 @@
     <string name="gpu_enable_message">모든 세션이 종료되고 실험적 Vulkan GPU를 켜고 시스템이 다시 시작됩니다. 기기에 따라 지원 여부가 다르며 오류가 발생할 수 있습니다.</string>
     <string name="gpu_disable_message">모든 세션이 종료되고 Vulkan GPU를 끄고 시스템이 다시 시작됩니다.</string>
 
+    <string name="gpu_dmabuf_summary">실험적 기능이며 GPU 버퍼를 직접 공유해 표시 성능을 높입니다</string>
+    <string name="gpu_dmabuf_requires_gpu">Vulkan GPU를 먼저 켜야 합니다</string>
+    <string name="gpu_dmabuf_enable_message">모든 세션이 종료되고 실험적 GPU dma-buf를 켜고 시스템이 다시 시작됩니다. 기기에 따라 지원 여부가 다르며 화면 오류가 발생할 수 있습니다.</string>
+    <string name="gpu_dmabuf_disable_message">모든 세션이 종료되고 GPU dma-buf를 끄고 시스템이 다시 시작됩니다.</string>
+
     <string name="settings_gui">그래픽 디스플레이</string>
     <string name="gui_summary">실험적 기능이며 Wayland 앱을 실행합니다</string>
     <string name="gui_enable_message">모든 세션이 종료되고 실험적 Wayland 그래픽 디스플레이를 켜고 시스템이 다시 시작됩니다.</string>

@@ -1111,6 +1111,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     tier: jint,
     gpu: jboolean,
     gui: jboolean,
+    dmabuf: jboolean,
 ) -> jlong {
     guarded!("Native.start", throws env, 0, {
         let Some(store) = string(&mut env, &store) else {
@@ -1129,17 +1130,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             // Guest crashes are reported in the kernel log, which the app's bug reports carry
             exception_trace: true,
         };
+        // Fixed per machine start: every GPU context sees the same switch.
+        let dmabuf = gpu != 0 && dmabuf != 0;
         let renderer = if gpu != 0 {
-            gpu::renderer(&mut env)
+            gpu::renderer(&mut env, dmabuf)
         } else {
             None
         };
         let has_gpu = renderer.is_some();
+        let dmabuf_active = renderer.as_ref().is_some_and(|r| r.dmabuf());
         let audio = Some(
             audio::AndroidAudioBackend::new(&mut env) as Arc<dyn appine_kernel::audio::AudioBackend>,
         );
         let display_host = if gui != 0 {
-            Some(display::AndroidDisplay::new(&env))
+            // The compositor offers guest dma-bufs only where the kernel can make them.
+            Some(display::AndroidDisplay::new(&env, dmabuf_active))
         } else {
             None
         };

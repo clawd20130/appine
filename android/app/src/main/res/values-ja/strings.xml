@@ -275,6 +275,11 @@
     <string name="gpu_enable_message">すべてのセッションが終了し、実験的な Vulkan GPU を有効にしてシステムが再起動します。対応状況は端末によって異なり、エラーが発生する場合があります。</string>
     <string name="gpu_disable_message">すべてのセッションが終了し、Vulkan GPU を無効にしてシステムが再起動します。</string>
 
+    <string name="gpu_dmabuf_summary">実験的機能です。GPU バッファを直接共有して表示を高速化します</string>
+    <string name="gpu_dmabuf_requires_gpu">Vulkan GPU を有効にする必要があります</string>
+    <string name="gpu_dmabuf_enable_message">すべてのセッションが終了し、実験的な GPU dma-buf を有効にしてシステムが再起動します。対応状況は端末によって異なり、表示エラーが発生する場合があります。</string>
+    <string name="gpu_dmabuf_disable_message">すべてのセッションが終了し、GPU dma-buf を無効にしてシステムが再起動します。</string>
+
     <string name="settings_gui">グラフィカル表示</string>
     <string name="gui_summary">実験的機能です。Wayland アプリを実行します</string>
     <string name="gui_enable_message">すべてのセッションが終了し、実験的な Wayland グラフィカル表示を有効にしてシステムが再起動します。</string>

@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/service.md` for the paired decision history (still holds pre-split decisions on notifications, fault reports, and diagnostics moved to `android/reports`).
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 2 external-verification residuals)
+>
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: added `gpu_dmabuf` setting and `setGpuDmabuf`, passed to `Native.start` as `gpu && gpuDmabuf`)
 
 ## Responsibilities
 
@@ -25,7 +27,7 @@ Root: `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`, `Settings.kt`
 | `BackgroundImageTrim`, `PeriodicSaveGate` | LRU queue (`MAX_RETAINED = 2`, `DELAY_MS = 60s`) of left started tabs + trimmed set; minute save deferral (`DEFER_MS = 5s`, max `30s`, while visible tab output `< 1s`). |
 | `BrowserBridge` | Per-kernel `127.0.0.1` `ServerSocket` (backlog 4, UUID token, `/etc/appine/browser`, 8192 B URL cap) serving one client at a time on `appine-browser`. |
 | `LanAddresses` | `ConnectivityManager` non-VPN Wi-Fi/Ethernet sequence (`lanAddresses`, `isUsableLanAddress`, `firstUsableLanIp`): active network first, IPv4 before IPv6, zone stripped. |
-| `Settings`, `Tabs` | Private `"settings"` `SharedPreferences` facade (18 keys) and `files/tabs/` recovery store (`Tab`, `Saved`, `Killed`). |
+| `Settings`, `Tabs` | Private `"settings"` `SharedPreferences` facade (19 keys) and `files/tabs/` recovery store (`Tab`, `Saved`, `Killed`). |
 
 The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, and store reset; start, boot, download, backup, and browser I/O use dedicated threads.
 
@@ -40,7 +42,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 | Preference | Default and service behavior |
 | --- | --- |
-| `tier`, `gpu`, `gui` | Tier 1, GPU off, GUI off. `setTier`/`setGpu`/`setGui` persist changes and `restart()` a live kernel; `gpuAvailable`/`guiAvailable` reflect startup probes and clear on detach/destroy. |
+| `tier`, `gpu`, `gpu_dmabuf`, `gui` | Tier 1, GPU off, GPU dma-buf off, GUI off. `setTier`/`setGpu`/`setGpuDmabuf`/`setGui` persist changes and `restart()` a live kernel (`setGpuDmabuf` notifies without restart when `gpu` is off); `gpuAvailable`/`guiAvailable` reflect startup probes and clear on detach/destroy. |
 | `login` | `auto` (or `root`/named). `setLogin` updates new tabs, refreshes Files roots, notifies listeners; `clearLogin` clears on replace/import. |
 | `run_policy`, `idle_policy`, `keep_awake` | `sleep`/`busy`/`always` (absent falls back to legacy `keep_awake`: `true -> ALWAYS`, else `SLEEP`). Policy writes clear `keep_awake`; non-`ALWAYS` updates `idle_policy`. |
 | `privacy_mode`, `file_access` | Both off (legacy `system_documents` ignored). Enabling privacy clears `file_access`; `setFileAccess(true)` no-ops while privacy is on. Toggling `file_access` (or `privacyChanged`) revokes grants, clears `Native.setTrackChangedDirs(m, false)` on disable, refreshes roots, and notifies listeners. |
@@ -56,7 +58,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 ### Private startup, publication, and recovery
 
-- `start` sets `starting`, updates wake lock, and runs on `appine-start`. If `distro != null`, `Rootfs.prepare` imports with `Rootfs::probeMirrors`. `startKernel` calls `prepareStartBridge` (`BrowserBridge` + `Rootfs.prepareStart(gpu, gui, browserConfig, importing)`), enters `Rootfs.access.write` for `Native.start(store, tier, gpu, gui)`, computes `gpuAvailable`/`guiAvailable`, and runs `Rootfs.ensureOpenRc` on Alpine unless `prep.openRcDone` is true. Existing-store config/OpenRC `IOException` degrades to `Diagnostics.record` / `setupError`; fresh-import errors abort and close the bridge / stop handle.
+- `start` sets `starting`, updates wake lock, and runs on `appine-start`. If `distro != null`, `Rootfs.prepare` imports with `Rootfs::probeMirrors`. `startKernel` calls `prepareStartBridge` (`BrowserBridge` + `Rootfs.prepareStart(gpu, gui, browserConfig, importing)`), enters `Rootfs.access.write` for `Native.start(store, tier, gpu, gui, gpuDmabuf)`, computes `gpuAvailable`/`guiAvailable`, and runs `Rootfs.ensureOpenRc` on Alpine unless `prep.openRcDone` is true. Existing-store config/OpenRC `IOException` degrades to `Diagnostics.record` / `setupError`; fresh-import errors abort and close the bridge / stop handle.
 - On main, `completeStart` handles `destroyed` (updates lock, closes bridge, `appine-stop` shutdown), `exiting` (closes bridge, `finishExit`), else dispatches `started` or `startFailed`.
 - `started` installs `browserBridge`, `consoleTracker`, `loginRules`, `autoRoots`, `machine`, `gpuAvailable`, `guiAvailable`, resets display fields, sets `Native.displaySetListener` if `guiAvailable`, sets `booting`, resets `guestActivity`, clears `progress`, calls `Documents.rootsChanged`. A `pendingReplace` triggers `replace` immediately **before** notices/restore/boot; otherwise main updates lock, calls `tell(setupError)`, `Tabs.markRunning`, `restoreTabs`, arms `periodicSave`, spawns `appine-boot` (`Rootfs.boot` unless `kernel.booted`, then `failedServices` -> clears `booting`, resets activity, posts boot failures), registers default-network callback, posts `poll`, refreshes id 1, and fires `onMachineReady(null)`.
 - `startFailed` falls back to Alpine (deleting failed distro tarball/`.part` via `Rootfs.deleteTarball`) when `distro != null && distro != ALPINE && !Rootfs.isReady`; else consumes `pendingReplace`, or records `startError`, fires `onMachineReady(error)`, and checks `stopIfFailed` (`machine == 0L && startError != null && switching == null && backup == null && listeners.isEmpty() && !starting && !transitioning && !exiting`).

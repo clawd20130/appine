@@ -1,0 +1,1164 @@
+--- a/vkr_buffer.c
++++ b/vkr_buffer.c
+@@ -6,7 +6,9 @@
+ #include "vkr_buffer.h"
+ 
+ #include "vkr_buffer_gen.h"
++#include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
++#include "dmabuf.h"
+ 
+ static void
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+@@ -37,6 +39,10 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context
+     * vkr_physical_device_init_memory_properties as well.
+     */
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev->physical_device->appine_dmabuf)
++      appine_dmabuf_rewrite_buffer((VkBufferCreateInfo *)args->pCreateInfo);
++
+    VkBufferCreateInfo info = *args->pCreateInfo;
+    VkExternalMemoryBufferCreateInfo external = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+@@ -88,6 +94,12 @@ vkr_dispatch_vkBindBufferMemory(UNUSED struct vn_dispa
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const VkResult err = vkr_device_memory_appine_error(args->memory);
++   if (err != VK_SUCCESS) {
++      args->ret = err;
++      return;
++   }
++
+    vn_replace_vkBindBufferMemory_args_handle(args);
+    args->ret =
+       vk->BindBufferMemory(args->device, args->buffer, args->memory, args->memoryOffset);
+@@ -100,6 +112,14 @@ vkr_dispatch_vkBindBufferMemory2(UNUSED struct vn_disp
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
++      const VkResult err = vkr_device_memory_appine_error(args->pBindInfos[i].memory);
++      if (err != VK_SUCCESS) {
++         args->ret = err;
++         return;
++      }
++   }
++
+    vn_replace_vkBindBufferMemory2_args_handle(args);
+    args->ret = vk->BindBufferMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+ }
+@@ -149,6 +169,8 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->appine_dmabuf)
++      appine_dmabuf_rewrite_buffer((VkBufferCreateInfo *)args->pInfo->pCreateInfo);
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
+--- a/vkr_context.c
++++ b/vkr_context.c
+@@ -33,6 +33,7 @@
+ #include "vkr_render_pass.h"
+ #include "vkr_ring.h"
+ #include "vkr_transport.h"
++#include "dmabuf_ahb.h"
+ 
+ void
+ vkr_context_add_instance(struct vkr_context *ctx,
+@@ -187,6 +188,7 @@ vkr_context_free_resource(struct hash_entry *entry)
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
++   appine_ahb_release(res->appine_ahb);
+    if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
+       munmap(res->u.data, res->size);
+    else if (res->u.fd >= 0)
+@@ -224,7 +226,8 @@ vkr_context_import_resource_internal(struct vkr_contex
+                                      uint64_t blob_size,
+                                      enum virgl_resource_fd_type fd_type,
+                                      int fd,
+-                                     void *mmap_ptr)
++                                     void *mmap_ptr,
++                                     struct AHardwareBuffer *ahb)
+ {
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+@@ -235,6 +238,7 @@ vkr_context_import_resource_internal(struct vkr_contex
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   res->appine_ahb = ahb;
+ 
+    /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+    assert(fd < 0 || !mmap_ptr);
+@@ -264,7 +268,7 @@ vkr_context_import_resource_from_shm(struct vkr_contex
+       return false;
+ 
+    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
+-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
++                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr, NULL)) {
+       munmap(mmap_ptr, blob_size);
+       return false;
+    }
+@@ -291,7 +295,7 @@ vkr_context_create_resource_from_shm(struct vkr_contex
+    }
+ 
+    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
+-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
++                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr, NULL)) {
+       munmap(mmap_ptr, blob_size);
+       close(fd);
+       return false;
+@@ -338,8 +342,15 @@ vkr_context_create_resource_from_device_memory(struct 
+       }
+    }
+ 
++   /* The blob's socket carries one reference to the machine process. This
++    * one serves VkImportMemoryResourceInfoMESA and the properties query.
++    */
++   if (mem->appine_ahb)
++      appine_ahb_acquire(mem->appine_ahb);
++
+    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+-                                             NULL)) {
++                                             NULL, mem->appine_ahb)) {
++      appine_ahb_release(mem->appine_ahb);
+       if (res_fd >= 0)
+          close(res_fd);
+       if (blob.u.fd >= 0)
+@@ -381,7 +392,36 @@ vkr_context_import_resource(struct vkr_context *ctx,
+    if (fd_type == VIRGL_RESOURCE_FD_SHM)
+       return vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
+ 
+-   return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
++   return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL, NULL);
++}
++
++bool
++vkr_context_import_android_resource(struct vkr_context *ctx,
++                                    uint32_t res_id,
++                                    struct AHardwareBuffer *buffer,
++                                    uint64_t size)
++{
++   /* Only the AHB kinds the emulation makes: BLOBs up to their page-rounded
++    * byte length, and linear images at least as large as their pixel bytes
++    * (appine_dmabuf_import checks the upper bound against props.allocationSize).
++    */
++   if (!buffer)
++      return false;
++   struct appine_ahb_desc desc;
++   uint64_t ahb_size;
++   appine_ahb_describe(buffer, &desc);
++   const bool ok_size =
++      appine_dmabuf_ahb_size(&desc, &ahb_size) &&
++      (desc.format == APPINE_AHB_BLOB
++          ? size && size <= align64(ahb_size, APPINE_DMABUF_PAGE)
++          : size >= ahb_size);
++   if (!ok_size || vkr_context_get_resource(ctx, res_id) ||
++       !vkr_context_import_resource_internal(ctx, res_id, size, VIRGL_RESOURCE_FD_OPAQUE, -1,
++                                             NULL, buffer)) {
++      appine_ahb_release(buffer);
++      return false;
++   }
++   return true;
+ }
+ 
+ void
+--- a/vkr_context.h
++++ b/vkr_context.h
+@@ -15,6 +15,8 @@
+ 
+ #include "vkr_cs.h"
+ 
++struct AHardwareBuffer;
++
+ /*
+  * When vkr_context_create_resource or vkr_context_import_resource is called, a
+  * vkr_resource is created, and is valid until vkr_context_destroy_resource.
+@@ -31,6 +33,9 @@ struct vkr_resource {
+       uint8_t *data;
+    } u;
+ 
++   /* Appine's dma-buf emulation: the AHB behind an exported or imported blob. */
++   struct AHardwareBuffer *appine_ahb;
++
+    size_t size;
+ };
+ 
+@@ -46,6 +51,10 @@ struct vkr_context {
+ struct vkr_context {
+    uint32_t ctx_id;
+    struct appine_allocator *appine_allocator;
++   /* Appine's dma-buf emulation switch (dmabuf.h) as GPU_OPEN carried it, on
++    * only when 1. Fixed once at machine start from the app setting.
++    */
++   uint32_t appine_dmabuf;
+    vkr_renderer_retire_fence_callback_type retire_fence;
+ 
+    char *debug_name;
+@@ -142,6 +151,18 @@ vkr_context_import_resource(struct vkr_context *ctx,
+                             int fd,
+                             uint64_t size);
+ 
++/* Adds a resource for a guest dma-buf of another context: a BLOB AHB covering
++ * size (rounded up to pages) or a linear image AHB whose pixel bytes are at
++ * most size (appine_dmabuf_import validates the upper bound against
++ * props.allocationSize). The resource records size. It takes the caller's
++ * reference to buffer, also on failure.
++ */
++bool
++vkr_context_import_android_resource(struct vkr_context *ctx,
++                                    uint32_t res_id,
++                                    struct AHardwareBuffer *buffer,
++                                    uint64_t size);
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+ 
+--- a/vkr_device.c
++++ b/vkr_device.c
+@@ -11,8 +11,10 @@
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_image.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue.h"
++#include "dmabuf.h"
+ 
+ static VkResult
+ vkr_device_create_queues(struct vkr_context *ctx,
+@@ -134,6 +136,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
++   ext_count += physical_dev->appine_image_format_list;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -151,6 +154,16 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context
+          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
++      if (physical_dev->appine_image_format_list) {
++         bool has_format_list = false;
++         for (uint32_t i = 0; i < ext_count; i++)
++            has_format_list |= !strcmp(exts[i], "VK_KHR_image_format_list");
++         if (!has_format_list)
++            exts[ext_count++] = "VK_KHR_image_format_list";
++      }
++      /* The guest enables the emulated extensions; the host has neither. */
++      if (physical_dev->appine_dmabuf)
++         ext_count = appine_dmabuf_filter_extensions(exts, ext_count);
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+@@ -220,7 +233,8 @@ vkr_device_object_destroy(struct vkr_context *ctx,
+          vk->DestroyFence(device, obj->handle.fence, NULL);
+          break;
+       case VK_OBJECT_TYPE_DEVICE_MEMORY:
+-         vk->FreeMemory(device, obj->handle.device_memory, NULL);
++         if (((struct vkr_device_memory *)obj)->appine_error == VK_SUCCESS)
++            vk->FreeMemory(device, obj->handle.device_memory, NULL);
+          break;
+       case VK_OBJECT_TYPE_BUFFER:
+          vk->DestroyBuffer(device, obj->handle.buffer, NULL);
+@@ -295,6 +309,9 @@ vkr_device_object_destroy(struct vkr_context *ctx,
+    case VK_OBJECT_TYPE_DEVICE_MEMORY:
+       vkr_device_memory_release((struct vkr_device_memory *)obj);
+       break;
++   case VK_OBJECT_TYPE_IMAGE:
++      vkr_image_release((struct vkr_image *)obj);
++      break;
+    case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
+       /* Destroying VkDescriptorPool frees all VkDescriptorSet allocated inside. */
+       vkr_descriptor_pool_release(ctx, (struct vkr_descriptor_pool *)obj);
+--- a/vkr_device_memory.c
++++ b/vkr_device_memory.c
+@@ -5,10 +5,12 @@
+ 
+ #include "vkr_device_memory.h"
+ #include "android_blob.h"
++#include "dmabuf_ahb.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_image.h"
+ #include "vkr_physical_device.h"
+ 
+ static bool
+@@ -227,7 +229,178 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct
+ }
+ 
+ #endif /* ENABLE_GBM_ALLOCATION */
++
++/* Fails a guest dma-buf allocation (dmabuf.h) with ret and takes the
++ * reference to buffer, if any. Mesa's Venus sends vkAllocateMemory without
++ * asking for a reply (vn_device_memory_alloc_simple), so ret may never reach
++ * the guest. An export still gets its object, with no host memory: the guest
++ * then creates the memory's blob, which fails (vkr_device_memory_export_blob)
++ * and is what its vkAllocateMemory returns, and its vkFreeMemory finds the
++ * object. Any other failed allocation has no object, as upstream.
++ */
++static bool
++vkr_appine_dmabuf_fail(struct vkr_context *ctx,
++                       struct vkr_device *dev,
++                       struct vn_command_vkAllocateMemory *args,
++                       bool export,
++                       struct AHardwareBuffer *buffer,
++                       VkResult ret,
++                       const char *step)
++{
++   const VkMemoryAllocateInfo *alloc_info = args->pAllocateInfo;
++   struct appine_ahb_desc desc = { 0 };
++   VkDeviceSize ahb_size = 0;
++   uint32_t ahb_types = 0;
++   if (buffer) {
++      appine_ahb_describe(buffer, &desc);
++      appine_ahb_memory_properties(dev->base.handle.device, buffer, &ahb_size, &ahb_types);
++      appine_ahb_release(buffer);
++   }
++   vkr_log("appine dma-buf: memory %" PRIu64 " (%s) failed at %s with %d: size %" PRIu64
++           " type %u; AHB %ux%u format 0x%x stride %u size %" PRIu64 " types 0x%x",
++           vkr_cs_handle_load_id((const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY),
++           export ? "export" : "no export", step, ret, alloc_info->allocationSize,
++           alloc_info->memoryTypeIndex, desc.width, desc.height, desc.format, desc.stride, ahb_size,
++           ahb_types);
++   args->ret = ret;
+ 
++   struct vkr_device_memory *mem =
++      export ? vkr_context_alloc_object(ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY,
++                                        args->pMemory)
++             : NULL;
++   if (mem) {
++      mem->device = dev;
++      mem->appine_error = ret;
++      mem->udmabuf_fd = -1;
++      mem->memory_type_index = alloc_info->memoryTypeIndex;
++      vkr_device_add_object(ctx, dev, &mem->base);
++   }
++   return true;
++}
++
++/* Allocates or imports guest dma-buf memory as an AHB this decoder owns
++ * (dmabuf.h). Returns false for other allocations.
++ */
++static bool
++vkr_appine_dmabuf_allocate(struct vkr_context *ctx,
++                           struct vkr_device *dev,
++                           struct vn_command_vkAllocateMemory *args)
++{
++   VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
++   const uint32_t index = alloc_info->memoryTypeIndex;
++   const VkImportMemoryResourceInfoMESA *res_info =
++      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
++   struct vkr_resource *res =
++      res_info ? vkr_context_get_resource(ctx, res_info->resourceId) : NULL;
++   const VkMemoryDedicatedAllocateInfo *dedicated =
++      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++   struct vkr_image *image = dedicated ? vkr_image_from_handle(dedicated->image) : NULL;
++   struct appine_dmabuf_image *img = image ? image->appine_dmabuf : NULL;
++   bool export = false;
++   for (const VkBaseInStructure *s = alloc_info->pNext; s; s = s->pNext) {
++      if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
++          ((const VkExportMemoryAllocateInfo *)s)->handleTypes != 0)
++         export = true;
++   }
++
++   struct AHardwareBuffer *buffer = NULL;
++   switch (appine_dmabuf_classify(alloc_info, res && res->appine_ahb, image != NULL, img)) {
++   case APPINE_DMABUF_NONE:
++      return false;
++   case APPINE_DMABUF_INVALID:
++      return vkr_appine_dmabuf_fail(ctx, dev, args, export, NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                                    "unsupported dma-buf allocation");
++   case APPINE_DMABUF_IMAGE:
++      /* An explicit-modifier image only imports. */
++      buffer = img->ahb;
++      if (!buffer)
++         return vkr_appine_dmabuf_fail(ctx, dev, args, export, NULL,
++                                       VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                                       "explicit-modifier image without an import");
++      appine_ahb_acquire(buffer);
++      break;
++   case APPINE_DMABUF_IMPORT:
++      buffer = res->appine_ahb;
++      appine_ahb_acquire(buffer);
++      break;
++   case APPINE_DMABUF_BUFFER: {
++      const uint64_t page = getpagesize();
++      if (alloc_info->allocationSize > UINT32_MAX - page ||
++          !(buffer = appine_dmabuf_allocate_buffer(align64(alloc_info->allocationSize, page))))
++         return vkr_appine_dmabuf_fail(ctx, dev, args, export, NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                                       "BLOB allocation");
++      break;
++   }
++   }
++
++   /* VUID-VkMemoryAllocateInfo-pNext-02384, 02387 and 02388 */
++   struct appine_ahb_desc desc;
++   appine_ahb_describe(buffer, &desc);
++   if (img ? !appine_dmabuf_matches(img, &desc) : desc.format != APPINE_AHB_BLOB)
++      return vkr_appine_dmabuf_fail(ctx, dev, args, export, buffer,
++                                    VK_ERROR_INVALID_EXTERNAL_HANDLE, "AHB check");
++
++   /* VUID-VkMemoryAllocateInfo-memoryTypeIndex-02385: the AHB may not allow the guest's
++    * memory type (on Adreno 829 a BLOB allows types 1 and 4, not the guest's 0). Another
++    * type with the same flags and heap stands in for it; without one the import fails.
++    */
++   uint32_t host_index = index;
++   VkDeviceSize ahb_size;
++   uint32_t ahb_types;
++   if (appine_ahb_memory_properties(dev->base.handle.device, buffer, &ahb_size, &ahb_types) ==
++          VK_SUCCESS &&
++       !(ahb_types & (1u << index))) {
++      struct vkr_physical_device *physical_dev = dev->physical_device;
++      VkPhysicalDeviceMemoryProperties host;
++      physical_dev->proc_table.GetPhysicalDeviceMemoryProperties(
++         physical_dev->base.handle.physical_device, &host);
++      const uint32_t other = appine_dmabuf_import_memory_type(
++         index, ahb_types, &physical_dev->memory_properties, &host);
++      if (other != UINT32_MAX) {
++         vkr_log("appine dma-buf: memory %" PRIu64 " imports its AHB with type %u, not the "
++                 "guest's %u: flags 0x%x, heap %u, AHB types 0x%x",
++                 vkr_cs_handle_load_id((const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY),
++                 other, index, physical_dev->memory_properties.memoryTypes[index].propertyFlags,
++                 physical_dev->memory_properties.memoryTypes[index].heapIndex, ahb_types);
++         host_index = other;
++      }
++   }
++
++   struct vkr_device_memory *mem =
++      vkr_context_alloc_object(ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY, args->pMemory);
++   if (!mem) {
++      appine_ahb_release(buffer);
++      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return true;
++   }
++   appine_dmabuf_strip_allocate_info(alloc_info);
++   vn_replace_vkAllocateMemory_args_handle(args);
++   VkDeviceSize size;
++   const VkResult ret = appine_dmabuf_import(dev->base.handle.device, buffer, host_index, alloc_info,
++                                             &mem->base.handle.device_memory, &size);
++   if (ret != VK_SUCCESS) {
++      free(mem);
++      return vkr_appine_dmabuf_fail(ctx, dev, args, export, buffer, ret, "AHB import");
++   }
++   args->ret = VK_SUCCESS;
++   if (img && img->ahb != buffer) {
++      /* The bound AHB answers vkGetImageSubresourceLayout from now on. */
++      appine_ahb_acquire(buffer);
++      appine_ahb_release(img->ahb);
++      img->ahb = buffer;
++   }
++
++   mem->device = dev;
++   mem->appine_ahb = buffer;
++   /* The same flags as the guest's type; the blob's vulkan_info names the host's. */
++   mem->property_flags = dev->physical_device->memory_properties.memoryTypes[index].propertyFlags;
++   mem->udmabuf_fd = -1;
++   mem->allocation_size = size;
++   mem->memory_type_index = host_index;
++   vkr_device_add_object(ctx, dev, &mem->base);
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkAllocateMemory *args)
+@@ -243,6 +416,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_conte
+       args->ret = VK_ERROR_UNKNOWN;
+       return;
+    }
++   if (physical_dev->appine_dmabuf && vkr_appine_dmabuf_allocate(ctx, dev, args))
++      return;
+ 
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
+@@ -447,6 +622,13 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *
+                           struct vn_command_vkFreeMemory *args)
+ {
+    TRACE_FUNC();
++   /* A failed guest dma-buf export has no host memory (vkr_appine_dmabuf_fail). */
++   struct vkr_device_memory *failed = (struct vkr_device_memory *)(uintptr_t)args->memory;
++   if (failed && failed->appine_error != VK_SUCCESS) {
++      vkr_device_remove_object(dispatch->data, failed->device, &failed->base);
++      return;
++   }
++
+    struct vkr_device_memory *mem = vkr_device_memory_from_handle(args->memory);
+    if (!mem)
+       return;
+@@ -463,6 +645,11 @@ vkr_dispatch_vkGetDeviceMemoryCommitment(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_device_memory_appine_error(args->memory) != VK_SUCCESS) {
++      *args->pCommittedMemoryInBytes = 0;
++      return;
++   }
++
+    vn_replace_vkGetDeviceMemoryCommitment_args_handle(args);
+    vk->GetDeviceMemoryCommitment(args->device, args->memory,
+                                  args->pCommittedMemoryInBytes);
+@@ -476,6 +663,11 @@ vkr_dispatch_vkGetDeviceMemoryOpaqueCaptureAddress(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (args->pInfo && vkr_device_memory_appine_error(args->pInfo->memory) != VK_SUCCESS) {
++      args->ret = 0;
++      return;
++   }
++
+    vn_replace_vkGetDeviceMemoryOpaqueCaptureAddress_args_handle(args);
+    args->ret = vk->GetDeviceMemoryOpaqueCaptureAddress(args->device, args->pInfo);
+ }
+@@ -496,6 +688,27 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+       return;
+    }
+ 
++   if (res->appine_ahb) {
++      VkDeviceSize size;
++      uint32_t types;
++      args->ret = appine_ahb_memory_properties(dev->base.handle.device, res->appine_ahb, &size,
++                                               &types);
++      if (args->ret != VK_SUCCESS)
++         return;
++      struct appine_ahb_desc desc;
++      appine_ahb_describe(res->appine_ahb, &desc);
++      if (desc.format != APPINE_AHB_BLOB)
++         types =
++            appine_dmabuf_image_memory_types(types, &dev->physical_device->memory_properties);
++      args->pMemoryResourceProperties->memoryTypeBits = types;
++      VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
++         vkr_find_struct(args->pMemoryResourceProperties->pNext,
++                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
++      if (alloc_size_props)
++         alloc_size_props->allocationSize = align64(size, APPINE_DMABUF_PAGE);
++      return;
++   }
++
+    if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+@@ -548,6 +761,8 @@ vkr_device_memory_release(struct vkr_device_memory *me
+ {
+    if (mem->appine_allocator)
+       appine_release_blob(mem->appine_allocator, mem->base.id);
++   appine_ahb_release(mem->appine_ahb);
++   mem->appine_ahb = NULL;
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+@@ -561,6 +776,12 @@ vkr_device_memory_export_blob(struct vkr_device_memory
+                               struct virgl_context_blob *out_blob)
+ {
+    TRACE_FUNC();
++
++   if (mem->appine_error != VK_SUCCESS) {
++      vkr_log("appine dma-buf: memory %" PRIu64 " has no blob: its allocation failed with %d",
++              mem->base.id, mem->appine_error);
++      return false;
++   }
+ 
+    /* a memory can only be exported once; we don't want two resources to point
+     * to the same storage.
+@@ -585,6 +806,36 @@ vkr_device_memory_export_blob(struct vkr_device_memory
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
+    }
+ 
++   if (mem->appine_ahb) {
++      /* Like a forward BLOB: a socket carries the AHB to the machine process,
++       * which maps it only through a coherent memory type. A cross-device blob
++       * needs a real dma-buf. The guest's blob covers whole pages.
++       */
++      const bool coherent = mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++      if ((blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE) ||
++          ((blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) && !coherent) ||
++          blob_size > align64(mem->allocation_size, APPINE_DMABUF_PAGE)) {
++         vkr_log("appine dma-buf: cannot export a blob of size %" PRIu64 " flags 0x%x",
++                 blob_size, blob_flags);
++         return false;
++      }
++      const int fd = appine_export_ahb(mem->appine_ahb);
++      if (fd < 0)
++         return false;
++      *out_blob = (struct virgl_context_blob){
++         .type = VIRGL_RESOURCE_FD_OPAQUE,
++         .u.fd = fd,
++         .map_info = map_info,
++         .vulkan_info = {
++            .allocation_size = mem->allocation_size,
++            .memory_type_index = mem->memory_type_index,
++         },
++      };
++      memcpy(out_blob->vulkan_info.device_uuid, mem->device->physical_device->id_properties.deviceUUID, VK_UUID_SIZE);
++      mem->exported = true;
++      return true;
++   }
++
+    if (mem->android_blob) {
+       if (blob_size > mem->allocation_size ||
+           (blob_flags & (VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE | VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
+--- a/vkr_device_memory.h
++++ b/vkr_device_memory.h
+@@ -17,6 +17,10 @@ struct vkr_device_memory {
+ 
+    bool android_blob;
+    struct appine_allocator *appine_allocator;
++   /* The AHB behind a guest dma-buf allocation (dmabuf.h). */
++   struct AHardwareBuffer *appine_ahb;
++   /* Set for a failed guest dma-buf export: no host memory (VK_NULL_HANDLE), no blob. */
++   VkResult appine_error;
+    bool might_export;
+ 
+    uint32_t property_flags;
+@@ -35,6 +39,17 @@ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_D
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+ 
++/* Returns the deferred error of a failed guest dma-buf export without invoking
++ * vkr_device_memory_from_handle (which asserts a non-null driver handle).
++ */
++static inline VkResult
++vkr_device_memory_appine_error(VkDeviceMemory handle)
++{
++   const struct vkr_device_memory *mem =
++      (const struct vkr_device_memory *)(uintptr_t)handle;
++   return mem ? mem->appine_error : VK_SUCCESS;
++}
++
+ void
+ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx);
+ 
+--- a/vkr_image.c
++++ b/vkr_image.c
+@@ -6,8 +6,60 @@
+ #include "vkr_image.h"
+ 
+ #include "vkr_image_gen.h"
++#include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
++#include "dmabuf_ahb.h"
+ 
++void
++vkr_image_release(struct vkr_image *image)
++{
++   if (image->appine_dmabuf) {
++      appine_ahb_release(image->appine_dmabuf->ahb);
++      free(image->appine_dmabuf);
++      image->appine_dmabuf = NULL;
++   }
++}
++
++/* Rewrites a modifier image for the host. A modifier-list image gets its AHB
++ * now: the host reports an AHB image's requirements only once memory is bound
++ * (VUID-VkImageMemoryRequirementsInfo2-image-01897).
++ */
++static VkResult
++vkr_image_init_dmabuf(struct vkr_device *dev,
++                      VkImageCreateInfo *info,
++                      struct appine_dmabuf_chain *local,
++                      struct appine_dmabuf_image *img)
++{
++   VkResult ret = appine_dmabuf_rewrite_image(info, local, img);
++   if (ret != VK_SUCCESS)
++      return ret;
++
++   const VkPhysicalDeviceMemoryProperties *props = &dev->physical_device->memory_properties;
++   if (img->explicit_layout) {
++      /* The imported AHB decides; vkGetMemoryResourcePropertiesMESA narrows these. */
++      const uint32_t all = props->memoryTypeCount >= 32 ? UINT32_MAX
++                                                         : (1u << props->memoryTypeCount) - 1;
++      img->memory_types = all;
++      return VK_SUCCESS;
++   }
++   return appine_dmabuf_allocate_image(dev->base.handle.device, img, props);
++}
++
++static bool
++vkr_image_dmabuf_layout(const struct vkr_image *image,
++                        VkImageAspectFlags aspect,
++                        VkSubresourceLayout *layout)
++{
++   const struct appine_dmabuf_image *img = image ? image->appine_dmabuf : NULL;
++   if (!img)
++      return false;
++   struct appine_ahb_desc desc;
++   if (img->ahb)
++      appine_ahb_describe(img->ahb, &desc);
++   appine_dmabuf_plane_layout(img, img->ahb ? &desc : NULL, aspect, layout);
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+@@ -31,6 +83,34 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context 
+     * situation because the app does not consider the memory external.
+     */
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev->physical_device->appine_dmabuf) {
++      if (args->pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++         struct appine_dmabuf_image *img = calloc(1, sizeof(*img));
++         struct appine_dmabuf_chain local;
++         if (!img) {
++            args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++            return;
++         }
++         args->ret =
++            vkr_image_init_dmabuf(dev, (VkImageCreateInfo *)args->pCreateInfo, &local, img);
++         struct vkr_image *image =
++            args->ret == VK_SUCCESS ? vkr_image_create(dispatch->data, args) : NULL;
++         if (!image) {
++            appine_ahb_release(img->ahb);
++            free(img);
++            return;
++         }
++         image->appine_dmabuf = img;
++         vkr_device_add_object(dispatch->data, dev, &image->base);
++         return;
++      }
++      if (appine_dmabuf_image_has_dmabuf(args->pCreateInfo)) {
++         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++         return;
++      }
++   }
++
+    vkr_image_create_and_add(dispatch->data, args);
+ }
+ 
+@@ -38,6 +118,9 @@ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context
+ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkDestroyImage *args)
+ {
++   struct vkr_image *image = vkr_image_from_handle(args->image);
++   if (image)
++      vkr_image_release(image);
+    vkr_image_destroy_and_remove(dispatch->data, args);
+ }
+ 
+@@ -49,6 +132,14 @@ vkr_dispatch_vkGetImageMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
++   if (image && image->appine_dmabuf) {
++      VkMemoryRequirements2 reqs = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
++      appine_dmabuf_image_requirements(image->appine_dmabuf, &reqs);
++      *args->pMemoryRequirements = reqs.memoryRequirements;
++      return;
++   }
++
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
+ }
+@@ -61,6 +152,12 @@ vkr_dispatch_vkGetImageMemoryRequirements2(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const struct vkr_image *image = vkr_image_from_handle(args->pInfo->image);
++   if (image && image->appine_dmabuf) {
++      appine_dmabuf_image_requirements(image->appine_dmabuf, args->pMemoryRequirements);
++      return;
++   }
++
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+ }
+@@ -100,6 +197,12 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispat
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const VkResult err = vkr_device_memory_appine_error(args->memory);
++   if (err != VK_SUCCESS) {
++      args->ret = err;
++      return;
++   }
++
+    vn_replace_vkBindImageMemory_args_handle(args);
+    args->ret =
+       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
+@@ -112,6 +215,14 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispa
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
++      const VkResult err = vkr_device_memory_appine_error(args->pBindInfos[i].memory);
++      if (err != VK_SUCCESS) {
++         args->ret = err;
++         return;
++      }
++   }
++
+    vn_replace_vkBindImageMemory2_args_handle(args);
+    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+ }
+@@ -124,6 +235,10 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_image_dmabuf_layout(vkr_image_from_handle(args->image),
++                               args->pSubresource->aspectMask, args->pLayout))
++      return;
++
+    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
+    vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+                                  args->pLayout);
+@@ -137,6 +252,11 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_image_dmabuf_layout(vkr_image_from_handle(args->image),
++                               args->pSubresource->imageSubresource.aspectMask,
++                               &args->pLayout->subresourceLayout))
++      return;
++
+    vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
+    vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
+                                   args->pLayout);
+@@ -149,6 +269,29 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
++
++   if (dev->physical_device->appine_dmabuf) {
++      if (args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++         /* A short-lived AHB answers for an image that does not exist. */
++         struct appine_dmabuf_image img = { 0 };
++         struct appine_dmabuf_chain local;
++         if (vkr_image_init_dmabuf(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo, &local,
++                                   &img) != VK_SUCCESS) {
++            args->pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
++            appine_ahb_release(img.ahb);
++            return;
++         }
++         struct vkr_image image = { .appine_dmabuf = &img };
++         vkr_image_dmabuf_layout(&image, args->pInfo->pSubresource->imageSubresource.aspectMask,
++                                 &args->pLayout->subresourceLayout);
++         appine_ahb_release(img.ahb);
++         return;
++      }
++      if (appine_dmabuf_image_has_dmabuf(args->pInfo->pCreateInfo)) {
++         args->pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
++         return;
++      }
++   }
+ 
+    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
+    vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
+@@ -162,6 +305,18 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
++   if (image && image->appine_dmabuf) {
++      args->pProperties->drmFormatModifier = APPINE_DRM_FORMAT_MOD_LINEAR;
++      args->ret = VK_SUCCESS;
++      return;
++   }
++   if (dev->physical_device->appine_dmabuf) {
++      /* The host has no such command. */
++      args->ret = VK_ERROR_UNKNOWN;
++      return;
++   }
++
+    vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
+    args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
+                                                           args->pProperties);
+@@ -219,6 +374,25 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->appine_dmabuf) {
++      if (args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++         /* A short-lived AHB answers for an image that does not exist. */
++         struct appine_dmabuf_image img = { 0 };
++         struct appine_dmabuf_chain local;
++         if (vkr_image_init_dmabuf(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo, &local,
++                                   &img) == VK_SUCCESS)
++            appine_dmabuf_image_requirements(&img, args->pMemoryRequirements);
++         else
++            args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
++         appine_ahb_release(img.ahb);
++         return;
++      }
++      if (appine_dmabuf_image_has_dmabuf(args->pInfo->pCreateInfo)) {
++         args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
++         return;
++      }
++   }
++
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
+@@ -232,6 +406,13 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->appine_dmabuf &&
++       (args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++        appine_dmabuf_image_has_dmabuf(args->pInfo->pCreateInfo))) {
++      *args->pSparseMemoryRequirementCount = 0;
++      return;
++   }
++
+    vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
+                                               args->pSparseMemoryRequirementCount,
+--- a/vkr_image.h
++++ b/vkr_image.h
+@@ -8,8 +8,12 @@
+ 
+ #include "vkr_common.h"
+ 
++struct appine_dmabuf_image;
++
+ struct vkr_image {
+    struct vkr_object base;
++   /* Set for VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT images (dmabuf.h). */
++   struct appine_dmabuf_image *appine_dmabuf;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+@@ -34,6 +38,9 @@ void
+ vkr_context_init_image_dispatch(struct vkr_context *ctx);
+ 
+ void
++vkr_image_release(struct vkr_image *image);
++
++void
+ vkr_context_init_image_view_dispatch(struct vkr_context *ctx);
+ 
+ void
+--- a/vkr_physical_device.c
++++ b/vkr_physical_device.c
+@@ -5,6 +5,7 @@
+ 
+ #include "vkr_physical_device.h"
+ #include "android_blob.h"
++#include "dmabuf.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_device.h"
+ 
+@@ -290,7 +291,8 @@ static void
+ }
+ 
+ static void
+-vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
++vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev,
++                                    const struct vkr_context *ctx)
+ {
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+@@ -302,7 +304,9 @@ vkr_physical_device_init_extensions(struct vkr_physica
+    if (result != VK_SUCCESS)
+       return;
+ 
+-   exts = malloc(sizeof(*exts) * count);
++   /* With its switch on, Appine may append the two emulated dma-buf extensions. */
++   const bool appine_switch = ctx->appine_dmabuf == 1;
++   exts = malloc(sizeof(*exts) * (count + (appine_switch ? 2 : 0)));
+    if (!exts)
+       return;
+ 
+@@ -312,6 +316,16 @@ vkr_physical_device_init_extensions(struct vkr_physica
+       return;
+    }
+ 
++   /* Appine: read before the loop below drops what Venus does not advertise. */
++   bool host_ahb = false;
++   bool host_modifier = false;
++   bool host_image_format_list = false;
++   for (uint32_t i = 0; i < count; i++) {
++      host_ahb |= !strcmp(exts[i].extensionName, "VK_ANDROID_external_memory_android_hardware_buffer");
++      host_modifier |= !strcmp(exts[i].extensionName, "VK_EXT_image_drm_format_modifier");
++      host_image_format_list |= !strcmp(exts[i].extensionName, "VK_KHR_image_format_list");
++   }
++
+    uint32_t advertised_count = 0;
+    for (uint32_t i = 0; i < count; i++) {
+       VkExtensionProperties *props = &exts[i];
+@@ -344,6 +358,29 @@ vkr_physical_device_init_extensions(struct vkr_physica
+       if (!(fence_props.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT))
+          physical_dev->KHR_external_fence_fd = false;
+    }
++
++   /* Reverse-route GPUs (ctx->appine_allocator != NULL, e.g. Mali-G715) cannot
++    * import worker-allocated AHBs into mapper.c for CPU mapping, and
++    * android-blob.patch swaps HOST_VISIBLE|HOST_COHERENT onto route->gpu_type;
++    * leave dma-buf emulation off there so the guest stays on wl_shm and the
++    * reverse allocator handles ordinary host-visible blobs.
++    */
++   const bool has_format_list =
++      physical_dev->api_version >= VK_API_VERSION_1_2 ||
++      (physical_dev->api_version >= VK_API_VERSION_1_1 && host_image_format_list);
++   const bool qualifies =
++      !ctx->appine_allocator &&
++      appine_dmabuf_wanted(host_ahb, physical_dev->EXT_external_memory_dma_buf, host_modifier,
++                           physical_dev->KHR_external_memory_fd, has_format_list);
++   physical_dev->appine_dmabuf = appine_switch && qualifies;
++   physical_dev->appine_image_format_list =
++      physical_dev->appine_dmabuf && physical_dev->api_version < VK_API_VERSION_1_2;
++   vkr_log("appine dma-buf emulation %s: GPU_OPEN dmabuf=%u, host %s",
++           physical_dev->appine_dmabuf ? "on" : "off", ctx->appine_dmabuf,
++           qualifies ? "qualifies" : "does not qualify");
++   if (physical_dev->appine_dmabuf)
++      advertised_count = appine_dmabuf_add_extensions(exts, advertised_count,
++                                                      vkr_extension_get_spec_version);
+ 
+    physical_dev->extensions = realloc(exts, sizeof(*exts) * advertised_count);
+    physical_dev->extension_count = advertised_count;
+@@ -451,7 +488,7 @@ vkr_dispatch_vkEnumeratePhysicalDevices(struct vn_disp
+       vkr_physical_device_init_properties(physical_dev);
+       physical_dev->api_version =
+          MIN2(physical_dev->properties.apiVersion, instance->api_version);
+-      vkr_physical_device_init_extensions(physical_dev);
++      vkr_physical_device_init_extensions(physical_dev, ctx);
+       vkr_physical_device_init_id_properties(physical_dev);
+       vkr_physical_device_init_memory_properties(physical_dev, ctx->appine_allocator);
+       vkr_physical_device_init_queue_family_properties(physical_dev);
+@@ -670,6 +707,10 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties(
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties_args_handle(args);
++   if (physical_dev->appine_dmabuf && args->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties(
+       args->physicalDevice, args->format, args->type, args->tiling, args->usage,
+       args->flags, args->pImageFormatProperties);
+@@ -685,6 +726,10 @@ vkr_dispatch_vkGetPhysicalDeviceSparseImageFormatPrope
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceSparseImageFormatProperties_args_handle(args);
++   if (physical_dev->appine_dmabuf && args->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      *args->pPropertyCount = 0;
++      return;
++   }
+    vk->GetPhysicalDeviceSparseImageFormatProperties(
+       args->physicalDevice, args->format, args->type, args->samples, args->usage,
+       args->tiling, args->pPropertyCount, args->pProperties);
+@@ -763,6 +808,12 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
++   if (physical_dev->appine_dmabuf) {
++      appine_dmabuf_format_properties(vk->GetPhysicalDeviceFormatProperties2,
++                                      args->physicalDevice, args->format,
++                                      args->pFormatProperties);
++      return;
++   }
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
+ }
+@@ -777,6 +828,13 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
++   if (physical_dev->appine_dmabuf) {
++      args->ret = appine_dmabuf_image_format_properties(
++         vk->GetPhysicalDeviceImageFormatProperties2, args->physicalDevice,
++         (VkPhysicalDeviceImageFormatInfo2 *)args->pImageFormatInfo,
++         args->pImageFormatProperties);
++      return;
++   }
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+ }
+@@ -791,6 +849,11 @@ vkr_dispatch_vkGetPhysicalDeviceSparseImageFormatPrope
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceSparseImageFormatProperties2_args_handle(args);
++   if (physical_dev->appine_dmabuf &&
++       args->pFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      *args->pPropertyCount = 0;
++      return;
++   }
+    vk->GetPhysicalDeviceSparseImageFormatProperties2(
+       args->physicalDevice, args->pFormatInfo, args->pPropertyCount, args->pProperties);
+ }
+@@ -805,6 +868,13 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperti
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
++   if (physical_dev->appine_dmabuf) {
++      appine_dmabuf_external_buffer_properties(
++         vk->GetPhysicalDeviceExternalBufferProperties, args->physicalDevice,
++         (VkPhysicalDeviceExternalBufferInfo *)args->pExternalBufferInfo,
++         args->pExternalBufferProperties);
++      return;
++   }
+    vk->GetPhysicalDeviceExternalBufferProperties(
+       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
+ }
+--- a/vkr_physical_device.h
++++ b/vkr_physical_device.h
+@@ -23,6 +23,10 @@ struct vkr_physical_device {
+ 
+    bool KHR_external_memory_fd;
+    bool EXT_external_memory_dma_buf;
++   /* Appine emulates both dma-buf extensions on AHBs (dmabuf.h). */
++   bool appine_dmabuf;
++   /* Enable VK_KHR_image_format_list on Vulkan 1.1 hosts for SRGB AHB views. */
++   bool appine_image_format_list;
+ 
+    bool KHR_external_fence_fd;
+    bool KHR_external_semaphore_fd;
+--- a/vkr_queue.c
++++ b/vkr_queue.c
+@@ -8,6 +8,7 @@
+ #include "venus-protocol/vn_protocol_renderer_queue.h"
+ 
+ #include "vkr_context.h"
++#include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
+ 
+@@ -389,6 +390,40 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispat
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
++   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
++      const VkBindSparseInfo *info = &args->pBindInfo[i];
++      for (uint32_t j = 0; j < info->bufferBindCount; j++) {
++         for (uint32_t k = 0; k < info->pBufferBinds[j].bindCount; k++) {
++            const VkResult err =
++               vkr_device_memory_appine_error(info->pBufferBinds[j].pBinds[k].memory);
++            if (err != VK_SUCCESS) {
++               args->ret = err;
++               return;
++            }
++         }
++      }
++      for (uint32_t j = 0; j < info->imageOpaqueBindCount; j++) {
++         for (uint32_t k = 0; k < info->pImageOpaqueBinds[j].bindCount; k++) {
++            const VkResult err =
++               vkr_device_memory_appine_error(info->pImageOpaqueBinds[j].pBinds[k].memory);
++            if (err != VK_SUCCESS) {
++               args->ret = err;
++               return;
++            }
++         }
++      }
++      for (uint32_t j = 0; j < info->imageBindCount; j++) {
++         for (uint32_t k = 0; k < info->pImageBinds[j].bindCount; k++) {
++            const VkResult err =
++               vkr_device_memory_appine_error(info->pImageBinds[j].pBinds[k].memory);
++            if (err != VK_SUCCESS) {
++               args->ret = err;
++               return;
++            }
++         }
++      }
++   }
++
+    vn_replace_vkQueueBindSparse_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);

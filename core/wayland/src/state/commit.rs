@@ -32,7 +32,7 @@ impl CompositorState {
             let (superseded_buf, discarded_feedbacks) = merge_pending(&mut surf.cached, pending);
             surf.has_cached = true;
             if let Some(buf) = superseded_buf {
-                client.emit_buffer_release(buf.release_token());
+                client.emit_superseded_release(buf.release_token());
             }
             for fb_id in discarded_feedbacks {
                 client.send_presentation_feedback(fb_id, None);
@@ -357,7 +357,7 @@ impl CompositorState {
             let children = surf.direct_subsurfaces();
 
             if let Some(old_buf) = superseded_buffer {
-                client.emit_buffer_release(old_buf.release_token());
+                client.emit_superseded_release(old_buf.release_token());
             }
             for fb_id in discarded_feedbacks {
                 client.send_presentation_feedback(fb_id, None);

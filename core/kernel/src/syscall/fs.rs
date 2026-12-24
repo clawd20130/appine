@@ -2986,6 +2986,25 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     if let Some(p) = pidfd {
         return super::ns::pidfd_ioctl(cx, &p, request, arg);
     }
+    let dmabuf = match &file.borrow().kind {
+        FileKind::DmaBuf(d) => Some(d.clone()),
+        _ => None,
+    };
+    if let Some(d) = dmabuf {
+        return super::gpu::dmabuf_ioctl(cx, &d, request, arg);
+    }
+    // A GPU fence is a sync file to Mesa only with the dma-buf switch on (it checks each one it
+    // imports); without it the ABI is as before.
+    if request == super::gpu::SYNC_IOC_FILE_INFO && cx.kr().gpu.as_ref().is_some_and(|g| g.dmabuf())
+    {
+        let fence = match &file.borrow().kind {
+            FileKind::GpuFence(fence) => Some(std::os::fd::AsRawFd::as_raw_fd(fence)),
+            _ => None,
+        };
+        if let Some(fence) = fence {
+            return super::gpu::fence_info(cx, fence, arg);
+        }
+    }
     let ns = match &file.borrow().kind {
         FileKind::Proc {
             mnt,
@@ -6310,7 +6329,11 @@ fn local_read(f: &mut OpenFile, buf: &mut [u8], offset: Option<u64>) -> Result<u
         }
         FileKind::Directory { .. } => return Err(Errno::EISDIR),
         FileKind::FsContext(ctx) => return ctx.borrow_mut().read_log(buf),
-        FileKind::Epoll(_) | FileKind::Pidfd(_) | FileKind::SeccompNotify(_) | FileKind::Bpf(_) => {
+        FileKind::Epoll(_)
+        | FileKind::Pidfd(_)
+        | FileKind::SeccompNotify(_)
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => {
             return Err(Errno::EINVAL);
         }
         _ => return Err(Errno::EBADF),
@@ -6903,7 +6926,8 @@ fn local_write(
         | FileKind::MessageQueue(_)
         | FileKind::SeccompNotify(_)
         | FileKind::FsContext(_)
-        | FileKind::Bpf(_) => Err(Errno::EINVAL),
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => Err(Errno::EINVAL),
         _ => Err(Errno::EBADF),
     }
 }
@@ -7782,6 +7806,17 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         FileKind::Device {
             block: Some(open), ..
         } => return super::loopdev::seek(&open.dev, pos, offset, whence),
+        // `dma_buf_llseek`: only `(0, SEEK_END)` and `(0, SEEK_SET)` are allowed, updating `f_pos`
+        // via `vfs_setpos`.
+        FileKind::DmaBuf(d) => {
+            let new = match (whence, offset) {
+                (SEEK_END, 0) => d.size(),
+                (SEEK_SET, 0) => 0,
+                _ => return Err(Errno::EINVAL),
+            };
+            *pos = new;
+            return Ok(new);
+        }
         // As with Linux's /dev/null and the like, seek always succeeds and stays at 0
         FileKind::Render { .. }
         | FileKind::GpuFence(_)
@@ -8868,6 +8903,17 @@ fn file_stat_attrs(
         | FileKind::GpuFence(_)
         | FileKind::FsContext(_)
         | FileKind::Bpf(_) => Ok(anon(1, 0o600, 0, ANON_DEV)),
+        // The dma-buf filesystem's inode: its own number, the buffer's size
+        FileKind::DmaBuf(d) => {
+            let st = Stat {
+                ino: d.ino(),
+                mode: 0o600,
+                nlink: 1,
+                size: d.size(),
+                ..Stat::default()
+            };
+            Ok(encode_stat(&st, ANON_DEV))
+        }
         // The device number is that of the mqueue filesystem of the queue's IPC namespace
         FileKind::MessageQueue(q) => {
             let q = q.borrow();
@@ -9043,6 +9089,7 @@ pub(crate) fn dev_ino(f: &OpenFile) -> (u64, u64) {
             (t.fs, pseudo::ino_of(&PseudoNode::Pts(t.fs, t.index)))
         }
         (_, Some(Node::Pseudo(_, p))) => (pseudo::fs_of(&p).dev(), pseudo::ino_of(&p)),
+        (FileKind::DmaBuf(d), _) => (ANON_DEV, d.ino()),
         _ => (ANON_DEV, 1),
     }
 }

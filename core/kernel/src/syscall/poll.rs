@@ -830,6 +830,7 @@ fn is_dynamic_interest(f: &OpenFile, events: u32) -> bool {
     match &f.kind {
         FileKind::Host(_)
         | FileKind::HostOwned(_)
+        | FileKind::DmaBuf(_)
         | FileKind::TimerFd(_)
         | FileKind::SignalFd(_)
         | FileKind::Pidfd(_)
@@ -2266,6 +2267,10 @@ struct GatedFile {
 #[derive(Default)]
 struct Waits {
     host: Vec<(i32, i16, i16)>,
+    /// Cloned host fds kept alive across [`Waits::wait`] (e.g. pending dma-buf fences whose slots
+    /// on `DmaBuf` may be replaced and closed concurrently while sleeping). Merged into `host`
+    /// only inside `Waits::wait` so callers like `watch_aio_poll` never observe closed raw fds.
+    owned_host: Vec<(std::os::fd::OwnedFd, i16)>,
     /// Wake objects of in-process objects ([`wake_objects`]).
     objects: Vec<wake::Object>,
     /// Epolls whose `waiters` list this thread joins while sleeping (direct wakes from
@@ -2284,8 +2289,8 @@ struct Waits {
     /// Files of `EPOLLEXCLUSIVE` interests: not waited on directly, but registered on their
     /// exclusive gates ([`ExGate`]).
     gated: Vec<GatedFile>,
-    /// Set when an ALSA PCM wakeup eventfd drain raced with a fresh callback wakeup that made
-    /// the substream ready right before sleeping; skips blocking so the caller rescans immediately.
+    /// Set when an ALSA PCM wakeup drain or a `DmaBuf` fence check raced with a wakeup/signal
+    /// that made the file ready right before sleeping; skips blocking so the caller rescans.
     already_ready: bool,
 }
 
@@ -2310,6 +2315,20 @@ impl Waits {
         wake_objects(f, &mut self.objects);
         match (&f.kind, host) {
             (_, Some(fd)) => self.host.push((fd, wanted, 0)),
+            (FileKind::DmaBuf(d), None) => {
+                let want_in = wanted & (POLLIN | POLLRDNORM) != 0;
+                let want_out = wanted & (POLLOUT | POLLWRNORM) != 0;
+                if want_in || want_out {
+                    match d.pending_fence(want_in, want_out) {
+                        Ok(Some(fence)) => self.owned_host.push((fence, POLLIN)),
+                        Ok(None) => self.already_ready = true,
+                        Err(_) => {
+                            let soon = Instant::now() + Duration::from_millis(5);
+                            self.timer = Some(self.timer.map_or(soon, |e| e.min(soon)));
+                        }
+                    }
+                }
+            }
             (FileKind::TimerFd(t), None) => {
                 if let Some(d) = t.borrow().deadline.map(crate::itimer::Expiry::instant) {
                     self.timer = Some(self.timer.map_or(d, |e| e.min(d)));
@@ -2529,6 +2548,10 @@ impl Waits {
         if !self.gated.is_empty() {
             gate_enter(cx, &self.gated, &event);
         }
+        for (fd, ev) in &self.owned_host {
+            self.host
+                .push((std::os::fd::AsRawFd::as_raw_fd(fd), *ev, 0));
+        }
         // When waiting only for exclusive interests, do not register on the FILE channel: the
         // exclusive gates, signals and epoll_ctl all wake the thread directly, and changes to
         // other files need not wake it
@@ -2588,6 +2611,12 @@ pub(super) fn watch_aio_poll(
     let mut waits = Waits::default();
     waits.add(f, events, 0);
     host.append(&mut waits.host);
+    if waits.already_ready {
+        *timer = Some(Instant::now());
+    } else if !waits.owned_host.is_empty() {
+        let soon = Instant::now() + Duration::from_millis(5);
+        *timer = Some(timer.map_or(soon, |e| e.min(soon)));
+    }
     if let Some(t) = waits.timer {
         *timer = Some(timer.map_or(t, |e| e.min(t)));
     }
@@ -3017,6 +3046,19 @@ fn poll_now_full(f: &OpenFile, wanted: i16, depth: u32) -> (i16, Option<i32>, bo
 fn readiness(f: &OpenFile, depth: u32) -> (i16, Option<i32>) {
     match &f.kind {
         FileKind::GpuFence(fd) => (0, Some(std::os::fd::AsRawFd::as_raw_fd(fd))),
+        // `dma_buf_poll`: readable when no write fence is pending; writable when neither write nor
+        // read fence is pending.
+        FileKind::DmaBuf(d) => {
+            let (write_pending, read_pending) = d.poll_pending();
+            let mut ev = 0;
+            if !write_pending {
+                ev |= POLLIN | POLLRDNORM;
+                if !read_pending {
+                    ev |= POLLOUT | POLLWRNORM;
+                }
+            }
+            (ev, None)
+        }
         FileKind::AlsaControl { file, .. } => (file.readiness(), None),
         FileKind::AlsaPcm { file, .. } => (file.readiness(), None),
         FileKind::AlsaTimer { file, .. } => (file.readiness(), None),
@@ -3197,6 +3239,7 @@ fn host_fd(f: &OpenFile) -> Option<i32> {
 /// lists only itself (epoll_ctl); the interests inside it are added one by one by [`Waits`].
 fn wake_objects(f: &OpenFile, out: &mut Vec<wake::Object>) {
     match &f.kind {
+        FileKind::DmaBuf(d) => out.push(d.wake_object()),
         FileKind::Pipe(end) => out.push(crate::pipe::object(&end.pipe)),
         FileKind::Pty(end) => out.push(wake::of(&end.tty)),
         FileKind::EventFd(e) => out.push(wake::of(e)),
@@ -3248,6 +3291,7 @@ fn arrivals_polled(f: &OpenFile) -> [u64; 2] {
 /// `depth` is the number of levels of nested epolls ([`epoll_arrivals`]).
 fn arrivals_with(f: &OpenFile, host: fn(&HostEdges) -> [u64; 2], depth: u32) -> [u64; 2] {
     let local = match &f.kind {
+        FileKind::DmaBuf(d) => d.arrivals(),
         FileKind::Epoll(ep) => [epoll_arrivals(&ep.borrow(), depth), 0],
         FileKind::Pipe(end) => {
             let p = end.pipe.borrow();

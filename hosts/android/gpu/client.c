@@ -7,9 +7,26 @@
 
 size_t appine_gpu_capset(void *caps) { return vkr_get_capset(caps, 0); }
 
-static int request(int fd, const struct gpu_request *req, const uint8_t *cmd, struct gpu_reply *reply,
-                   int *received) {
-    if (TEMP_FAILURE_RETRY(send(fd, req, sizeof(*req), MSG_NOSIGNAL)) != sizeof(*req))
+// Sends req (with attached, if not -1) and cmd, then waits for the reply and
+// its fd, if received is given.
+static int request(int fd, const struct gpu_request *req, int attached, const uint8_t *cmd,
+                   struct gpu_reply *reply, int *received) {
+    union {
+        struct cmsghdr alignment;
+        char data[CMSG_SPACE(sizeof(int))];
+    } out = {0};
+    struct iovec head = {.iov_base = (void *)req, .iov_len = sizeof(*req)};
+    struct msghdr sent = {.msg_iov = &head, .msg_iovlen = 1};
+    if (attached >= 0) {
+        sent.msg_control = out.data;
+        sent.msg_controllen = sizeof(out.data);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&sent);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &attached, sizeof(int));
+    }
+    if (TEMP_FAILURE_RETRY(sendmsg(fd, &sent, MSG_NOSIGNAL)) != sizeof(*req))
         goto broken;
     for (size_t i = 0; cmd && i < req->size; i += GPU_CHUNK) {
         size_t n = gpu_chunk_size(req->size - i);
@@ -29,7 +46,7 @@ static int request(int fd, const struct gpu_request *req, const uint8_t *cmd, st
         goto broken;
     int result = -1, count = 0;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0))
             continue;
         for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++) {
             int handle;
@@ -62,9 +79,10 @@ broken:
     return EIO;
 }
 
-int appine_gpu_open(int fd, int probe, struct gpu_route *route) {
+int appine_gpu_open(int fd, int probe, int dmabuf, struct gpu_route *route) {
     struct gpu_reply reply;
-    int error = request(fd, &(struct gpu_request){.op = GPU_OPEN, .probe = probe != 0}, NULL, &reply, NULL);
+    struct gpu_request req = {.op = GPU_OPEN, .probe = probe != 0, .dmabuf = dmabuf != 0};
+    int error = request(fd, &req, -1, NULL, &reply, NULL);
     if (error)
         return -1;
     *route = reply.route;
@@ -74,7 +92,7 @@ int appine_gpu_open(int fd, int probe, struct gpu_route *route) {
 int appine_gpu_reverse_allocator(int fd, const struct gpu_route *route) {
     struct gpu_reply reply;
     int socket = -1;
-    if (request(fd, &(struct gpu_request){.op = GPU_REVERSE_ALLOCATOR, .route = *route}, NULL, &reply,
+    if (request(fd, &(struct gpu_request){.op = GPU_REVERSE_ALLOCATOR, .route = *route}, -1, NULL, &reply,
                 &socket))
         return -1;
     return socket;
@@ -83,19 +101,19 @@ int appine_gpu_reverse_allocator(int fd, const struct gpu_route *route) {
 int appine_gpu_submit(int fd, uint32_t ring, const uint8_t *cmd, size_t len, int *fence) {
     struct gpu_request req = {.op = GPU_SUBMIT, .ring = ring, .size = len, .fence = fence != NULL};
     struct gpu_reply reply;
-    return request(fd, &req, cmd, &reply, fence);
+    return request(fd, &req, -1, cmd, &reply, fence);
 }
 
 void appine_gpu_release(int fd, uint32_t resource) {
     struct gpu_reply reply;
-    request(fd, &(struct gpu_request){.op = GPU_RELEASE, .id = resource}, NULL, &reply, NULL);
+    request(fd, &(struct gpu_request){.op = GPU_RELEASE, .id = resource}, -1, NULL, &reply, NULL);
 }
 
-int appine_gpu_create(int fd, uint32_t id, uint64_t blob, uint64_t size, int *type, uint8_t uuid[16],
-                      uint32_t *index, uint64_t *allocation, int *handle) {
-    struct gpu_request req = {.op = GPU_CREATE, .id = id, .blob = blob, .size = size};
+int appine_gpu_create(int fd, uint32_t id, uint64_t blob, uint64_t size, uint32_t flags, int *type,
+                      uint8_t uuid[16], uint32_t *index, uint64_t *allocation, int *handle) {
+    struct gpu_request req = {.op = GPU_CREATE, .id = id, .blob = blob, .size = size, .flags = flags};
     struct gpu_reply reply;
-    int ret = request(fd, &req, NULL, &reply, handle);
+    int ret = request(fd, &req, -1, NULL, &reply, handle);
     if (ret)
         return ret;
     *type = reply.type;
@@ -103,4 +121,11 @@ int appine_gpu_create(int fd, uint32_t id, uint64_t blob, uint64_t size, int *ty
     *index = reply.info.memory_type_index;
     *allocation = reply.info.allocation_size;
     return 0;
+}
+
+// Adds resource id for a guest dma-buf of size bytes whose AHB the socket ahb
+// carries (appine_export_ahb). The caller keeps ahb open.
+int appine_gpu_import(int fd, uint32_t id, uint64_t size, int ahb) {
+    struct gpu_reply reply;
+    return request(fd, &(struct gpu_request){.op = GPU_IMPORT, .id = id, .size = size}, ahb, NULL, &reply, NULL);
 }

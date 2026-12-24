@@ -275,6 +275,11 @@
     <string name="gpu_enable_message">所有会话都会结束，系统将开启实验性 Vulkan GPU 并重新启动。支持情况因设备而异，可能出现异常。</string>
     <string name="gpu_disable_message">所有会话都会结束，系统将关闭 Vulkan GPU 并重新启动。</string>
 
+    <string name="gpu_dmabuf_summary">实验性功能，直接共享 GPU 缓冲区以加速显示</string>
+    <string name="gpu_dmabuf_requires_gpu">需要先开启 Vulkan GPU</string>
+    <string name="gpu_dmabuf_enable_message">所有会话都会结束，系统将开启实验性 GPU dma-buf 并重新启动。支持情况因设备而异，可能出现画面异常。</string>
+    <string name="gpu_dmabuf_disable_message">所有会话都会结束，系统将关闭 GPU dma-buf 并重新启动。</string>
+
     <string name="settings_gui">图形显示</string>
     <string name="gui_summary">实验性功能，运行 Wayland 应用</string>
     <string name="gui_enable_message">所有会话都会结束，系统将开启实验性 Wayland 图形显示并重新启动。</string>

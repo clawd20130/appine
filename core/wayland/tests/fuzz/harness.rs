@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use appine_kernel::display::{DisplayBackend, DisplayConnection, HostFd};
+use appine_kernel::dmabuf::DmaBuf;
 use appine_kernel::errno::Errno;
 use appine_wayland::protocol::{
     WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_display, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use appine_wayland::wire::{HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
-use appine_wayland::{Compositor, DisplaySink, Rect, WindowSummary};
+use appine_wayland::{Compositor, DisplaySink, DmabufPlatform, Rect, WindowSummary};
 
 /// Builds a [`WireEncoder`] with optional chained argument calls.
 macro_rules! wl_msg {
@@ -105,6 +106,20 @@ pub fn ftruncate_fd(fd: &OwnedFd, new_size: usize) {
     // SAFETY: `fd` is a valid open file descriptor.
     let rc = unsafe { libc::ftruncate(fd.as_raw_fd(), new_size as libc::off_t) };
     assert_eq!(rc, 0, "ftruncate({new_size}) failed");
+}
+
+/// A guest dma-buf of `size` bytes filled with `byte`, CPU-mapped only if `mapped`.
+pub fn make_fuzz_dmabuf(size: usize, mapped: bool, byte: u8) -> Arc<DmaBuf> {
+    crate::common::fake_dmabuf(size, mapped.then_some([byte; 4]))
+}
+
+/// Accepts every import whose width is even, as a host might refuse some layouts.
+pub struct FuzzDmabufPlatform;
+
+impl DmabufPlatform for FuzzDmabufPlatform {
+    fn accepts(&self, _: &DmaBuf, _: u32, width: i32, _: i32, _: u32) -> bool {
+        width % 2 == 0
+    }
 }
 
 /// Counts open file descriptors in `/proc/self/fd` on Linux (returns `None` if unavailable).

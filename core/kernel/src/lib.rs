@@ -15,6 +15,7 @@ mod cred;
 mod dbt_cache;
 mod debug;
 pub mod display;
+pub mod dmabuf;
 pub mod errno;
 mod fd;
 mod forward;

@@ -122,17 +122,23 @@ jobs:
       - name: Fetch Venus decoder
         run: scripts/fetch-virglrenderer
 
+      # Runs dmabuf_test (gpu/dmabuf.c translation), decoder_test (base vs dmabuf.patch against
+      # fake_host.c), and worker_test (worker.c/client.c IPC against stubbed decoder + fake AHBs)
+      - name: Venus dma-buf C tests
+        run: |
+          hosts/android/gpu/tests/run
+          CFLAGS='-O1 -g -fsanitize=address,undefined' hosts/android/gpu/tests/run
+
       # The NDK's clang also compiles the C engine here, so clang-specific warnings show up too
       - name: Clippy for Android
         env:
           CARGO_TARGET_DIR: target/android
         run: cargo ndk -t arm64-v8a --platform 30 clippy --release -p appine-android -p appine-kernel -- -D warnings
 
-      # The instrumentation tests that run on an emulator (app/src/androidTest) need KVM, so they
-      # run locally
-      - name: Build and lint
+      # Pure-JVM unit tests run here; instrumentation tests (app/src/androidTest) need KVM and run locally
+      - name: Test, build, and lint
         working-directory: android
-        run: ./gradlew assembleDebug lintDebug --console=plain
+        run: ./gradlew testDebugUnitTest assembleDebug lintDebug --console=plain
 
       - uses: actions/upload-artifact@v7
         with:
