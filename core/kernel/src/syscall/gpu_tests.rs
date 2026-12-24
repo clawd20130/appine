@@ -46,6 +46,7 @@ const DRM_RDWR: u32 = oflags::O_RDWR;
 const SEEK_SET: u32 = 0;
 const SEEK_CUR: u32 = 1;
 const SEEK_END: u32 = 2;
+const MAX_COMMAND: u32 = 1 << 20;
 const PAGE: u64 = 4096;
 const SYNC_READ: u32 = 1;
 const SYNC_WRITE: u32 = 2;
@@ -81,6 +82,8 @@ struct Log {
     released: Mutex<Vec<u32>>,
     /// The host refuses to share blobs (a decoder export failure).
     no_share: AtomicBool,
+    /// The host fails `submit` with `EIO`.
+    fail_submit: AtomicBool,
     /// Minimum host mapping size (to simulate 16 KiB host mappings larger than a 4 KiB blob).
     min_mapping_size: AtomicUsize,
 }
@@ -239,6 +242,9 @@ impl Context for FakeContext {
             fence,
             buffers.len(),
         ));
+        if self.log.fail_submit.load(Ordering::SeqCst) {
+            return Err(Errno::EIO);
+        }
         let (read, write) = appine_hal::pipe_nonblock().map_err(Errno)?;
         self.in_flight.lock().unwrap().push((buffers, write));
         Ok(fence.then_some(read))
@@ -1581,5 +1587,108 @@ fn create_blob_rejects_empty_and_oversized_blobs() {
             assert_eq!(u64_in(&out, 8), 0, "{size:#x}: no handles written");
         }
         assert!(guests.log().calls.lock().unwrap().is_empty());
+    });
+}
+
+/// RESOURCE_CREATE_BLOB at `io` of a host-3D page with `flags`, blob id 7 and the given pad,
+/// cmd_size and cmd: the result and the struct as the kernel left it.
+fn create_with_cmd(
+    cx: &mut Cx<'_>,
+    io: u64,
+    render: i32,
+    flags: u32,
+    pad: u32,
+    cmd_size: u32,
+    cmd: u64,
+) -> (Result<u64, Errno>, Vec<u8>) {
+    let mut req = [0u8; 48];
+    req[..4].copy_from_slice(&2u32.to_le_bytes());
+    req[4..8].copy_from_slice(&flags.to_le_bytes());
+    req[16..24].copy_from_slice(&PAGE.to_le_bytes());
+    req[24..28].copy_from_slice(&pad.to_le_bytes());
+    req[28..32].copy_from_slice(&cmd_size.to_le_bytes());
+    req[32..40].copy_from_slice(&cmd.to_le_bytes());
+    req[40..48].copy_from_slice(&7u64.to_le_bytes());
+    write(cx, io, &req);
+    let result = fs::ioctl(cx, render, VIRTGPU_RESOURCE_CREATE_BLOB, io);
+    (result, guest_bytes(cx, io, 48))
+}
+
+/// Mesa 26.2's Venus creates the blob of a VkDeviceMemory whose allocation may still be queued
+/// on its ring with a command in the create: a 24-byte vkWaitRingSeqnoMESA. Linux sends the
+/// command to the context ahead of the create, so the host has the memory when it makes the
+/// blob: no fence, no buffers. A command pointer without a size is ignored, as on Linux.
+#[test]
+fn create_blob_runs_its_command_before_the_blob() {
+    let command: Vec<u8> = (1..=24).collect();
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        write(cx, io + 256, &command);
+        let (result, out) = create_with_cmd(cx, io, render, BLOB_MAPPABLE, 0, 24, io + 256);
+        assert_eq!(result, Ok(0));
+        assert_eq!((u32_in(&out, 8), u32_in(&out, 12)), (1, 1));
+
+        let (result, _) = create_with_cmd(cx, io, render, BLOB_MAPPABLE, 0, 0, io + 256);
+        assert_eq!(result, Ok(0));
+
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [
+                Call::Submit(0, command.clone(), false, 0),
+                Call::Create(1, 7, PAGE),
+                Call::Create(2, 7, PAGE),
+            ]
+        );
+    });
+
+    // Shareable blobs (e.g. dma-buf exports) also submit their embedded command before create.
+    with_guest(true, |cx, io, guests| {
+        let render = open_render(cx, io);
+        write(cx, io + 256, &command);
+        let (result, out) = create_with_cmd(cx, io, render, BLOB_SHAREABLE, 0, 24, io + 256);
+        assert_eq!(result, Ok(0));
+        assert_eq!((u32_in(&out, 8), u32_in(&out, 12)), (1, 1));
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Submit(0, command, false, 0), Call::Create(1, 7, PAGE)]
+        );
+    });
+}
+
+/// A command whose size is not a multiple of 4 or is larger than an EXECBUFFER's, a nonzero pad,
+/// an uninitialized context, or a command the kernel cannot read fails before anything reaches
+/// the host; a host submit failure aborts before creating the blob.
+#[test]
+fn create_blob_rejects_bad_commands() {
+    with_guest(false, |cx, io, guests| {
+        // Without CONTEXT_INIT, even an unreadable command pointer returns EINVAL before read.
+        fs::tests::write_cstr(cx, io, b"/dev/dri/renderD128");
+        let uninit = fs::openat(cx, fs::AT_FDCWD, io, oflags::O_RDWR, 0).unwrap() as i32;
+        let (result, _) = create_with_cmd(cx, io, uninit, BLOB_MAPPABLE, 0, 8, 16);
+        assert_eq!(result, Err(Errno::EINVAL));
+
+        let render = open_render(cx, io);
+        write(cx, io + 256, &[0; 8]);
+        for (pad, cmd_size) in [(0, 6), (0, MAX_COMMAND + 4), (1, 0), (1, 8)] {
+            let (result, out) =
+                create_with_cmd(cx, io, render, BLOB_MAPPABLE, pad, cmd_size, io + 256);
+            assert_eq!(result, Err(Errno::EINVAL), "pad {pad}, cmd_size {cmd_size}");
+            assert_eq!(u32_in(&out, 8), 0);
+        }
+        // In the unmapped first page.
+        let (result, out) = create_with_cmd(cx, io, render, BLOB_MAPPABLE, 0, 8, 16);
+        assert_eq!(result, Err(Errno::EFAULT));
+        assert_eq!(u32_in(&out, 8), 0);
+        assert!(guests.log().calls.lock().unwrap().is_empty());
+
+        // Host submit failure prevents blob creation.
+        guests.log().fail_submit.store(true, Ordering::SeqCst);
+        let (result, out) = create_with_cmd(cx, io, render, BLOB_MAPPABLE, 0, 8, io + 256);
+        assert_eq!(result, Err(Errno::EIO));
+        assert_eq!(u32_in(&out, 8), 0);
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Submit(0, vec![0; 8], false, 0)]
+        );
     });
 }

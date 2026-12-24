@@ -276,6 +276,7 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     let size = u64_at(&req, 16)
         .checked_next_multiple_of(PAGE_SIZE)
         .ok_or(Errno::EINVAL)?;
+    let len = u32_at(&req, 28) as usize;
     let blob = u64_at(&req, 40);
     // MAPPABLE alone unless the dma-buf switch is on; CROSS_DEVICE never.
     let allowed = if file.dmabuf {
@@ -288,12 +289,21 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
         || flags & !allowed != 0
         || size == 0
         || size > u32::MAX as u64
-        || u64_at(&req, 24) != 0
-        || u64_at(&req, 32) != 0
+        || u32_at(&req, 24) != 0
+        || len > MAX_COMMAND
+        || !len.is_multiple_of(4)
     {
         return Err(Errno::EINVAL);
     }
     let ctx = file.context()?;
+    // Linux's virtio_gpu_resource_create_blob_ioctl submits the command to the context ahead of
+    // the create, without a fence or buffers. Venus puts there the wait for the ring that
+    // allocates the blob's memory.
+    if len != 0 {
+        let mut command = vec![0; len];
+        cx.read_user(UserSlice::new(u64_at(&req, 32), len), &mut command)?;
+        cx.unlocked(|| ctx.submit(0, &command, false, Vec::new()))?;
+    }
     let id = file.next_id()?;
     let made = cx.unlocked(|| ctx.create(id, blob, size, flags))?;
     // Dropping `made` on an error releases the resource.
