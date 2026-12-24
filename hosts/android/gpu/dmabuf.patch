@@ -1014,15 +1014,15 @@
  
     physical_dev->extensions = realloc(exts, sizeof(*exts) * advertised_count);
     physical_dev->extension_count = advertised_count;
-@@ -451,7 +488,7 @@ vkr_dispatch_vkEnumeratePhysicalDevices(struct vn_disp
+@@ -496,7 +533,7 @@ vkr_dispatch_vkEnumeratePhysicalDevices(struct vn_disp
        vkr_physical_device_init_properties(physical_dev);
        physical_dev->api_version =
           MIN2(physical_dev->properties.apiVersion, instance->api_version);
 -      vkr_physical_device_init_extensions(physical_dev);
 +      vkr_physical_device_init_extensions(physical_dev, ctx);
        vkr_physical_device_init_id_properties(physical_dev);
-       vkr_physical_device_init_memory_properties(physical_dev, ctx->appine_allocator);
        vkr_physical_device_init_queue_family_properties(physical_dev);
+       vkr_physical_device_init_memory_properties(physical_dev, ctx->appine_allocator);
 @@ -670,6 +707,10 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties(
     struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
  

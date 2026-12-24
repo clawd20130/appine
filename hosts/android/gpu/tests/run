@@ -67,7 +67,7 @@ build() {
     } >"$gen/config.h"
     sources="$gen/vkr_*.c $src/mesa/util/bitscan.c $src/mesa/util/hash_table.c $src/mesa/util/os_file.c"
     sources="$sources $src/mesa/util/ralloc.c $src/mesa/util/u_debug.c $src/mesa/util/anon_file.c"
-    sources="$sources $src/virgl_util.c $gpu/android_blob.c"
+    sources="$sources $src/virgl_util.c"
     defines=
     strict_objs=
     if [ "$dmabuf" = yes ]; then
@@ -82,12 +82,15 @@ build() {
         $cc $flags -Wall -Wextra -Werror -c -o "$gen/$f.o" "$here/decoder/$f.c"
         strict_objs="$strict_objs $gen/$f.o"
     done
+    gpu_strict="android_blob"
     if [ "$dmabuf" = yes ]; then
-        for f in dmabuf dmabuf_ahb; do
-            $cc $flags -Wall -Wextra -Werror -c -o "$gen/$f.o" "$gpu/$f.c"
-            strict_objs="$strict_objs $gen/$f.o"
-        done
+        gpu_strict="$gpu_strict dmabuf dmabuf_ahb"
     fi
+    # shellcheck disable=SC2086
+    for f in $gpu_strict; do
+        $cc $flags -Wall -Wextra -Werror -c -o "$gen/$f.o" "$gpu/$f.c"
+        strict_objs="$strict_objs $gen/$f.o"
+    done
     # shellcheck disable=SC2086
     $cc $flags -w -o "$gen/decoder_test" $sources $strict_objs -lpthread -lm
 }

@@ -6,6 +6,7 @@
 #include "android_blob.h"
 #include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 // A socket carrying an AHardwareBuffer preserves gralloc's metadata and every
 // fd in its native handle. The receiver imports it on the same physical device.
@@ -81,4 +82,63 @@ VkResult appine_import_blob(VkDevice device, AHardwareBuffer *buffer, uint32_t i
     }
     AHardwareBuffer_release(buffer);
     return result;
+}
+
+uint32_t appine_probe_ahb_blob_memory_types(VkPhysicalDevice physical_device, uint32_t queue_family,
+                                            PFN_vkCreateDevice create_device,
+                                            PFN_vkGetDeviceProcAddr get_device_proc_addr) {
+    if (!physical_device || !create_device || !get_device_proc_addr)
+        return 0;
+
+    const float priority = 1.0f;
+    const char *const ext = "VK_ANDROID_external_memory_android_hardware_buffer";
+    const VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = queue_family,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    const VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = 1,
+        .ppEnabledExtensionNames = &ext,
+    };
+    VkDevice device = VK_NULL_HANDLE;
+    if (create_device(physical_device, &dci, NULL, &device) != VK_SUCCESS || device == VK_NULL_HANDLE)
+        return 0;
+
+    uint32_t types = 0;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_props =
+        (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)get_device_proc_addr(
+            device, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    PFN_vkDestroyDevice destroy_device =
+        (PFN_vkDestroyDevice)get_device_proc_addr(device, "vkDestroyDevice");
+
+    if (get_props) {
+        const int page = getpagesize();
+        const uint32_t size = page > 0 ? (uint32_t)page : 4096u;
+        const AHardwareBuffer_Desc desc = {
+            .width = size,
+            .height = 1,
+            .layers = 1,
+            .format = AHARDWAREBUFFER_FORMAT_BLOB,
+            .usage = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+        };
+        AHardwareBuffer *buffer = NULL;
+        if (AHardwareBuffer_allocate(&desc, &buffer) == 0 && buffer) {
+            VkAndroidHardwareBufferPropertiesANDROID props = {
+                .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
+            };
+            if (get_props(device, buffer, &props) == VK_SUCCESS)
+                types = props.memoryTypeBits;
+            AHardwareBuffer_release(buffer);
+        }
+    }
+
+    if (destroy_device)
+        destroy_device(device, NULL);
+    return types;
 }
