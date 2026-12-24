@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use appine_engine::PAGE_SIZE;
+
 use super::{SysResult, get, put};
 use crate::cell::RefCell;
 use crate::errno::Errno;
@@ -132,13 +134,16 @@ fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
 
 fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     let mut req: [u8; 48] = get(cx, arg)?;
-    let size = u64_at(&req, 16);
+    // Whole pages, as Linux's virtio_gpu_vram_create rounds the size: the host blob,
+    // RESOURCE_INFO and mmap see the rounded size, and the caller's struct keeps its own.
+    let size = u64_at(&req, 16)
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(Errno::EINVAL)?;
     let blob = u64_at(&req, 40);
     if u32_at(&req, 0) != 2
         || u32_at(&req, 4) != 1
         || size == 0
         || size > u32::MAX as u64
-        || size & 4095 != 0
         || u64_at(&req, 24) != 0
         || u64_at(&req, 32) != 0
     {
