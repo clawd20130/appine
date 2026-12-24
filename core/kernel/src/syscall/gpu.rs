@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{SysResult, get, put};
 use crate::cell::RefCell;
-use crate::dmabuf::{DmaBuf, NAME_LEN, host_errno};
+use crate::dmabuf::{DmaBuf, NAME_LEN, SYNC_RW, host_errno};
 use crate::errno::Errno;
 use crate::fd::{FileKind, OpenFile, oflags};
 use crate::gpu::{BLOB_MAPPABLE, BLOB_SHAREABLE, Context, Mapping, Renderer, Resource};
@@ -38,7 +38,6 @@ const DMA_BUF_SET_NAME_A: u32 = 0x40046201;
 const DMA_BUF_SET_NAME_B: u32 = 0x40086201;
 const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u32 = 0xc0086202;
 const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u32 = 0x40086203;
-const DMA_BUF_SYNC_RW: u32 = 3;
 const DMA_BUF_SYNC_END: u64 = 4;
 /// `SYNC_IOC_FILE_INFO`: libsync's `sync_valid_fd`, which Mesa's Venus calls on every sync file
 /// it imports.
@@ -100,11 +99,16 @@ impl RenderFile {
         if offset as u32 != 0 {
             return Err(Errno::EINVAL);
         }
+        let aligned = len
+            .checked_next_multiple_of(appine_engine::PAGE_SIZE)
+            .ok_or(Errno::EINVAL)?;
         self.gems
             .borrow()
             .get(&((offset >> 32) as u32))
-            .and_then(|gem| gem.mapping.clone())
-            .filter(|m| len <= m.size() as u64)
+            .and_then(|gem| {
+                let m = gem.mapping.as_ref()?;
+                (aligned <= gem.size && aligned <= m.size() as u64).then(|| m.clone())
+            })
             .ok_or(Errno::EINVAL)
     }
 }
@@ -257,13 +261,15 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: u64, size: usize) -> SysResul
     let ctx = file.context()?;
     let fence = cx.unlocked(|| ctx.submit(ring, &command, flags & 2 != 0, buffers))?;
     if let Some(fence) = fence {
-        let f = OpenFile::new(FileKind::GpuFence(fence), oflags::O_RDONLY);
-        let fd = cx.install_fd(f, true)?;
         let out_addr = arg.checked_add(28).ok_or(Errno::EFAULT)?;
+        let fd = cx.reserve_fd()?;
         if let Err(e) = super::copy_result(cx, |cx| put(cx, out_addr, fd.to_le_bytes())) {
-            cx.fds_mut().close(fd)?;
+            cx.fds_mut().unreserve(fd);
             return Err(e);
         }
+        let f = OpenFile::new(FileKind::GpuFence(fence), oflags::O_RDONLY);
+        cx.record_opener(&f);
+        cx.fds_mut().fill(fd, f, true);
     }
     Ok(0)
 }
@@ -281,13 +287,15 @@ fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
         gem.dmabuf.clone().ok_or(Errno::EINVAL)?
     };
     let access = flags & oflags::O_RDWR;
-    let f = OpenFile::new(FileKind::DmaBuf(dmabuf), access);
-    let fd = cx.install_fd(f, flags & oflags::O_CLOEXEC != 0)?;
+    let fd = cx.reserve_fd()?;
     req[8..12].copy_from_slice(&fd.to_le_bytes());
     if let Err(e) = super::copy_result(cx, |cx| put(cx, arg, req)) {
-        cx.fds_mut().close(fd)?;
+        cx.fds_mut().unreserve(fd);
         return Err(e);
     }
+    let f = OpenFile::new(FileKind::DmaBuf(dmabuf), access);
+    cx.record_opener(&f);
+    cx.fds_mut().fill(fd, f, flags & oflags::O_CLOEXEC != 0);
     Ok(0)
 }
 
@@ -306,35 +314,40 @@ fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
             _ => return Err(Errno::EINVAL),
         }
     };
-    let known = file.handles.borrow().get(&dmabuf.ino()).copied();
-    let handle = match known {
-        Some(handle) => handle,
-        None => {
-            let ctx = file.context()?;
-            let id = file.next_id()?;
-            let buffer = dmabuf.buffer().clone();
-            let resource = cx.unlocked(|| ctx.import(id, &buffer))?;
-            // Another thread of the guest may have imported it meanwhile.
-            let raced = file.handles.borrow().get(&dmabuf.ino()).copied();
-            if let Some(handle) = raced {
-                drop(resource);
-                handle
-            } else {
-                file.handles.borrow_mut().insert(dmabuf.ino(), id);
-                let gem = Gem {
-                    resource,
-                    mapping: buffer.mapping(),
-                    size: dmabuf.size(),
-                    dmabuf: Some(dmabuf),
-                };
-                file.gems.borrow_mut().insert(id, gem);
-                id
-            }
+    if let Some(handle) = file.handles.borrow().get(&dmabuf.ino()).copied() {
+        req[..4].copy_from_slice(&handle.to_le_bytes());
+        super::copy_result(cx, |cx| put(cx, arg, req))?;
+        return Ok(0);
+    }
+    let ctx = file.context()?;
+    let id = file.next_id()?;
+    let buffer = dmabuf.buffer().clone();
+    let mut pending = Some(cx.unlocked(|| ctx.import(id, &buffer))?);
+    // Write the handle before publishing it in `handles`/`gems`, so an EFAULT drops `pending`
+    // without leaking a GEM handle or host resource. Re-check after `copy_result`, which may
+    // drop the BKL on a FUSE page fault while another thread imports the same dma-buf.
+    loop {
+        if let Some(handle) = file.handles.borrow().get(&dmabuf.ino()).copied() {
+            drop(pending.take());
+            req[..4].copy_from_slice(&handle.to_le_bytes());
+            super::copy_result(cx, |cx| put(cx, arg, req))?;
+            return Ok(0);
         }
-    };
-    req[..4].copy_from_slice(&handle.to_le_bytes());
-    super::copy_result(cx, |cx| put(cx, arg, req))?;
-    Ok(0)
+        req[..4].copy_from_slice(&id.to_le_bytes());
+        super::copy_result(cx, |cx| put(cx, arg, req))?;
+        if file.handles.borrow().contains_key(&dmabuf.ino()) {
+            continue;
+        }
+        file.handles.borrow_mut().insert(dmabuf.ino(), id);
+        let gem = Gem {
+            resource: pending.take().unwrap(),
+            mapping: buffer.mapping(),
+            size: dmabuf.size(),
+            dmabuf: Some(dmabuf),
+        };
+        file.gems.borrow_mut().insert(id, gem);
+        return Ok(0);
+    }
 }
 
 pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> SysResult {
@@ -424,8 +437,8 @@ pub(super) fn dmabuf_ioctl(cx: &mut Cx<'_>, dmabuf: &DmaBuf, cmd: u32, arg: u64)
         // The mappings are coherent (mapper.c maps only host-coherent memory types).
         DMA_BUF_IOCTL_SYNC => {
             let flags = u64::from_le_bytes(get(cx, arg)?);
-            let rw = flags & u64::from(DMA_BUF_SYNC_RW);
-            if flags & !(u64::from(DMA_BUF_SYNC_RW) | DMA_BUF_SYNC_END) != 0 || rw == 0 {
+            let rw = flags & u64::from(SYNC_RW);
+            if flags & !(u64::from(SYNC_RW) | DMA_BUF_SYNC_END) != 0 || rw == 0 {
                 return Err(Errno::EINVAL);
             }
             Ok(0)
@@ -438,27 +451,30 @@ pub(super) fn dmabuf_ioctl(cx: &mut Cx<'_>, dmabuf: &DmaBuf, cmd: u32, arg: u64)
             })?);
             Ok(0)
         }
-        // A pending fence it has, or one already signaled.
+        // A pending fence for the requested direction, or one already signaled.
         DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
             let mut req: [u8; 8] = get(cx, arg)?;
-            sync_flags(u32_at(&req, 0))?;
-            let fence = match dmabuf.fence()? {
+            let flags = u32_at(&req, 0);
+            sync_flags(flags)?;
+            let fence = match dmabuf.export_fence(flags)? {
                 Some(fence) => fence,
                 None => signaled()?,
             };
-            let f = OpenFile::new(FileKind::GpuFence(fence), oflags::O_RDONLY);
-            let fd = cx.install_fd(f, true)?;
+            let fd = cx.reserve_fd()?;
             req[4..8].copy_from_slice(&fd.to_le_bytes());
             if let Err(e) = super::copy_result(cx, |cx| put(cx, arg, req)) {
-                cx.fds_mut().close(fd)?;
+                cx.fds_mut().unreserve(fd);
                 return Err(e);
             }
+            let f = OpenFile::new(FileKind::GpuFence(fence), oflags::O_RDONLY);
+            cx.record_opener(&f);
+            cx.fds_mut().fill(fd, f, true);
             Ok(0)
         }
-        // Replaces the fence it has: Mesa's fences are signaled when it imports them.
         DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
             let req: [u8; 8] = get(cx, arg)?;
-            sync_flags(u32_at(&req, 0))?;
+            let flags = u32_at(&req, 0);
+            sync_flags(flags)?;
             let fd = i32::from_le_bytes(req[4..8].try_into().unwrap());
             // `sync_file_get_fence`: a bad fd is no sync file either.
             let file = cx.fds().get(fd).map_err(|_| Errno::EINVAL)?;
@@ -466,7 +482,9 @@ pub(super) fn dmabuf_ioctl(cx: &mut Cx<'_>, dmabuf: &DmaBuf, cmd: u32, arg: u64)
                 FileKind::GpuFence(fence) => fence.try_clone().map_err(host_errno)?,
                 _ => return Err(Errno::EINVAL),
             };
-            dmabuf.set_fence(fence);
+            if dmabuf.import_fence(flags, fence) {
+                crate::kernel::request_wake_object(dmabuf.wake_object());
+            }
             Ok(0)
         }
         _ => {
@@ -478,7 +496,7 @@ pub(super) fn dmabuf_ioctl(cx: &mut Cx<'_>, dmabuf: &DmaBuf, cmd: u32, arg: u64)
 
 /// `dma_buf_{export,import}_sync_file`'s flags: a non-empty subset of DMA_BUF_SYNC_RW.
 fn sync_flags(flags: u32) -> Result<(), Errno> {
-    if flags & !DMA_BUF_SYNC_RW != 0 || flags == 0 {
+    if flags & !SYNC_RW != 0 || flags == 0 {
         return Err(Errno::EINVAL);
     }
     Ok(())
@@ -499,7 +517,13 @@ pub(super) fn fence_info(cx: &mut Cx<'_>, fence: i32, arg: u64) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let mut p = [(fence, 1i16, 0i16)];
-    let ready = appine_hal::poll(&mut p, Some(std::time::Duration::ZERO)).map_err(Errno)? > 0;
+    let ready = loop {
+        match appine_hal::poll(&mut p, Some(std::time::Duration::ZERO)) {
+            Ok(n) => break n > 0,
+            Err(e) if e == Errno::EINTR.0 => continue,
+            Err(e) => return Err(Errno(e)),
+        }
+    };
     let status = i32::from(ready);
     if u32_at(&info, 40) != 0 {
         let mut one = [0u8; 80];

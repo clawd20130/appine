@@ -623,10 +623,15 @@ pub(super) fn read_implies_exec(cx: &Cx<'_>) -> bool {
     cx.t.group.borrow().personality & crate::process::READ_IMPLIES_EXEC != 0
 }
 
-/// The open file is on a noexec mount (Linux's `path_noexec`): it can never be mapped
-/// executable.
+/// The open file is on a noexec mount (Linux's `path_noexec`) or is a non-executable device/buffer
+/// file (dma-buf, render node, ALSA PCM): it can never be mapped executable, so
+/// `READ_IMPLIES_EXEC` must not inject `PROT_EXEC`.
 fn on_noexec(cx: &Cx<'_>, f: &OpenFile) -> bool {
-    f.node()
+    matches!(
+        f.kind,
+        FileKind::DmaBuf(_) | FileKind::Render { .. } | FileKind::AlsaPcm { .. }
+    ) || f
+        .node()
         .and_then(|n| cx.vfs().ok()?.mount_flags(&n))
         .is_some_and(|m| m & ms::NOEXEC != 0)
 }

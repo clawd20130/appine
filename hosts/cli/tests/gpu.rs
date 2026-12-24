@@ -128,9 +128,12 @@ impl Context for FakeContext {
         fence: bool,
         _buffers: Vec<Arc<dyn Resource>>,
     ) -> Result<Option<OwnedFd>, Errno> {
+        if !fence {
+            return Ok(None);
+        }
         let (read, write) = appine_hal::pipe_nonblock().map_err(Errno)?;
         appine_hal::write(write.as_raw_fd(), b"1").map_err(Errno)?;
-        Ok(fence.then_some(read))
+        Ok(Some(read))
     }
 }
 

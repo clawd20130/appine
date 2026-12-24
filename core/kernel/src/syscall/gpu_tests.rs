@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::{fs, get, mem, put, unix};
+use super::{fs, get, mem, poll, put, unix};
 use crate::errno::Errno;
 use crate::fd::{FileKind, OpenFile, oflags};
 use crate::gpu::{
@@ -58,6 +58,8 @@ struct Log {
     released: Mutex<Vec<u32>>,
     /// The host refuses to share blobs (a decoder export failure).
     no_share: AtomicBool,
+    /// Minimum host mapping size (to simulate 16 KiB host mappings larger than a 4 KiB blob).
+    min_mapping_size: AtomicUsize,
 }
 
 /// Anonymous host memory standing in for a mapped AHB.
@@ -155,12 +157,24 @@ impl FakeContext {
             let _ = appine_hal::write(fence.as_raw_fd(), b"1");
         }
     }
+
+    /// Completes the oldest in-flight submission, returning `true` if one existed.
+    fn retire_one(&self) -> bool {
+        let mut q = self.in_flight.lock().unwrap();
+        if q.is_empty() {
+            return false;
+        }
+        let (_, fence) = q.remove(0);
+        let _ = appine_hal::write(fence.as_raw_fd(), b"1");
+        true
+    }
 }
 
 impl Context for FakeContext {
     fn create(&self, id: u32, _blob: u64, size: u64, flags: u32) -> Result<Blob, Errno> {
         self.log.created.lock().unwrap().push(flags);
-        let memory = (flags & BLOB_MAPPABLE != 0).then(|| Memory::new(size as usize));
+        let map_len = (size as usize).max(self.log.min_mapping_size.load(Ordering::SeqCst));
+        let memory = (flags & BLOB_MAPPABLE != 0).then(|| Memory::new(map_len));
         let share = flags & BLOB_SHAREABLE != 0 && !self.log.no_share.load(Ordering::SeqCst);
         let shared = share.then(|| {
             self.log.live_buffers.fetch_add(1, Ordering::SeqCst);
@@ -656,6 +670,7 @@ fn dma_buf_lseek_reports_only_the_size() {
         let handle = create(cx, io, render, BLOB_SHAREABLE, 5 * PAGE).unwrap();
         let fd = export(cx, io, render, handle, 0).unwrap();
         assert_eq!(fs::lseek(cx, fd, 0, SEEK_END), Ok(5 * PAGE));
+        assert_eq!(cx.fds().get(fd).unwrap().borrow().pos, 5 * PAGE);
         assert_eq!(fs::lseek(cx, fd, 0, SEEK_SET), Ok(0));
         assert_eq!(fs::lseek(cx, fd, 0, SEEK_CUR), Err(Errno::EINVAL));
         assert_eq!(fs::lseek(cx, fd, 1, SEEK_SET), Err(Errno::EINVAL));
@@ -923,4 +938,369 @@ fn scm_rights_passes_dma_bufs_between_processes() {
 /// What a guest file shares with the display bridge: the buffer, not a host fd.
 pub(super) fn dma_buf_file(buffer: Arc<dyn SharedBuffer>, flags: u32) -> crate::fd::FileRef {
     OpenFile::new(FileKind::DmaBuf(crate::dmabuf::DmaBuf::new(buffer)), flags)
+}
+
+const POLLIN: i16 = 0x001;
+const POLLOUT: i16 = 0x004;
+const POLLRDNORM: i16 = 0x040;
+const POLLWRNORM: i16 = 0x100;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_MOD: u32 = 3;
+const EPOLLET: u32 = 1 << 31;
+
+/// Non-blocking `ppoll` on one fd with `events` and a `timeout_ms` millisecond timeout.
+fn ppoll_one(cx: &mut Cx<'_>, io: u64, fd: i32, events: i16, timeout_ms: i64) -> (u64, i16) {
+    let mut pfd = [0u8; 8];
+    pfd[..4].copy_from_slice(&fd.to_le_bytes());
+    pfd[4..6].copy_from_slice(&events.to_le_bytes());
+    write(cx, io, &pfd);
+    let mut ts = [0u8; 16];
+    let secs = timeout_ms / 1000;
+    let nsecs = (timeout_ms % 1000) * 1_000_000;
+    ts[..8].copy_from_slice(&secs.to_le_bytes());
+    ts[8..16].copy_from_slice(&nsecs.to_le_bytes());
+    write(cx, io + 16, &ts);
+    let n = poll::ppoll(cx, io, 1, io + 16, 0, 0).unwrap();
+    let revents = i16::from_le_bytes(read(cx, io + 6));
+    (n, revents)
+}
+
+fn epoll_ctl_event(cx: &mut Cx<'_>, io: u64, ep: i32, op: u32, fd: i32, events: u32, data: u64) {
+    let mut ev = [0u8; 16];
+    ev[..4].copy_from_slice(&events.to_le_bytes());
+    ev[8..16].copy_from_slice(&data.to_le_bytes());
+    write(cx, io, &ev);
+    poll::epoll_ctl(cx, ep, op, fd, io).unwrap();
+}
+
+fn epoll_wait_one(cx: &mut Cx<'_>, io: u64, ep: i32, timeout_ms: i32) -> Option<(u32, u64)> {
+    let n = poll::epoll_pwait(cx, ep, io, 1, poll::deadline_ms(timeout_ms), 0, 0).unwrap();
+    if n == 0 {
+        return None;
+    }
+    assert_eq!(n, 1);
+    Some((u32_at(cx, io), u64_at(cx, io + 8)))
+}
+
+#[test]
+fn dma_buf_tracks_write_and_read_fences_separately() {
+    with_guest(true, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE, PAGE).unwrap();
+        let fd = export(cx, io, render, handle, DRM_RDWR).unwrap();
+        let dmabuf = match &cx.fds().get(fd).unwrap().borrow().kind {
+            FileKind::DmaBuf(d) => d.clone(),
+            _ => panic!("expected DmaBuf"),
+        };
+
+        // 1. Unsignaled write fence blocks READ, WRITE, RW exports and DmaBuf::fence().
+        let wf = execbuffer(cx, io, render, &[handle], true).unwrap();
+        assert_eq!(
+            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf),
+            Ok(wf)
+        );
+        assert!(dmabuf.fence().unwrap().is_some());
+        for flags in [1u32, 2, 3] {
+            let ex = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, flags, -1).unwrap();
+            assert_eq!(fence_info(cx, io, ex, 0), Ok((0, 1)), "flags={flags}");
+            fs::close(cx, ex).unwrap();
+        }
+
+        // 2. Importing a READ fence or an already-signaled WRITE fence must NOT clobber the
+        //    unsignaled write fence.
+        let rf = execbuffer(cx, io, render, &[handle], true).unwrap();
+        assert_eq!(
+            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 1, rf),
+            Ok(rf)
+        );
+        let other_h = create(cx, io, render, BLOB_SHAREABLE, PAGE).unwrap();
+        let other_db = export(cx, io, render, other_h, 0).unwrap();
+        let ready = sync_file(cx, io, other_db, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 1, -1).unwrap();
+        assert_eq!(fence_info(cx, io, ready, 0), Ok((1, 1)));
+        assert_eq!(
+            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, ready),
+            Ok(ready)
+        );
+        // Write fence is still pending.
+        let ex_r = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 1, -1).unwrap();
+        assert_eq!(fence_info(cx, io, ex_r, 0), Ok((0, 1)));
+        fs::close(cx, ex_r).unwrap();
+
+        // 3. Retire ONLY the write fence; the read fence remains pending.
+        assert!(guests.context(0).retire_one());
+        // READ export (and compositor DmaBuf::fence()) only wait on write fences -> signaled now.
+        assert!(dmabuf.fence().unwrap().is_none());
+        let ex_r = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 1, -1).unwrap();
+        assert_eq!(fence_info(cx, io, ex_r, 0), Ok((1, 1)));
+        fs::close(cx, ex_r).unwrap();
+        // WRITE and RW exports still see the unsignaled read fence.
+        for flags in [2u32, 3] {
+            let ex = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, flags, -1).unwrap();
+            assert_eq!(fence_info(cx, io, ex, 0), Ok((0, 1)), "flags={flags}");
+            fs::close(cx, ex).unwrap();
+        }
+
+        // Importing a signaled READ fence must not clobber the pending read fence.
+        assert_eq!(
+            sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 1, ready),
+            Ok(ready)
+        );
+        let ex_w = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 2, -1).unwrap();
+        assert_eq!(fence_info(cx, io, ex_w, 0), Ok((0, 1)));
+        fs::close(cx, ex_w).unwrap();
+
+        // 4. Retire the read fence: all exports are now signaled.
+        assert!(guests.context(0).retire_one());
+        for flags in [1u32, 2, 3] {
+            let ex = sync_file(cx, io, fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, flags, -1).unwrap();
+            assert_eq!(fence_info(cx, io, ex, 0), Ok((1, 1)), "flags={flags}");
+            fs::close(cx, ex).unwrap();
+        }
+    });
+}
+
+#[test]
+fn dma_buf_ppoll_and_epoll_follow_write_and_read_fences() {
+    with_guest(true, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE, PAGE).unwrap();
+        let fd = export(cx, io, render, handle, DRM_RDWR).unwrap();
+        let all = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
+
+        // No fence: immediately readable and writable.
+        assert_eq!(ppoll_one(cx, io, fd, all, 0), (1, all));
+
+        let ep = poll::epoll_create1(cx, 0).unwrap() as i32;
+        epoll_ctl_event(cx, io, ep, EPOLL_CTL_ADD, fd, all as u32, 42);
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), Some((all as u32, 42)));
+
+        // Unsignaled write fence: neither readable nor writable.
+        let wf = execbuffer(cx, io, render, &[handle], true).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf).unwrap();
+        assert_eq!(ppoll_one(cx, io, fd, all, 0), (0, 0));
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
+
+        // Also attach an unsignaled read fence.
+        let rf = execbuffer(cx, io, render, &[handle], true).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 1, rf).unwrap();
+        assert_eq!(ppoll_one(cx, io, fd, all, 0), (0, 0));
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
+
+        // Retire write fence while read fence stays pending:
+        // POLLIN|POLLRDNORM is ready, POLLOUT|POLLWRNORM is still blocked!
+        assert!(guests.context(0).retire_one());
+        assert_eq!(ppoll_one(cx, io, fd, all, 0), (1, POLLIN | POLLRDNORM));
+        assert_eq!(ppoll_one(cx, io, fd, POLLOUT | POLLWRNORM, 0), (0, 0));
+        assert_eq!(
+            epoll_wait_one(cx, io, ep, 0),
+            Some(((POLLIN | POLLRDNORM) as u32, 42))
+        );
+        epoll_ctl_event(
+            cx,
+            io,
+            ep,
+            EPOLL_CTL_MOD,
+            fd,
+            (POLLOUT | POLLWRNORM) as u32,
+            43,
+        );
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
+
+        // Retire read fence on a background thread while epoll_pwait is blocked on POLLOUT!
+        let ctx = guests.context(0);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(ctx.retire_one());
+        });
+        assert_eq!(
+            epoll_wait_one(cx, io, ep, 2000),
+            Some(((POLLOUT | POLLWRNORM) as u32, 43))
+        );
+        t.join().unwrap();
+
+        // Now test blocking ppoll woken by a background thread signaling a write fence, even if
+        // another thread replaces the fence slot (dropping DmaBuf's OwnedFd) while sleeping.
+        let dmabuf = match &cx.fds().get(fd).unwrap().borrow().kind {
+            FileKind::DmaBuf(d) => d.clone(),
+            _ => panic!("expected DmaBuf"),
+        };
+        let wf2 = execbuffer(cx, io, render, &[handle], true).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf2).unwrap();
+        let ctx = guests.context(0);
+        let dmabuf_bg = dmabuf.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            // Replace the write slot with a fresh unsignaled pipe so DmaBuf drops the original
+            // OwnedFd while ppoll is sleeping on its cloned OwnedFd, then signal both.
+            let (new_r, new_w) = appine_hal::pipe_nonblock().unwrap();
+            dmabuf_bg.set_fence(new_r);
+            assert!(ctx.retire_one());
+            appine_hal::write(new_w.as_raw_fd(), b"1").unwrap();
+        });
+        assert_eq!(
+            ppoll_one(cx, io, fd, POLLIN | POLLRDNORM, 2000),
+            (1, POLLIN | POLLRDNORM)
+        );
+        t.join().unwrap();
+
+        // Edge-triggered epoll on DmaBuf: fires once when ready, silent until new fence signals.
+        epoll_ctl_event(cx, io, ep, EPOLL_CTL_MOD, fd, (POLLIN as u32) | EPOLLET, 44);
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), Some((POLLIN as u32, 44)));
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
+        let wf3 = execbuffer(cx, io, render, &[handle], true).unwrap();
+        sync_file(cx, io, fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, wf3).unwrap();
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
+        assert!(guests.context(0).retire_one());
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), Some((POLLIN as u32, 44)));
+        assert_eq!(epoll_wait_one(cx, io, ep, 0), None);
+    });
+}
+
+#[test]
+fn prime_import_and_fd_returning_ioctls_do_not_leak_on_efault() {
+    with_guest(true, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let other = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE | BLOB_MAPPABLE, PAGE).unwrap();
+        let dmabuf_fd = export(cx, io, render, handle, DRM_CLOEXEC | DRM_RDWR).unwrap();
+
+        // Allocate a page we can populate and then make read-only via mprotect.
+        let ro = mem::mmap(
+            cx,
+            0,
+            PAGE,
+            READ | WRITE,
+            MAP_PRIVATE | crate::mm::flags::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+        .unwrap();
+
+        // 1. DRM_IOCTL_PRIME_FD_TO_HANDLE on a read-only mapping must fail with EFAULT without
+        //    leaking a GEM handle or host Resource.
+        let mut import_req = [0u8; 12];
+        import_req[8..].copy_from_slice(&dmabuf_fd.to_le_bytes());
+        write(cx, ro, &import_req);
+        mem::mprotect(cx, ro, PAGE, READ).unwrap();
+        let before_resources = guests.log().live_resources.load(Ordering::SeqCst);
+        assert_eq!(
+            fs::ioctl(cx, other, DRM_PRIME_FD_TO_HANDLE, ro),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(
+            guests.log().live_resources.load(Ordering::SeqCst),
+            before_resources,
+            "host resource must be dropped on EFAULT"
+        );
+        // A valid import afterwards still imports cleanly and produces a usable handle.
+        let imported = import(cx, io, other, dmabuf_fd).unwrap();
+        assert_eq!(info(cx, io, other, imported).1, PAGE as u32);
+        assert_eq!(
+            guests.log().live_resources.load(Ordering::SeqCst),
+            before_resources + 1
+        );
+
+        // 2. DRM_IOCTL_PRIME_HANDLE_TO_FD on a read-only mapping must not leak an fd slot.
+        mem::mprotect(cx, ro, PAGE, READ | WRITE).unwrap();
+        let mut export_req = [0u8; 12];
+        export_req[..4].copy_from_slice(&handle.to_le_bytes());
+        export_req[4..8].copy_from_slice(&DRM_CLOEXEC.to_le_bytes());
+        write(cx, ro, &export_req);
+        mem::mprotect(cx, ro, PAGE, READ).unwrap();
+        let next_fd = cx.reserve_fd().unwrap();
+        cx.fds_mut().unreserve(next_fd);
+        assert_eq!(
+            fs::ioctl(cx, render, DRM_PRIME_HANDLE_TO_FD, ro),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(cx.fds().get(next_fd).err(), Some(Errno::EBADF));
+        let probed = cx.reserve_fd().unwrap();
+        cx.fds_mut().unreserve(probed);
+        assert_eq!(
+            probed, next_fd,
+            "reserved fd slot must be released on EFAULT"
+        );
+
+        // 3. DMA_BUF_IOCTL_EXPORT_SYNC_FILE on a read-only mapping must not leak an fd slot.
+        mem::mprotect(cx, ro, PAGE, READ | WRITE).unwrap();
+        let mut sync_req = [0u8; 8];
+        sync_req[..4].copy_from_slice(&1u32.to_le_bytes());
+        sync_req[4..].copy_from_slice(&(-1i32).to_le_bytes());
+        write(cx, ro, &sync_req);
+        mem::mprotect(cx, ro, PAGE, READ).unwrap();
+        assert_eq!(
+            fs::ioctl(cx, dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, ro),
+            Err(Errno::EFAULT)
+        );
+        let probed = cx.reserve_fd().unwrap();
+        cx.fds_mut().unreserve(probed);
+        assert_eq!(probed, next_fd);
+
+        // 4. VIRTGPU_EXECBUFFER with out-fence on a read-only mapping must not leak an fd slot.
+        mem::mprotect(cx, ro, PAGE, READ | WRITE).unwrap();
+        let mut exec_req = [0u8; 64];
+        exec_req[..4].copy_from_slice(&2u32.to_le_bytes());
+        exec_req[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+        write(cx, ro, &exec_req);
+        mem::mprotect(cx, ro, PAGE, READ).unwrap();
+        assert_eq!(
+            fs::ioctl(cx, render, VIRTGPU_EXECBUFFER, ro),
+            Err(Errno::EFAULT)
+        );
+        let probed = cx.reserve_fd().unwrap();
+        cx.fds_mut().unreserve(probed);
+        assert_eq!(probed, next_fd);
+    });
+}
+
+#[test]
+fn dma_buf_and_render_boundary_checks() {
+    with_guest(true, |cx, io, guests| {
+        // Simulate a host mapping larger than the guest blob size (e.g. 16 KiB page alignment).
+        guests
+            .log()
+            .min_mapping_size
+            .store(4 * PAGE as usize, Ordering::SeqCst);
+        let render = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE | BLOB_MAPPABLE, PAGE).unwrap();
+        let offset = map_offset(cx, io, render, handle).unwrap();
+
+        // RenderFile::mapping must bound page-rounded len by gem.size, not just m.size().
+        assert_eq!(
+            mem::mmap(cx, 0, 2 * PAGE, READ | WRITE, MAP_SHARED, render, offset),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            mem::mmap(cx, 0, PAGE + 1, READ | WRITE, MAP_SHARED, render, offset),
+            Err(Errno::EINVAL)
+        );
+        assert!(mem::mmap(cx, 0, PAGE, READ | WRITE, MAP_SHARED, render, offset).is_ok());
+
+        // READ_IMPLIES_EXEC personality must not inject PROT_EXEC and fail mmap on DmaBuf/Render.
+        let rw = export(cx, io, render, handle, DRM_RDWR).unwrap();
+        let ro = export(cx, io, render, handle, 0).unwrap();
+        cx.t.group.borrow_mut().personality |= crate::process::READ_IMPLIES_EXEC;
+        assert!(mem::mmap(cx, 0, PAGE, READ, MAP_SHARED, rw, 0).is_ok());
+        assert!(mem::mmap(cx, 0, PAGE, READ, MAP_SHARED, ro, 0).is_ok());
+        assert!(mem::mmap(cx, 0, PAGE, READ, MAP_SHARED, render, offset).is_ok());
+        // Explicit PROT_EXEC is still rejected with EINVAL.
+        assert_eq!(
+            mem::mmap(
+                cx,
+                0,
+                PAGE,
+                READ | appine_engine::prot::EXEC,
+                MAP_SHARED,
+                rw,
+                0
+            ),
+            Err(Errno::EINVAL)
+        );
+
+        // read/write on DmaBuf return EINVAL (and write on O_RDONLY returns EBADF).
+        assert_eq!(fs::read(cx, rw, io, 16), Err(Errno::EINVAL));
+        assert_eq!(fs::write(cx, rw, io, 16), Err(Errno::EINVAL));
+        assert_eq!(fs::read(cx, ro, io, 16), Err(Errno::EINVAL));
+        assert_eq!(fs::write(cx, ro, io, 16), Err(Errno::EBADF));
+    });
 }

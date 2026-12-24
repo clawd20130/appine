@@ -1,10 +1,11 @@
 //! Guest dma-bufs: the files `DRM_IOCTL_PRIME_HANDLE_TO_FD` makes for a shareable blob
 //! (`syscall/gpu.rs`). They are not host fds. Every export, import and Wayland send of one host
 //! buffer shares one [`DmaBuf`], so its inode number is the buffer's identity.
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use appine_engine::PAGE_SIZE;
 
@@ -13,13 +14,33 @@ use crate::gpu::{Mapping, SharedBuffer};
 
 /// `DMA_BUF_NAME_LEN`: a name `DMA_BUF_SET_NAME` keeps, with its NUL.
 pub(crate) const NAME_LEN: usize = 32;
+/// `DMA_BUF_SYNC_READ`: read-direction sync flag.
+pub(crate) const SYNC_READ: u32 = 1;
+/// `DMA_BUF_SYNC_WRITE`: write-direction sync flag.
+pub(crate) const SYNC_WRITE: u32 = 2;
+/// `DMA_BUF_SYNC_RW`: read and write sync flags.
+pub(crate) const SYNC_RW: u32 = SYNC_READ | SYNC_WRITE;
+
+/// Pending write and read fences attached via `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`.
+///
+/// Tracks one unsignaled fence slot per direction: readers wait on `write`, while writers wait on
+/// both `write` and `read`.
+#[derive(Default)]
+struct Fences {
+    write: Option<OwnedFd>,
+    read: Option<OwnedFd>,
+    /// Incremented whenever an unsignaled write fence is attached.
+    write_gen: u64,
+    /// Incremented whenever an unsignaled read fence is attached.
+    read_gen: u64,
+}
 
 /// One host buffer as the guest's dma-buf files see it.
 pub struct DmaBuf {
     ino: u64,
     buffer: Arc<dyn SharedBuffer>,
-    /// The fence `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` attached last. Only the latest is kept.
-    fence: Mutex<Option<OwnedFd>>,
+    /// Write and read fences attached via `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`.
+    fences: Mutex<Fences>,
     /// Set by `DMA_BUF_SET_NAME`, without the NUL.
     name: Mutex<Vec<u8>>,
 }
@@ -37,6 +58,24 @@ pub(crate) fn host_errno(e: std::io::Error) -> Errno {
     e.raw_os_error().map_or(Errno::EIO, Errno)
 }
 
+/// Whether a GPU fence fd (a pipe whose read end turns readable on retirement) has signaled.
+pub(crate) fn fence_signaled(fd: RawFd) -> bool {
+    let mut p = [(fd, 1i16, 0i16)];
+    loop {
+        match appine_hal::poll(&mut p, Some(Duration::ZERO)) {
+            Ok(n) => return n > 0,
+            Err(e) if e == Errno::EINTR.0 => continue,
+            Err(_) => return true,
+        }
+    }
+}
+
+fn prune_signaled(slot: &mut Option<OwnedFd>) {
+    if slot.as_ref().is_some_and(|f| fence_signaled(f.as_raw_fd())) {
+        *slot = None;
+    }
+}
+
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -48,7 +87,7 @@ impl DmaBuf {
         Arc::new(Self {
             ino: NEXT.fetch_add(1, Ordering::Relaxed),
             buffer,
-            fence: Mutex::new(None),
+            fences: Mutex::new(Fences::default()),
             name: Mutex::new(Vec::new()),
         })
     }
@@ -68,17 +107,112 @@ impl DmaBuf {
         &self.buffer
     }
 
-    /// The fence to export: a duplicate of the attached one, if any.
+    /// The pending write fence readers (such as the compositor) must wait on, if any.
     pub fn fence(&self) -> Result<Option<OwnedFd>, Errno> {
-        locked(&self.fence)
+        let mut fences = locked(&self.fences);
+        prune_signaled(&mut fences.write);
+        fences
+            .write
             .as_ref()
             .map(|f| f.try_clone().map_err(host_errno))
             .transpose()
     }
 
-    /// Attaches `fence` as the latest one (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`).
+    /// Attaches `fence` as a write fence (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` with
+    /// `DMA_BUF_SYNC_WRITE`).
     pub fn set_fence(&self, fence: OwnedFd) {
-        *locked(&self.fence) = Some(fence);
+        self.import_fence(SYNC_WRITE, fence);
+    }
+
+    /// Attaches `fence` for `flags` (`DMA_BUF_SYNC_READ`, `DMA_BUF_SYNC_WRITE`, or
+    /// `DMA_BUF_SYNC_RW`).
+    ///
+    /// Matches Linux's `dma_buf_import_sync_file` direction mapping: `DMA_BUF_SYNC_WRITE`
+    /// (including `DMA_BUF_SYNC_RW`) targets the write slot, while `DMA_BUF_SYNC_READ` targets
+    /// only the read slot without disturbing the write slot. An already-signaled fence never
+    /// overwrites an unsignaled fence; when both the existing slot and incoming fence are
+    /// unsignaled, this single-slot tracker keeps the newer unsignaled fence.
+    ///
+    /// Returns `true` if a new unsignaled fence was installed.
+    pub(crate) fn import_fence(&self, flags: u32, fence: OwnedFd) -> bool {
+        let incoming_signaled = fence_signaled(fence.as_raw_fd());
+        let mut fences = locked(&self.fences);
+        let fences = &mut *fences;
+        let (slot, generation) = if flags & SYNC_WRITE != 0 {
+            (&mut fences.write, &mut fences.write_gen)
+        } else {
+            (&mut fences.read, &mut fences.read_gen)
+        };
+        prune_signaled(slot);
+        if incoming_signaled {
+            return false;
+        }
+        *slot = Some(fence);
+        *generation += 1;
+        true
+    }
+
+    /// Exports a cloned pending fence for `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`:
+    /// - `DMA_BUF_SYNC_READ` exports only the pending write fence.
+    /// - `DMA_BUF_SYNC_WRITE` / `DMA_BUF_SYNC_RW` exports a pending write or read fence,
+    ///   preferring an unsignaled write fence when both are pending.
+    pub(crate) fn export_fence(&self, flags: u32) -> Result<Option<OwnedFd>, Errno> {
+        let mut fences = locked(&self.fences);
+        prune_signaled(&mut fences.write);
+        if let Some(f) = &fences.write {
+            return f.try_clone().map(Some).map_err(host_errno);
+        }
+        if flags & SYNC_WRITE != 0 {
+            prune_signaled(&mut fences.read);
+            if let Some(f) = &fences.read {
+                return f.try_clone().map(Some).map_err(host_errno);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns `(write_pending, read_pending)` after pruning any already-signaled fences.
+    pub(crate) fn poll_pending(&self) -> (bool, bool) {
+        let mut fences = locked(&self.fences);
+        prune_signaled(&mut fences.write);
+        prune_signaled(&mut fences.read);
+        (fences.write.is_some(), fences.read.is_some())
+    }
+
+    /// Clones a pending fence that blocks the requested `POLLIN` / `POLLOUT` readiness, or returns
+    /// `Ok(None)` if the requested readiness is already available (or neither was requested).
+    pub(crate) fn pending_fence(
+        &self,
+        want_in: bool,
+        want_out: bool,
+    ) -> Result<Option<OwnedFd>, Errno> {
+        if !want_in && !want_out {
+            return Ok(None);
+        }
+        let mut fences = locked(&self.fences);
+        prune_signaled(&mut fences.write);
+        if let Some(f) = &fences.write {
+            return f.try_clone().map(Some).map_err(host_errno);
+        }
+        if want_in {
+            return Ok(None);
+        }
+        prune_signaled(&mut fences.read);
+        if let Some(f) = &fences.read {
+            return f.try_clone().map(Some).map_err(host_errno);
+        }
+        Ok(None)
+    }
+
+    /// Directional fence-import generations for `EPOLLET` (`[read_dir, write_dir]`).
+    pub(crate) fn arrivals(&self) -> [u64; 2] {
+        let fences = locked(&self.fences);
+        [fences.write_gen, fences.write_gen + fences.read_gen]
+    }
+
+    /// Wake object signaled when a new unsignaled fence is imported onto this buffer.
+    pub(crate) fn wake_object(&self) -> crate::kernel::wake::Object {
+        crate::kernel::wake::of_value(self)
     }
 
     /// The path its files and mappings show (`dmabuffs_dname`).

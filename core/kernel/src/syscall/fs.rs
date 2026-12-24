@@ -6329,7 +6329,11 @@ fn local_read(f: &mut OpenFile, buf: &mut [u8], offset: Option<u64>) -> Result<u
         }
         FileKind::Directory { .. } => return Err(Errno::EISDIR),
         FileKind::FsContext(ctx) => return ctx.borrow_mut().read_log(buf),
-        FileKind::Epoll(_) | FileKind::Pidfd(_) | FileKind::SeccompNotify(_) | FileKind::Bpf(_) => {
+        FileKind::Epoll(_)
+        | FileKind::Pidfd(_)
+        | FileKind::SeccompNotify(_)
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => {
             return Err(Errno::EINVAL);
         }
         _ => return Err(Errno::EBADF),
@@ -6922,7 +6926,8 @@ fn local_write(
         | FileKind::MessageQueue(_)
         | FileKind::SeccompNotify(_)
         | FileKind::FsContext(_)
-        | FileKind::Bpf(_) => Err(Errno::EINVAL),
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => Err(Errno::EINVAL),
         _ => Err(Errno::EBADF),
     }
 }
@@ -7801,13 +7806,16 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         FileKind::Device {
             block: Some(open), ..
         } => return super::loopdev::seek(&open.dev, pos, offset, whence),
-        // `dma_buf_llseek`: only the size can be asked for, and the position does not move
+        // `dma_buf_llseek`: only `(0, SEEK_END)` and `(0, SEEK_SET)` are allowed, updating `f_pos`
+        // via `vfs_setpos`.
         FileKind::DmaBuf(d) => {
-            return match (whence, offset) {
-                (SEEK_END, 0) => Ok(d.size()),
-                (SEEK_SET, 0) => Ok(0),
-                _ => Err(Errno::EINVAL),
+            let new = match (whence, offset) {
+                (SEEK_END, 0) => d.size(),
+                (SEEK_SET, 0) => 0,
+                _ => return Err(Errno::EINVAL),
             };
+            *pos = new;
+            return Ok(new);
         }
         // As with Linux's /dev/null and the like, seek always succeeds and stays at 0
         FileKind::Render { .. }
