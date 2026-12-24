@@ -31,31 +31,20 @@ const VIRTGPU_MAP: u32 = 0xc0106441;
 const VIRTGPU_RESOURCE_INFO: u32 = 0xc0106445;
 const VIRTGPU_EXECBUFFER: u32 = 0xc0406442;
 
-/// The commands above. As in Linux's `drm_ioctl`, a command is found by its type and number
-/// alone, and its argument is copied by the caller's size ([`Arg`]). uapi structs grow at the
-/// end, so a guest built with newer headers passes a larger struct (Mesa 26.2's
-/// RESOURCE_CREATE_BLOB has the blob_hints and pad2 of Linux 7.2), and an older one a smaller
-/// struct (EXECBUFFER before Linux 6.6's syncobjs).
-const COMMANDS: [u32; 12] = [
-    DRM_VERSION,
-    DRM_GET_CAP,
-    DRM_GEM_CLOSE,
-    DRM_PRIME_HANDLE_TO_FD,
-    DRM_PRIME_FD_TO_HANDLE,
-    VIRTGPU_GETPARAM,
-    VIRTGPU_GET_CAPS,
-    VIRTGPU_CONTEXT_INIT,
-    VIRTGPU_RESOURCE_CREATE_BLOB,
-    VIRTGPU_MAP,
-    VIRTGPU_RESOURCE_INFO,
-    VIRTGPU_EXECBUFFER,
-];
 /// `_IOC_DIR` and `_IOC_SIZE`; the rest of a command is its type and number.
 const IOC_DIR_SIZE_MASK: u32 = 0xc000_0000 | 0x3fff_0000;
 /// `_IOC_WRITE`: the argument is copied in.
 const IOC_IN: u32 = 1 << 30;
 /// `_IOC_READ`: the argument is copied back out.
 const IOC_OUT: u32 = 2 << 30;
+
+/// Type and number of an ioctl command, ignoring `_IOC_DIR` and `_IOC_SIZE`. As in Linux's
+/// `drm_ioctl`, render-node commands match on this key alone and copy arguments by the caller's
+/// size ([`Arg`]), so newer uapi structs (such as Mesa 26.2's 56-byte RESOURCE_CREATE_BLOB) and
+/// older ones (such as the 40-byte EXECBUFFER before Linux 6.6's syncobjs) share the same arm.
+const fn ioc_key(cmd: u32) -> u32 {
+    cmd & !IOC_DIR_SIZE_MASK
+}
 
 /// DRM_CAP_PRIME's DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT.
 const PRIME_IMPORT_EXPORT: u64 = 3;
@@ -296,6 +285,8 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let ctx = file.context()?;
+    // Fail early if handle space is exhausted, before submitting any embedded command.
+    file.next.get().checked_add(1).ok_or(Errno::ENOSPC)?;
     // Linux's virtio_gpu_resource_create_blob_ioctl submits the command to the context ahead of
     // the create, without a fence or buffers. Venus puts there the wait for the ring that
     // allocates the blob's memory.
@@ -456,15 +447,12 @@ fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
 }
 
 pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) -> SysResult {
-    let cmd = COMMANDS
-        .into_iter()
-        .find(|c| c & !IOC_DIR_SIZE_MASK == request & !IOC_DIR_SIZE_MASK)
-        .unwrap_or(request);
-    let arg = Arg::new(arg, request, cmd);
-    match cmd {
-        DRM_VERSION => version(cx, &arg),
+    let arg = |cmd| Arg::new(arg, request, cmd);
+    match ioc_key(request) {
+        k if k == ioc_key(DRM_VERSION) => version(cx, &arg(DRM_VERSION)),
         // DRM_IOCTL_GET_CAP: PRIME only with the dma-buf switch; kernel syncobjs never.
-        DRM_GET_CAP => {
+        k if k == ioc_key(DRM_GET_CAP) => {
+            let arg = arg(DRM_GET_CAP);
             let req: [u8; 16] = arg.get(cx)?;
             let value = match u64_at(&req, 0) {
                 5 if file.dmabuf => PRIME_IMPORT_EXPORT,
@@ -474,7 +462,8 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) 
             arg.put(cx, 8, value.to_le_bytes())?;
             Ok(0)
         }
-        VIRTGPU_GETPARAM => {
+        k if k == ioc_key(VIRTGPU_GETPARAM) => {
+            let arg = arg(VIRTGPU_GETPARAM);
             let req: [u8; 16] = arg.get(cx)?;
             let value: u32 = match u64_at(&req, 0) {
                 1..=4 | 6 => 1,
@@ -485,7 +474,8 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) 
             put(cx, u64_at(&req, 8), value.to_le_bytes())?;
             Ok(0)
         }
-        VIRTGPU_GET_CAPS => {
+        k if k == ioc_key(VIRTGPU_GET_CAPS) => {
+            let arg = arg(VIRTGPU_GET_CAPS);
             let req: [u8; 24] = arg.get(cx)?;
             if u32_at(&req, 0) != VENUS || u32_at(&req, 4) != 0 {
                 return Err(Errno::EINVAL);
@@ -495,20 +485,28 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) 
             cx.write_user(UserSlice::new(u64_at(&req, 8), len), &caps[..len])?;
             Ok(0)
         }
-        VIRTGPU_CONTEXT_INIT => init(cx, file, &arg),
-        VIRTGPU_RESOURCE_CREATE_BLOB => create(cx, file, &arg),
-        VIRTGPU_MAP | VIRTGPU_RESOURCE_INFO => {
+        k if k == ioc_key(VIRTGPU_CONTEXT_INIT) => init(cx, file, &arg(VIRTGPU_CONTEXT_INIT)),
+        k if k == ioc_key(VIRTGPU_RESOURCE_CREATE_BLOB) => {
+            create(cx, file, &arg(VIRTGPU_RESOURCE_CREATE_BLOB))
+        }
+        k if k == ioc_key(VIRTGPU_MAP) || k == ioc_key(VIRTGPU_RESOURCE_INFO) => {
+            let is_map = k == ioc_key(VIRTGPU_MAP);
+            let arg = arg(if is_map {
+                VIRTGPU_MAP
+            } else {
+                VIRTGPU_RESOURCE_INFO
+            });
             let mut req: [u8; 16] = arg.get(cx)?;
-            let id = u32_at(&req, if cmd == VIRTGPU_MAP { 8 } else { 0 });
+            let id = u32_at(&req, if is_map { 8 } else { 0 });
             let (size, mappable) = {
                 let gems = file.gems.borrow();
                 let gem = gems.get(&id).ok_or(Errno::ENOENT)?;
                 (gem.size, gem.mapping.is_some())
             };
-            if cmd == VIRTGPU_MAP && !mappable {
+            if is_map && !mappable {
                 return Err(Errno::EINVAL);
             }
-            if cmd == VIRTGPU_MAP {
+            if is_map {
                 req[..8].copy_from_slice(&((id as u64) << 32).to_le_bytes());
             } else {
                 req[4..8].copy_from_slice(&id.to_le_bytes());
@@ -518,10 +516,11 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) 
             arg.put(cx, 0, req)?;
             Ok(0)
         }
-        VIRTGPU_EXECBUFFER => submit(cx, file, &arg),
+        k if k == ioc_key(VIRTGPU_EXECBUFFER) => submit(cx, file, &arg(VIRTGPU_EXECBUFFER)),
         // The resource is released once no EXECBUFFER in flight or mmap holds it; a dma-buf
         // keeps the host buffer.
-        DRM_GEM_CLOSE => {
+        k if k == ioc_key(DRM_GEM_CLOSE) => {
+            let arg = arg(DRM_GEM_CLOSE);
             let req: [u8; 8] = arg.get(cx)?;
             let id = u32_at(&req, 0);
             let gem = file.gems.borrow_mut().remove(&id).ok_or(Errno::ENOENT)?;
@@ -530,8 +529,12 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) 
             }
             Ok(0)
         }
-        DRM_PRIME_HANDLE_TO_FD if file.dmabuf => export(cx, file, &arg),
-        DRM_PRIME_FD_TO_HANDLE if file.dmabuf => import(cx, file, &arg),
+        k if k == ioc_key(DRM_PRIME_HANDLE_TO_FD) && file.dmabuf => {
+            export(cx, file, &arg(DRM_PRIME_HANDLE_TO_FD))
+        }
+        k if k == ioc_key(DRM_PRIME_FD_TO_HANDLE) && file.dmabuf => {
+            import(cx, file, &arg(DRM_PRIME_FD_TO_HANDLE))
+        }
         _ => {
             crate::stub::ioctl(cx, request, "virtio_gpu");
             Err(Errno::ENOTTY)
