@@ -658,6 +658,7 @@ pub mod zwp_linux_dmabuf_v1 {
     pub const EVT_FORMAT: u16 = 0;
     pub const EVT_MODIFIER: u16 = 1;
 
+    pub const CREATE_IMMED_SINCE_VERSION: u32 = 2;
     pub const MODIFIER_SINCE_VERSION: u32 = 3;
     pub const FEEDBACK_SINCE_VERSION: u32 = 4;
 }

@@ -18,7 +18,7 @@ use std::ffi::{CStr, c_char};
 use std::time::{Duration, Instant};
 
 use appine_kernel::dmabuf::DmaBuf;
-use appine_wayland::dmabuf::{ahb_layout_fits, is_bgra_format};
+use appine_wayland::dmabuf::{ahb_blob_fits, ahb_layout_fits, is_bgra_format};
 use appine_wayland::{
     BufferReleaseToken, DmaBufBuffer, DmabufPlatform, FramePathStats, FrameUploads,
 };
@@ -121,6 +121,9 @@ type ClientWaitSync = unsafe extern "C" fn(EGLDisplay, EglSync, EGLint, u64) -> 
 
 /// A layer's upload ack: what `Compositor::finish_frame_upload` takes.
 type Ack = (u64, u64, BufferReleaseToken);
+/// A GPU-copied layer's upload ack paired with the [`DmaBuf`] that must stay alive until the
+/// copy's EGL fence signals.
+pub(super) type Copied = (Ack, Arc<DmaBuf>);
 
 /// Loads an EGL or GL extension function; `T` is its function pointer type.
 unsafe fn proc_address<T: Copy>(name: &CStr) -> Option<T> {
@@ -153,11 +156,13 @@ impl EglFns {
     unsafe fn load(fence_sync: bool) -> Option<Self> {
         unsafe {
             let sync = if fence_sync {
-                Some((
-                    proc_address::<CreateSync>(c"eglCreateSyncKHR")?,
-                    proc_address::<DestroySync>(c"eglDestroySyncKHR")?,
-                    proc_address::<ClientWaitSync>(c"eglClientWaitSyncKHR")?,
-                ))
+                (|| -> Option<_> {
+                    Some((
+                        proc_address::<CreateSync>(c"eglCreateSyncKHR")?,
+                        proc_address::<DestroySync>(c"eglDestroySyncKHR")?,
+                        proc_address::<ClientWaitSync>(c"eglClientWaitSyncKHR")?,
+                    ))
+                })()
             } else {
                 None
             };
@@ -179,12 +184,17 @@ struct Imported {
     image: EglImage,
     tex: GLuint,
     target: GLenum,
+    ahb_width: u32,
+    ahb_height: u32,
 }
 
-/// Copies queued before one EGL fence, whose buffers are released when it signals.
+/// Copies queued before one EGL fence, whose buffers are released when it signals. `dmabufs`
+/// keeps each source `DmaBuf` strong count > 1 so [`DmabufImport::prune`] cannot destroy its
+/// EGLImage or GL texture while the GPU copy is still in flight.
 struct Inflight {
     sync: EglSync,
     acks: Vec<Ack>,
+    _dmabufs: Vec<Arc<DmaBuf>>,
 }
 
 /// The import state of one GL context.
@@ -299,7 +309,7 @@ impl DmabufImport {
                 }
                 glGenFramebuffers(1, &mut fbo);
             }
-            if copy_2d == 0 && copy_external == 0 {
+            if (copy_2d == 0 && copy_external == 0) || fbo == 0 {
                 egl = None;
             }
             eprintln!(
@@ -417,11 +427,20 @@ unsafe fn import_image(
         image: ptr::null_mut(),
         tex: 0,
         target: GL_TEXTURE_2D,
+        ahb_width: 0,
+        ahb_height: 0,
     };
     let Some(ahb) = crate::gpu::ahb_of(dmabuf.buffer()) else {
         return imported;
     };
     unsafe {
+        let mut desc = AHardwareBufferDesc::default();
+        AHardwareBuffer_describe(ahb.as_ptr().cast(), &mut desc);
+        if desc.width == 0 || desc.height == 0 {
+            return imported;
+        }
+        imported.ahb_width = desc.width;
+        imported.ahb_height = desc.height;
         let client = (egl.get_native_client_buffer)(ahb.as_ptr().cast());
         if client.is_null() {
             return imported;
@@ -467,6 +486,8 @@ unsafe fn import_image(
             glBindTexture(target, 0);
             glDeleteTextures(1, &tex);
         }
+        (egl.destroy_image)(display, image);
+        imported.image = ptr::null_mut();
     }
     imported
 }
@@ -487,16 +508,16 @@ impl DmabufPlatform for AhbPlatform {
             // The decoder's image AHBs: AR24/XR24 are B8G8R8A8, AB24/XB24 R8G8B8A8 or R8G8B8X8.
             AHB_FORMAT_B8G8R8A8 => is_bgra_format(format) && fits(),
             AHB_FORMAT_R8G8B8A8 | AHB_FORMAT_R8G8B8X8 => !is_bgra_format(format) && fits(),
-            // A linear buffer (Mesa's PRIME blit target): EGL cannot import it, the CPU path
-            // reads it with the guest's layout, which the compositor checked against its size.
-            AHB_FORMAT_BLOB => true,
+            // A linear buffer (Mesa's PRIME blit target): EGL cannot import it; the CPU path
+            // locks the AHB and reads `stride * height` bytes.
+            AHB_FORMAT_BLOB => ahb_blob_fits(width, height, stride, d.width, d.height, d.layers),
             _ => false,
         };
         if !ok {
             eprintln!(
                 "appine-display: dma-buf {width}x{height} format 0x{format:08x} stride {stride} \
-                 refused: AHB {}x{} stride {} format {}",
-                d.width, d.height, d.stride, d.format
+                 refused: AHB {}x{} layers {} stride {} format {}",
+                d.width, d.height, d.layers, d.stride, d.format
             );
         }
         ok
@@ -543,6 +564,13 @@ impl GlRenderer {
         }
     }
 
+    /// Resets per-pass retry state before `upload_snapshot` inspects the current layers.
+    pub(super) fn begin_import_pass(&mut self) {
+        if let Some(import) = self.import.as_mut() {
+            import.retry = false;
+        }
+    }
+
     /// Uploads one dma-buf layer: a GPU copy from its image, whose ack goes to `copied` (to be
     /// fenced), or a CPU upload, whose ack goes to `uploaded`; or nothing yet if its fence is
     /// pending.
@@ -551,7 +579,7 @@ impl GlRenderer {
         layer: &SceneLayer,
         buf: &Arc<DmaBufBuffer>,
         uploaded: &mut Vec<Ack>,
-        copied: &mut Vec<Ack>,
+        copied: &mut Vec<Copied>,
     ) {
         if self.import.is_none() {
             return;
@@ -566,6 +594,29 @@ impl GlRenderer {
         if !size_changed && existing.is_some_and(|t| t.generation == layer.buffer_generation) {
             if !token.is_released() && !token.is_gpu_reading() {
                 uploaded.push(ack());
+            }
+            return;
+        }
+        // Replaced by a newer commit or surface destroy: its successor comes with the next
+        // snapshot.
+        if token.is_superseded() {
+            if let Some(import) = self.import.as_mut() {
+                import.fence_waits.remove(&uid);
+            }
+            return;
+        }
+        // Metadata-only generation bump (opaque_region, viewport, window_geometry, subsurface
+        // order) on the same buffer without pixel damage: keep the existing texture and advance
+        // `generation` without polling fences or re-copying.
+        if !size_changed
+            && (token.is_released() || token.is_gpu_reading())
+            && layer.damage_buffer.is_empty()
+        {
+            if let Some(import) = self.import.as_mut() {
+                import.fence_waits.remove(&uid);
+            }
+            if let Some(t) = self.textures.get_mut(&uid) {
+                t.generation = layer.buffer_generation;
             }
             return;
         }
@@ -591,9 +642,10 @@ impl GlRenderer {
             });
         }
         import.fence_waits.remove(&uid);
-        // Released already: replaced while it waited (its successor comes with the next
-        // snapshot), or acked before the texture was lost (read it again, as wl_shm does).
-        if !token.begin_gpu_read() && self.textures.contains_key(&uid) {
+        // Replaced while waiting for its fence: its successor comes with the next snapshot. If
+        // already released without being superseded (damage-only commit on the same buffer, or
+        // acked before the texture was lost), proceed without emitting a duplicate release.
+        if !token.begin_gpu_read() && token.is_superseded() {
             return;
         }
 
@@ -615,7 +667,7 @@ impl GlRenderer {
 
         let bytes = u64::from(w as u32) * u64::from(h as u32) * 4;
         if unsafe { self.copy_dmabuf(buf, tex_id, needs_alloc) } {
-            copied.push(ack());
+            copied.push((ack(), Arc::clone(buf.dmabuf())));
             self.count(|f| {
                 f.import_layers += 1;
                 f.avoided_bytes += bytes;
@@ -690,13 +742,28 @@ impl GlRenderer {
         let Some(img) = (unsafe { import.image(display, buf.dmabuf()) }) else {
             return false;
         };
-        let (src, target, image) = (img.tex, img.target, img.image);
+        let (src, target, image, ahb_w, ahb_h) = (
+            img.tex,
+            img.target,
+            img.image,
+            img.ahb_width,
+            img.ahb_height,
+        );
+        if ahb_w == 0 || ahb_h == 0 {
+            return false;
+        }
         let (w, h) = (buf.width(), buf.height());
+        let u_max = (w as f32 / ahb_w as f32).clamp(0.0, 1.0);
+        let v_max = (h as f32 / ahb_h as f32).clamp(0.0, 1.0);
         unsafe {
-            glBindTexture(GL_TEXTURE_2D, tex_id);
+            glActiveTexture(GL_TEXTURE0);
             if needs_alloc {
+                glBindTexture(GL_TEXTURE_2D, tex_id);
                 upload_tex_rgba(w, h, Rect::new(0, 0, w, h), true, ptr::null());
             }
+            // Unbind GL_TEXTURE_2D before attaching `tex_id` to the FBO so it is not bound on
+            // unit 0 at the same time on the GL_TEXTURE_EXTERNAL_OES path.
+            glBindTexture(GL_TEXTURE_2D, 0);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferTexture2D(
                 GL_FRAMEBUFFER,
@@ -717,17 +784,17 @@ impl GlRenderer {
             } else {
                 copy_external
             });
-            glActiveTexture(GL_TEXTURE0);
             glBindTexture(target, src);
             // Respecify each time, so the driver samples what the guest wrote since.
             image_target(target, image);
             // Texture row 0 is the buffer's first row, as for wl_shm uploads: framebuffer row 0
-            // samples t = 0.
+            // (NDC y = -1) samples t = 0 and framebuffer row h (NDC y = +1) samples t = v_max,
+            // cropping sub-sized buffers to the top-left `w x h` of the AHB.
             let verts: [f32; 16] = [
-                -1.0, 1.0, 0.0, 1.0, // top-left
+                -1.0, 1.0, 0.0, v_max, // top-left
                 -1.0, -1.0, 0.0, 0.0, // bottom-left
-                1.0, 1.0, 1.0, 1.0, // top-right
-                1.0, -1.0, 1.0, 0.0, // bottom-right
+                1.0, 1.0, u_max, v_max, // top-right
+                1.0, -1.0, u_max, 0.0, // bottom-right
             ];
             glBindVertexArray(vao);
             glBindBuffer(GL_ARRAY_BUFFER, vbo);
@@ -782,12 +849,11 @@ impl GlRenderer {
                     ptr::null(),
                     &mut address,
                 ) == 0
-                    && !address.is_null()
                 {
-                    copy_rows(address.cast());
-                    read = true;
-                }
-                if !address.is_null() {
+                    if !address.is_null() {
+                        copy_rows(address.cast());
+                        read = true;
+                    }
                     AHardwareBuffer_unlock(ahb, ptr::null_mut());
                 }
             }
@@ -821,10 +887,10 @@ impl GlRenderer {
     }
 
     /// Fences this pass's copies: their buffers are released when the fence signals.
-    pub(super) fn fence_copies(&mut self, copied: Vec<Ack>, uploaded: &mut Vec<Ack>) {
+    pub(super) fn fence_copies(&mut self, copied: Vec<Copied>, uploaded: &mut Vec<Ack>) {
         let display = self.display;
         let Some(import) = self.import.as_mut() else {
-            uploaded.extend(copied);
+            uploaded.extend(copied.into_iter().map(|(ack, _)| ack));
             return;
         };
         unsafe {
@@ -833,13 +899,18 @@ impl GlRenderer {
                 let sync = create(display, EGL_SYNC_FENCE_KHR, attribs.as_ptr());
                 glFlush();
                 if !sync.is_null() {
-                    import.inflight.push(Inflight { sync, acks: copied });
+                    let (acks, dmabufs): (Vec<_>, Vec<_>) = copied.into_iter().unzip();
+                    import.inflight.push(Inflight {
+                        sync,
+                        acks,
+                        _dmabufs: dmabufs,
+                    });
                     return;
                 }
             }
             glFinish();
         }
-        uploaded.extend(copied);
+        uploaded.extend(copied.into_iter().map(|(ack, _)| ack));
     }
 
     /// The acks of copies whose fence has signaled.
@@ -864,11 +935,18 @@ impl GlRenderer {
         done
     }
 
-    pub(super) fn prune_imports(&mut self) {
+    pub(super) fn prune_imports(&mut self, live_uids: &HashSet<u64>) {
         let display = self.display;
         if let Some(import) = self.import.as_mut() {
+            import.fence_waits.retain(|uid, _| live_uids.contains(uid));
             import.prune(display);
         }
+    }
+
+    /// Whether the most recent upload pass deferred at least one dma-buf layer on a pending guest
+    /// fence.
+    pub(super) fn imports_retrying(&self) -> bool {
+        self.import.as_ref().is_some_and(|i| i.retry)
     }
 
     /// Whether the render thread should wake on its own: fences or copies are pending.
@@ -879,27 +957,22 @@ impl GlRenderer {
     }
 
     /// Releases buffers whose copies are done, retries layers that waited for their fence, and
-    /// asks for a VSync once they are in.
+    /// asks for a VSync once they are in. Called only on idle poll wakes (not right before a
+    /// VSync or dirty upload pass).
     pub(super) fn service_imports(&mut self, compositor: &Compositor, shared: &DisplayShared) {
-        if self.import.is_none() {
-            return;
-        }
-        let acks = self.poll_inflight();
-        if !acks.is_empty() {
-            compositor.finish_frame_upload(&acks, None);
-        }
-        let Some(import) = self.import.as_mut() else {
+        let Some(import) = self.import.as_ref() else {
             return;
         };
         if !import.retry {
+            let acks = self.poll_inflight();
+            if !acks.is_empty() {
+                compositor.finish_frame_upload(&acks, None);
+            }
             return;
         }
-        import.retry = false;
         let snapshot = compositor.snapshot();
         self.prepare_snapshot(compositor, &snapshot);
-        if !self.import.as_ref().is_some_and(|i| i.retry)
-            && !shared.frame_requested.swap(true, Ordering::AcqRel)
-        {
+        if !self.imports_retrying() && !shared.frame_requested.swap(true, Ordering::AcqRel) {
             shared.notify_frame_requested();
         }
     }

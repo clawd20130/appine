@@ -223,6 +223,9 @@ impl CompositorState {
                 Msg::new(surface_id, payload, &mut client.rx_fds).finish()?;
 
                 if let Some(surf) = client.surfaces.remove(&surface_id) {
+                    if let Some(buf) = &surf.committed.buffer {
+                        client.emit_superseded_release(buf.release_token());
+                    }
                     if let Some(Some(buf)) = &surf.pending.buffer {
                         client.emit_buffer_release(buf.release_token());
                     }

@@ -272,10 +272,13 @@ impl ShmPool {
     }
 }
 
-/// [`BufferReleaseToken`] states: not released yet, being read by the host GPU, released.
+/// [`BufferReleaseToken`] states: low bits track pending / GPU-reading / released; the high bit
+/// records whether a newer commit (or surface destroy) superseded this buffer attachment.
 const TOKEN_PENDING: u8 = 0;
 const TOKEN_READING: u8 = 1;
 const TOKEN_RELEASED: u8 = 2;
+const TOKEN_PHASE_MASK: u8 = 0x3;
+const TOKEN_SUPERSEDED: u8 = 1 << 2;
 
 /// Identifies a client's `wl_buffer` object so the compositor can emit `wl_buffer.release` once
 /// the host renderer has uploaded its pixels.
@@ -295,31 +298,64 @@ impl BufferReleaseToken {
         }
     }
 
-    /// Marks this token released, returning `true` only on the first transition.
+    /// Marks this token released (preserving the superseded bit), returning `true` only on the
+    /// first transition to released.
     pub(crate) fn claim_release(&self) -> bool {
-        self.state.swap(TOKEN_RELEASED, Ordering::AcqRel) != TOKEN_RELEASED
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & TOKEN_PHASE_MASK) == TOKEN_RELEASED {
+                return false;
+            }
+            let next = (cur & TOKEN_SUPERSEDED) | TOKEN_RELEASED;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    /// Like [`Self::claim_release`] for a buffer a commit replaced, but leaves one the host GPU
-    /// still reads ([`Self::begin_gpu_read`]) to the renderer's upload ack.
+    /// Marks this token superseded (replaced by a newer commit or surface destroy) and releases it
+    /// unless the host GPU still reads it ([`Self::begin_gpu_read`]), in which case the renderer's
+    /// upload ack releases it later.
     pub(crate) fn claim_release_unless_reading(&self) -> bool {
-        self.state
-            .compare_exchange(
-                TOKEN_PENDING,
-                TOKEN_RELEASED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & TOKEN_PHASE_MASK;
+            let (next, released_now) = match phase {
+                TOKEN_PENDING => (TOKEN_RELEASED | TOKEN_SUPERSEDED, true),
+                TOKEN_READING => (TOKEN_READING | TOKEN_SUPERSEDED, false),
+                _ => (cur | TOKEN_SUPERSEDED, false),
+            };
+            if cur == next {
+                return false;
+            }
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return released_now,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub fn is_released(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TOKEN_RELEASED
+        (self.state.load(Ordering::Acquire) & TOKEN_PHASE_MASK) == TOKEN_RELEASED
+    }
+
+    /// Whether this buffer was replaced by a newer commit or its surface was destroyed. A
+    /// released token that is not superseded still backs the surface's current committed state
+    /// (for example on a damage-only or metadata-only commit, or after an EGL context recreate).
+    pub fn is_superseded(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & TOKEN_SUPERSEDED) != 0
     }
 
     /// Marks the buffer as read by GPU work that has not finished yet (a dma-buf copy), so that
     /// a commit replacing it does not release it: the renderer's upload ack does, once that work
-    /// is done. Returns `false` if the buffer was released already; it must not be read then.
+    /// is done. Returns `false` if the buffer was already released or superseded.
     pub fn begin_gpu_read(&self) -> bool {
         match self.state.compare_exchange(
             TOKEN_PENDING,
@@ -334,7 +370,7 @@ impl BufferReleaseToken {
 
     /// Whether GPU work started by [`Self::begin_gpu_read`] still awaits its upload ack.
     pub fn is_gpu_reading(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TOKEN_READING
+        (self.state.load(Ordering::Acquire) & TOKEN_PHASE_MASK) == TOKEN_READING
     }
 }
 

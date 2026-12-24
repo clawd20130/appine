@@ -247,11 +247,13 @@ impl FuzzClient {
             self.send_enc_clean(wl_msg!(reg, wl_registry::REQ_BIND; u32(g.name as u32), string(g.interface), u32(ver), u32(id)));
             self.obj.record_global(g.interface, id, usize::MAX);
         }
+        let mut dmabuf_ver = 0;
         if self.dmabuf {
             let ver = 1 + (rng.next_u32() % DMABUF_GLOBAL.version);
             let id = self.alloc_id(rng);
             self.send_enc_clean(wl_msg!(reg, wl_registry::REQ_BIND; u32(DMABUF_GLOBAL.name as u32), string(DMABUF_GLOBAL.interface), u32(ver), u32(id)));
             self.obj.dmabufs.push(id);
+            dmabuf_ver = ver;
         }
 
         if let (Some(&comp_id), Some(&shm_id), Some(&wm_id)) = (
@@ -277,6 +279,8 @@ impl FuzzClient {
             self.send_enc_clean(wl_msg!(pool_id, wl_shm_pool::REQ_CREATE_BUFFER; u32(buf_id), i32(0), i32(w), i32(h), i32(w * 4), u32(wl_shm::FORMAT_ARGB8888)));
             self.obj.buffers.push(buf_id);
             if let Some(&dmabuf) = self.obj.dmabufs.first()
+                && dmabuf_ver
+                    >= appine_wayland::protocol::zwp_linux_dmabuf_v1::CREATE_IMMED_SINCE_VERSION
                 && let Some(id) =
                     self.create_dmabuf_buffer(dmabuf, w, h, DRM_FORMAT_XRGB8888, true, rng)
             {

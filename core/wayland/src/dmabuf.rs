@@ -97,6 +97,26 @@ pub fn ahb_layout_fits(
         && u64::from(stride) == u64::from(desc_stride) * 4
 }
 
+/// Whether an image of `width` by `height` with a row pitch of `stride` bytes fits a linear
+/// `AHARDWAREBUFFER_FORMAT_BLOB` AHB (`desc_width` bytes, `desc_height == 1`, `desc_layers == 1`).
+pub fn ahb_blob_fits(
+    width: i32,
+    height: i32,
+    stride: u32,
+    desc_width: u32,
+    desc_height: u32,
+    desc_layers: u32,
+) -> bool {
+    width > 0
+        && height > 0
+        && desc_height == 1
+        && desc_layers == 1
+        && u64::from(stride) >= u64::from(width as u32) * 4
+        && u64::from(stride)
+            .checked_mul(u64::from(height as u32))
+            .is_some_and(|n| n <= u64::from(desc_width))
+}
+
 /// A `wl_buffer` made from one guest dma-buf: plane 0 at offset 0, LINEAR.
 #[derive(Debug)]
 pub struct DmaBufBuffer {

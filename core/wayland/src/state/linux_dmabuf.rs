@@ -44,22 +44,21 @@ struct CreateArgs {
 }
 
 impl ClientState {
-    /// The deprecated per-format events of a bind before version 4: `modifier` from version 3,
-    /// `format` before it.
+    /// The deprecated per-format events of a bind before version 4: `format` for all versions
+    /// before 4 (`deprecated-since="4"`), plus `modifier` from version 3.
     pub(super) fn send_dmabuf_formats(&self, id: u32, version: u32) {
         if version >= dmabuf::FEEDBACK_SINCE_VERSION {
             return;
         }
         for format in FORMATS {
+            let mut ev = WireEncoder::new(id, dmabuf::EVT_FORMAT);
+            ev.u32(format);
+            self.send(ev);
             if version >= dmabuf::MODIFIER_SINCE_VERSION {
                 let mut ev = WireEncoder::new(id, dmabuf::EVT_MODIFIER);
                 ev.u32(format)
                     .u32((DRM_FORMAT_MOD_LINEAR >> 32) as u32)
                     .u32(DRM_FORMAT_MOD_LINEAR as u32);
-                self.send(ev);
-            } else {
-                let mut ev = WireEncoder::new(id, dmabuf::EVT_FORMAT);
-                ev.u32(format);
                 self.send(ev);
             }
         }
@@ -223,7 +222,10 @@ impl CompositorState {
                 });
                 Ok(())
             }
-            params::REQ_CREATE | params::REQ_CREATE_IMMED => {
+            params::REQ_CREATE | params::REQ_CREATE_IMMED
+                if opcode == params::REQ_CREATE
+                    || version >= dmabuf::CREATE_IMMED_SINCE_VERSION =>
+            {
                 let immed = opcode == params::REQ_CREATE_IMMED;
                 let buffer_id = if immed { Some(msg.new_id()?) } else { None };
                 let args = CreateArgs {

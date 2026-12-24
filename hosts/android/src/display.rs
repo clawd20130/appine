@@ -1085,6 +1085,7 @@ impl GlRenderer {
         // dma-buf layers copied on the GPU in this pass, released once a fence signals.
         let mut copied = Vec::new();
         if self.import.is_some() {
+            self.begin_import_pass();
             uploaded.extend(self.poll_inflight());
         }
 
@@ -1139,7 +1140,7 @@ impl GlRenderer {
             }
         });
         if self.import.is_some() {
-            self.prune_imports();
+            self.prune_imports(&live_uids);
         }
     }
 
@@ -1873,27 +1874,38 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             compositor.frame_presented(u64::MAX, None);
             continue;
         };
-        if poll {
-            r.service_imports(&compositor, &shared);
-        }
 
         if force_present || vsync_ms.is_some() {
             // Content waiting for wp_presentation_feedback needs a composed frame even when no
             // layer is dirty (an unchanged scene counts as shown without a swap).
-            if force_present || dirty || r.needs_present || compositor.presentation_pending() {
+            if force_present
+                || dirty
+                || r.needs_present
+                || r.imports_retrying()
+                || compositor.presentation_pending()
+            {
                 let snapshot = compositor.snapshot();
                 let shown = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
-                compositor.frame_presented(snapshot.commit_seq, shown.then(PresentTime::now));
+                if !r.imports_retrying() {
+                    compositor.frame_presented(snapshot.commit_seq, shown.then(PresentTime::now));
+                }
             } else if let Some(ts) = vsync_ms {
-                // Pure callback-only VSync with no visual changes: skip snapshot, GL draw, and
-                // eglSwapBuffers completely.
-                compositor.on_vsync(ts);
+                // Pure callback-only VSync with no visual changes: flush any completed copy acks
+                // and skip snapshot, GL draw, and eglSwapBuffers completely.
+                let acks = r.poll_inflight();
+                if !acks.is_empty() {
+                    compositor.finish_frame_upload(&acks, Some(ts));
+                } else {
+                    compositor.on_vsync(ts);
+                }
             }
         } else if dirty {
             // Eager pre-VSync upload: transfer dirty wl_shm rects into GL textures and release
             // wl_buffers while waiting for Choreographer VSync to composite and swap.
             let snapshot = compositor.snapshot();
             r.prepare_snapshot(&compositor, &snapshot);
+        } else if poll {
+            r.service_imports(&compositor, &shared);
         }
     }
 

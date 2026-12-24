@@ -4254,7 +4254,8 @@ mod linux_dmabuf {
     use appine_wayland::SurfaceBuffer;
     use appine_wayland::dmabuf::{
         DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_XRGB8888,
-        DmabufPlatform, FORMAT_TABLE_ENTRY, FORMATS, MAIN_DEVICE, ahb_layout_fits, format_table,
+        DmabufPlatform, FORMAT_TABLE_ENTRY, FORMATS, MAIN_DEVICE, ahb_blob_fits, ahb_layout_fits,
+        format_table,
     };
     use appine_wayland::protocol::{
         DMABUF_GLOBAL, GLOBALS, zwp_linux_buffer_params_v1 as params,
@@ -4619,13 +4620,10 @@ mod linux_dmabuf {
     }
 
     #[test]
-    fn version_3_gets_modifier_events_version_1_format_events_and_no_feedback() {
+    fn version_3_gets_format_and_modifier_events_and_v1_rejects_create_immed() {
         let platform = Arc::new(FakePlatform::default());
         let comp = dmabuf_compositor(&platform);
-        for (version, opcode) in [
-            (3, zwp_linux_dmabuf_v1::EVT_MODIFIER),
-            (1, zwp_linux_dmabuf_v1::EVT_FORMAT),
-        ] {
+        for version in [3u32, 2, 1] {
             let mut c = TestClient::connect(&comp);
             let dmabuf = bind_dmabuf(&mut c, version);
             let evs: Vec<Event> = c
@@ -4633,15 +4631,32 @@ mod linux_dmabuf {
                 .into_iter()
                 .filter(|e| e.object_id == dmabuf)
                 .collect();
-            assert_eq!(evs.len(), FORMATS.len());
-            for (ev, format) in evs.iter().zip(FORMATS) {
-                assert_eq!(ev.opcode, opcode);
-                let mut q = VecDeque::new();
-                let mut d = decode(ev, &mut q);
-                assert_eq!(d.u32().unwrap(), format);
-                if version == 3 {
-                    assert_eq!((d.u32().unwrap(), d.u32().unwrap()), (0, 0));
-                }
+            let formats: Vec<u32> = evs
+                .iter()
+                .filter(|e| e.opcode == zwp_linux_dmabuf_v1::EVT_FORMAT)
+                .map(|e| {
+                    let mut q = VecDeque::new();
+                    decode(e, &mut q).u32().unwrap()
+                })
+                .collect();
+            assert_eq!(formats, FORMATS, "v{version} must emit format events");
+            let modifiers: Vec<(u32, u32, u32)> = evs
+                .iter()
+                .filter(|e| e.opcode == zwp_linux_dmabuf_v1::EVT_MODIFIER)
+                .map(|e| {
+                    let mut q = VecDeque::new();
+                    let mut d = decode(e, &mut q);
+                    (d.u32().unwrap(), d.u32().unwrap(), d.u32().unwrap())
+                })
+                .collect();
+            if version >= 3 {
+                let expected: Vec<_> = FORMATS.iter().map(|&f| (f, 0, 0)).collect();
+                assert_eq!(modifiers, expected, "v{version} must emit modifier events");
+            } else {
+                assert!(
+                    modifiers.is_empty(),
+                    "v{version} must not emit modifier events"
+                );
             }
 
             let fb = c.alloc_id();
@@ -4653,6 +4668,29 @@ mod linux_dmabuf {
                 Some((dmabuf, wl_display::ERR_INVALID_METHOD))
             );
         }
+
+        // create_immed is since version 2: v1 rejects it with ERR_INVALID_METHOD, v2 accepts it.
+        let d = fake_dmabuf(16 * 16 * 4, Some([0; 4]));
+        let mut c1 = TestClient::connect(&comp);
+        let dmabuf1 = bind_dmabuf(&mut c1, 1);
+        let p1 = create_params(&mut c1, dmabuf1);
+        add(&c1, p1, HostFd::DmaBuf(Arc::clone(&d)), 0, 0, 64, 0);
+        create_immed(&mut c1, p1, 16, 16, DRM_FORMAT_ARGB8888, 0);
+        assert_eq!(
+            protocol_error(&mut c1),
+            Some((p1, wl_display::ERR_INVALID_METHOD))
+        );
+
+        let mut c2 = TestClient::connect(&comp);
+        let dmabuf2 = bind_dmabuf(&mut c2, 2);
+        let p2 = create_params(&mut c2, dmabuf2);
+        add(&c2, p2, HostFd::DmaBuf(Arc::clone(&d)), 0, 0, 64, 0);
+        let buf2 = create_immed(&mut c2, p2, 16, 16, DRM_FORMAT_ARGB8888, 0);
+        let evs2 = c2.roundtrip();
+        assert!(!evs2.iter().any(|e| e.object_id == p2));
+        c2.send(WireEncoder::new(buf2, wl_buffer::REQ_DESTROY));
+        let _ = c2.roundtrip();
+
         comp.stop();
     }
 
@@ -4949,5 +4987,145 @@ mod linux_dmabuf {
         assert!(!ahb_layout_fits(65, 32, 256, 64, 32, 64), "width");
         assert!(!ahb_layout_fits(64, 33, 256, 64, 32, 64), "height");
         assert!(!ahb_layout_fits(0, 32, 256, 64, 32, 64), "empty");
+
+        // Linear AHB_FORMAT_BLOB: width is byte length, height == 1, layers == 1.
+        assert!(ahb_blob_fits(64, 32, 256, 64 * 32 * 4, 1, 1));
+        assert!(ahb_blob_fits(60, 30, 256, 8192, 1, 1));
+        assert!(!ahb_blob_fits(64, 32, 256, 64 * 32 * 4 - 1, 1, 1), "short");
+        assert!(!ahb_blob_fits(64, 32, 256, 64 * 32 * 4, 2, 1), "height");
+        assert!(
+            !ahb_blob_fits(64, 32, 256, 64 * 32 * 4, 0, 1),
+            "zero height"
+        );
+        assert!(!ahb_blob_fits(64, 32, 256, 64 * 32 * 4, 1, 2), "layers");
+        assert!(
+            !ahb_blob_fits(64, 32, 256, 64 * 32 * 4, 1, 0),
+            "zero layers"
+        );
+        assert!(
+            !ahb_blob_fits(64, 32, 252, 64 * 32 * 4, 1, 1),
+            "narrow stride"
+        );
+        assert!(!ahb_blob_fits(0, 32, 256, 64 * 32 * 4, 1, 1), "zero width");
+        assert!(!ahb_blob_fits(64, 0, 256, 64 * 32 * 4, 1, 1), "zero h");
+        assert!(
+            !ahb_blob_fits(16, 1 << 16, 1 << 18, u32::MAX, 1, 1),
+            "u32 product overflow"
+        );
+    }
+
+    #[test]
+    fn dmabuf_token_distinguishes_released_from_superseded_and_handles_damage_and_destroy() {
+        let platform = Arc::new(FakePlatform::default());
+        let comp = dmabuf_compositor(&platform);
+        let mut c = TestClient::connect(&comp);
+        let g = c.bind_all_globals();
+        let dmabuf = bind_dmabuf(&mut c, 4);
+        let (surf, ..) = c.create_configured_toplevel(&g, "t", "t", None);
+
+        let d0 = fake_dmabuf(64 * 64 * 4, Some([0; 4]));
+        let d1 = fake_dmabuf(64 * 64 * 4, Some([1; 4]));
+        let buf0 = dmabuf_buffer(&mut c, dmabuf, &d0, 64, 64, DRM_FORMAT_ARGB8888);
+        let buf1 = dmabuf_buffer(&mut c, dmabuf, &d1, 64, 64, DRM_FORMAT_ARGB8888);
+        let _ = c.roundtrip();
+
+        // 1. Upload and release buf0: released, NOT superseded.
+        c.attach_and_commit(surf, buf0, Some(Rect::new(0, 0, 64, 64)));
+        let _ = c.roundtrip();
+        let snap1 = comp.snapshot();
+        let uid = snap1.layers[0].surface_uid;
+        let gen1 = snap1.layers[0].buffer_generation;
+        let tok0 = snap1.layers[0].buffer.release_token().clone();
+        assert!(!tok0.is_released() && !tok0.is_superseded());
+        assert!(tok0.begin_gpu_read());
+        comp.finish_frame_upload(&[(uid, gen1, tok0.clone())], None);
+        assert!(released(&c.roundtrip(), buf0));
+        assert!(tok0.is_released());
+        assert!(!tok0.is_superseded());
+        assert!(!tok0.begin_gpu_read());
+
+        // 2. Damage-only commit on the same dma-buf: generation bumps, damage_buffer is non-empty,
+        // token stays released and NOT superseded; acking clears damage without a duplicate release.
+        let mut dmg = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+        dmg.i32(4).i32(4).i32(16).i32(16);
+        c.send(dmg);
+        c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+        let _ = c.roundtrip();
+        let snap2 = comp.snapshot();
+        let gen2 = snap2.layers[0].buffer_generation;
+        assert!(gen2 > gen1);
+        assert_eq!(snap2.layers[0].damage_buffer, vec![Rect::new(4, 4, 16, 16)]);
+        assert!(snap2.layers[0].buffer.release_token().is_released());
+        assert!(!snap2.layers[0].buffer.release_token().is_superseded());
+        comp.finish_frame_upload(
+            &[(uid, gen2, snap2.layers[0].buffer.release_token().clone())],
+            None,
+        );
+        assert!(
+            !released(&c.roundtrip(), buf0),
+            "damage-only upload must not emit a duplicate wl_buffer.release"
+        );
+        assert!(comp.snapshot().layers[0].damage_buffer.is_empty());
+
+        // 3. Metadata-only commit (opaque_region change, no attach, no damage): generation bumps,
+        // damage_buffer stays empty, token stays released and NOT superseded.
+        let reg = c.alloc_id();
+        let mut cr = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_REGION);
+        cr.u32(reg);
+        c.send(cr);
+        let mut ra = WireEncoder::new(reg, wl_region::REQ_ADD);
+        ra.i32(0).i32(0).i32(64).i32(64);
+        c.send(ra);
+        let mut op = WireEncoder::new(surf, wl_surface::REQ_SET_OPAQUE_REGION);
+        op.u32(reg);
+        c.send(op);
+        c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+        let _ = c.roundtrip();
+        let snap3 = comp.snapshot();
+        assert!(snap3.layers[0].buffer_generation > gen2);
+        assert!(snap3.layers[0].damage_buffer.is_empty());
+        assert!(snap3.layers[0].buffer.release_token().is_released());
+        assert!(!snap3.layers[0].buffer.release_token().is_superseded());
+
+        // 4. Replacing buf0 with buf1 marks tok0 superseded without a duplicate release.
+        c.attach_and_commit(surf, buf1, Some(Rect::new(0, 0, 64, 64)));
+        assert!(!released(&c.roundtrip(), buf0));
+        assert!(tok0.is_superseded());
+        assert!(tok0.is_released());
+
+        // 5. Destroying a surface while its committed buffer is GPU-reading marks it superseded
+        // and defers wl_buffer.release until the upload ack arrives.
+        let snap4 = comp.snapshot();
+        let tok1 = snap4.layers[0].buffer.release_token().clone();
+        assert!(tok1.begin_gpu_read());
+        c.send(WireEncoder::new(surf, wl_surface::REQ_DESTROY));
+        assert!(!released(&c.roundtrip(), buf1));
+        assert!(tok1.is_superseded());
+        assert!(tok1.is_gpu_reading());
+        assert!(!tok1.is_released());
+        assert!(!tok1.begin_gpu_read());
+        comp.finish_frame_upload(
+            &[(uid, snap4.layers[0].buffer_generation, tok1.clone())],
+            None,
+        );
+        assert!(released(&c.roundtrip(), buf1));
+        assert!(tok1.is_released());
+        assert!(tok1.is_superseded());
+
+        // 6. Destroying a surface whose committed buffer is PENDING releases it immediately and
+        // marks it superseded.
+        let (surf2, ..) = c.create_configured_toplevel(&g, "t2", "t2", None);
+        c.attach_and_commit(surf2, buf0, Some(Rect::new(0, 0, 64, 64)));
+        let _ = c.roundtrip();
+        let snap5 = comp.snapshot();
+        let tok_pending = snap5.layers[0].buffer.release_token().clone();
+        assert!(!tok_pending.is_released() && !tok_pending.is_superseded());
+        c.send(WireEncoder::new(surf2, wl_surface::REQ_DESTROY));
+        assert!(released(&c.roundtrip(), buf0));
+        assert!(tok_pending.is_released());
+        assert!(tok_pending.is_superseded());
+        assert!(!tok_pending.begin_gpu_read());
+
+        comp.stop();
     }
 }
