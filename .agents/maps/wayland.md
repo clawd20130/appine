@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 16 claims independently verified — 16 confirmed, 0 partial, 0 refuted; 6 confirmed bugs)
 >
-> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: `zwp_linux_dmabuf_v1` v4 with a `DmabufPlatform` (Android: dma-buf switch on), `SurfaceBuffer::DmaBuf`, 3-state `BufferReleaseToken`, `frame_path` counters)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `zwp_linux_dmabuf_v1` v4, advertised only by a compositor built with a `DmabufPlatform`, which Android passes only with the GPU dma-buf setting on (default off; passed into `Native.start`, toggling restarts the kernel); `SurfaceBuffer::DmaBuf`, the three-state `BufferReleaseToken`, and `frame_path` counters)
 
 ## Responsibilities
 

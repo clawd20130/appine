@@ -221,12 +221,6 @@ struct AndroidRenderer {
     reverse: Option<GpuRoute>,
 }
 
-/// The decoder's dma-buf emulation switch (gpu/dmabuf.h), off unless
-/// `debug.appine.venus.dmabuf` is "1". Read once per machine start.
-pub(super) fn dmabuf_switch() -> bool {
-    property_is_one(c"debug.appine.venus.dmabuf")
-}
-
 /// Whether the Android system property `name` is "1".
 pub(super) fn property_is_one(name: &CStr) -> bool {
     let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];

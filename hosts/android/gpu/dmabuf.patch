@@ -127,7 +127,7 @@
     uint32_t ctx_id;
     struct appine_allocator *appine_allocator;
 +   /* Appine's dma-buf emulation switch (dmabuf.h) as GPU_OPEN carried it, on
-+    * only when 1. The machine reads debug.appine.venus.dmabuf once at start.
++    * only when 1. Fixed once at machine start from the app setting.
 +    */
 +   uint32_t appine_dmabuf;
     vkr_renderer_retire_fence_callback_type retire_fence;

@@ -20,6 +20,7 @@ internal object Settings {
     private const val PREFS = "settings"
     private const val KEY_TIER = "tier"
     private const val KEY_GPU = "gpu"
+    private const val KEY_GPU_DMABUF = "gpu_dmabuf"
     private const val KEY_GUI = "gui"
     private const val KEY_DISPLAY_DIRECT_TOUCH = "display_direct_touch"
     private const val KEY_DISPLAY_SCALE = "display_scale"
@@ -64,6 +65,14 @@ internal object Settings {
     fun gpu(context: Context): Boolean = prefs(context).getBoolean(KEY_GPU, false)
 
     fun setGpu(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GPU, on) }
+
+    /**
+     * Whether to enable experimental GPU dma-buf emulation over AHB and EGL display import
+     * (off by default, effective at the next kernel start when [gpu] is enabled).
+     */
+    fun gpuDmabuf(context: Context): Boolean = prefs(context).getBoolean(KEY_GPU_DMABUF, false)
+
+    fun setGpuDmabuf(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GPU_DMABUF, on) }
 
     /**
      * Whether to enable the experimental Wayland graphical display compositor (off by default,

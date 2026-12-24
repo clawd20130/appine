@@ -91,7 +91,11 @@ internal object Diagnostics {
         appendLine("Appine ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}, ${BuildConfig.BUILD_TYPE})")
         appendLine("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}, " +
             "${Build.SUPPORTED_ABIS.firstOrNull()}, page size ${Os.sysconf(OsConstants._SC_PAGESIZE)}")
-        val gpu = if (Settings.gpu(context)) ", Vulkan GPU" else ""
+        val gpu = if (Settings.gpu(context)) {
+            if (Settings.gpuDmabuf(context)) ", Vulkan GPU (dma-buf)" else ", Vulkan GPU"
+        } else {
+            ""
+        }
         val gui = if (Settings.gui(context)) ", Wayland GUI" else ""
         appendLine("${Rootfs.installed(context)?.label ?: "unknown distribution"}, Tier ${Settings.tier(context)}$gpu$gui")
     }

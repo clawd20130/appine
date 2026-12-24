@@ -234,11 +234,18 @@ internal object Native {
 
     /**
      * Starts the kernel; [tier] 0 is the interpreter, 1 is the DBT; [gpu] probes the Venus
-     * renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`.
+     * renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`; [dmabuf]
+     * enables experimental dma-buf emulation and presentation when [gpu] is also on.
      */
     @JvmStatic
     @Throws(IOException::class)
-    external fun start(store: String, tier: Int, gpu: Boolean, gui: Boolean = false): Long
+    external fun start(
+        store: String,
+        tier: Int,
+        gpu: Boolean,
+        gui: Boolean = false,
+        dmabuf: Boolean = false,
+    ): Long
 
     /** Whether the running kernel registered a host GPU renderer. */
     @JvmStatic

@@ -134,6 +134,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private lateinit var tier: Preference
     private lateinit var gpu: SwitchPreferenceCompat
+    private lateinit var gpuDmabuf: SwitchPreferenceCompat
     private lateinit var gui: SwitchPreferenceCompat
     private lateinit var export: Preference
     private var exporting = false
@@ -209,6 +210,16 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
                 val s = service ?: return@setOnPreferenceChangeListener false
                 if (s.machine == 0L || s.switching != null) return@setOnPreferenceChangeListener false
                 confirmGpu(value as Boolean)
+                // Only the service's restart changes the saved value and switch state.
+                false
+            }
+        }
+        gpuDmabuf = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_gpu_dmabuf).apply {
+            widgetLayoutResource = R.layout.preference_switch
+            setOnPreferenceChangeListener { _, value ->
+                val s = service ?: return@setOnPreferenceChangeListener false
+                if (s.machine == 0L || s.switching != null || !s.gpu) return@setOnPreferenceChangeListener false
+                confirmGpuDmabuf(value as Boolean)
                 // Only the service's restart changes the saved value and switch state.
                 false
             }
@@ -289,7 +300,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
         group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
-        group(R.string.settings_group_debug, tier, gui, gpu, export)
+        group(R.string.settings_group_debug, tier, gui, gpu, gpuDmabuf, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
     }
@@ -570,7 +581,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun render() {
         val s = service
         if (s == null) {
-            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gui, runPolicy, fileAccess, privacy,
+            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gpuDmabuf, gui, runPolicy, fileAccess, privacy,
                 terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
             return
         }
@@ -599,6 +610,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         tier.set(getString(if (s.tier == 0) R.string.tier_0_summary else R.string.tier_1_summary), idle)
         val gpuSummary = if (running && s.gpu && !s.gpuAvailable) R.string.gpu_unavailable else R.string.gpu_summary
         gpu.set(getString(gpuSummary), idle, s.gpu)
+        val gpuDmabufSummary = if (s.gpu) R.string.gpu_dmabuf_summary else R.string.gpu_dmabuf_requires_gpu
+        gpuDmabuf.set(getString(gpuDmabufSummary), idle && s.gpu, s.gpuDmabuf)
         gui.set(getString(R.string.gui_summary), idle, s.gui)
         account.entries = (listOf(getString(R.string.login_auto_choice), ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
         account.entryValues = (listOf(ConsolePty.LOGIN_AUTO, ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
@@ -903,6 +916,15 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             .setTitle(R.string.restart_title)
             .setMessage(if (enabled) R.string.gpu_enable_message else R.string.gpu_disable_message)
             .setPositiveButton(R.string.restart) { _, _ -> service?.setGpu(enabled) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    private fun confirmGpuDmabuf(enabled: Boolean) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.restart_title)
+            .setMessage(if (enabled) R.string.gpu_dmabuf_enable_message else R.string.gpu_dmabuf_disable_message)
+            .setPositiveButton(R.string.restart) { _, _ -> service?.setGpuDmabuf(enabled) }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
     }

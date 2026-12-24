@@ -1,6 +1,6 @@
-//! dma-buf layers, which exist only with the GPU's dma-buf switch on (`debug.appine.venus.dmabuf`,
-//! read once per machine start): the compositor then offers `zwp_linux_dmabuf_v1`, and a guest
-//! buffer arrives as the AHB behind its dma-buf.
+//! dma-buf layers, which exist only with the GPU dma-buf setting enabled (fixed per machine
+//! start): the compositor then offers `zwp_linux_dmabuf_v1`, and a guest buffer arrives as the
+//! AHB behind its dma-buf.
 //!
 //! Each AHB is imported once as an EGLImage (`eglGetNativeClientBufferANDROID`,
 //! `EGL_NATIVE_BUFFER_ANDROID`), and each new frame is copied on the GPU into the layer's texture

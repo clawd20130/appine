@@ -1111,6 +1111,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     tier: jint,
     gpu: jboolean,
     gui: jboolean,
+    dmabuf: jboolean,
 ) -> jlong {
     guarded!("Native.start", throws env, 0, {
         let Some(store) = string(&mut env, &store) else {
@@ -1129,8 +1130,8 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             // Guest crashes are reported in the kernel log, which the app's bug reports carry
             exception_trace: true,
         };
-        // Read once per machine start: every GPU context sees the same switch.
-        let dmabuf = gpu != 0 && gpu::dmabuf_switch();
+        // Fixed per machine start: every GPU context sees the same switch.
+        let dmabuf = gpu != 0 && dmabuf != 0;
         let renderer = if gpu != 0 {
             gpu::renderer(&mut env, dmabuf)
         } else {

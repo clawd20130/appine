@@ -18,8 +18,8 @@ struct gpu_request {
     uint64_t size;
     uint32_t ring;
     uint32_t fence;
-    // GPU_OPEN: the dma-buf emulation switch (dmabuf.h), 1 = on. The machine
-    // reads debug.appine.venus.dmabuf once at start.
+    // GPU_OPEN: the dma-buf emulation switch (dmabuf.h), 1 = on. Passed once
+    // at machine start from Settings.gpuDmabuf.
     uint32_t dmabuf;
     // GPU_CREATE: the guest's VIRTGPU_BLOB_FLAG_USE_* bits. The worker uses
     // MAPPABLE alone unless the context's switch is on.

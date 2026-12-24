@@ -279,6 +279,12 @@
     <string name="gpu_enable_message">All sessions end and the system restarts with experimental Vulkan GPU enabled. Compatibility varies by device and may cause errors.</string>
     <string name="gpu_disable_message">All sessions end and the system restarts with Vulkan GPU disabled.</string>
 
+    <string name="settings_gpu_dmabuf" translatable="false">GPU dma-buf</string>
+    <string name="gpu_dmabuf_summary">Experimental; share GPU buffers directly for display</string>
+    <string name="gpu_dmabuf_requires_gpu">Requires Vulkan GPU</string>
+    <string name="gpu_dmabuf_enable_message">All sessions end and the system restarts with experimental GPU dma-buf enabled. Compatibility varies by device and may cause display errors.</string>
+    <string name="gpu_dmabuf_disable_message">All sessions end and the system restarts with GPU dma-buf disabled.</string>
+
     <string name="settings_gui">Graphical display</string>
     <string name="gui_summary">Experimental; run Wayland apps</string>
     <string name="gui_enable_message">All sessions end and the system restarts with the experimental Wayland graphical display enabled.</string>
