@@ -5,12 +5,12 @@
 #include <vulkan/vulkan.h>
 #include "dmabuf_ahb.h"
 
-_Static_assert(APPINE_AHB_R8G8B8A8_UNORM == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM &&
-                   APPINE_AHB_R8G8B8_UNORM == AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM &&
-                   APPINE_AHB_R5G6B5_UNORM == AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM &&
-                   APPINE_AHB_R16G16B16A16_FLOAT == AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT &&
-                   APPINE_AHB_BLOB == AHARDWAREBUFFER_FORMAT_BLOB &&
-                   APPINE_AHB_R10G10B10A2_UNORM == AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM,
+_Static_assert((uint32_t)APPINE_AHB_R8G8B8A8_UNORM == (uint32_t)AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM &&
+                   (uint32_t)APPINE_AHB_R8G8B8_UNORM == (uint32_t)AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM &&
+                   (uint32_t)APPINE_AHB_R5G6B5_UNORM == (uint32_t)AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM &&
+                   (uint32_t)APPINE_AHB_R16G16B16A16_FLOAT == (uint32_t)AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT &&
+                   (uint32_t)APPINE_AHB_BLOB == (uint32_t)AHARDWAREBUFFER_FORMAT_BLOB &&
+                   (uint32_t)APPINE_AHB_R10G10B10A2_UNORM == (uint32_t)AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM,
                "AHardwareBuffer formats");
 _Static_assert(APPINE_AHB_CPU_READ_OFTEN == AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN &&
                    APPINE_AHB_CPU_WRITE_OFTEN == AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN &&
@@ -75,6 +75,7 @@ VkResult appine_dmabuf_import(VkDevice device, AHardwareBuffer *buffer, uint32_t
     VkAndroidHardwareBufferPropertiesANDROID props = {
         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     if (index >= 32 || ahb_properties(device, buffer, &props) != VK_SUCCESS ||
+        props.allocationSize > UINT64_MAX - (APPINE_DMABUF_PAGE - 1) ||
         ((props.allocationSize + APPINE_DMABUF_PAGE - 1) & ~(APPINE_DMABUF_PAGE - 1)) < info->allocationSize ||
         !(props.memoryTypeBits & (1u << index)))
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;

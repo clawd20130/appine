@@ -11,6 +11,7 @@
 #include "vkr_context.h"
 #include "vkr_device_memory.h"
 #include "vkr_renderer.h"
+#include "android_blob.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -326,17 +327,27 @@ static void import_resource(uint32_t res_id, enum virgl_resource_fd_type type, u
         close(fd);
 }
 
-static VkResult resource_properties(uint32_t res_id) {
+static VkResult resource_properties_out(uint32_t res_id, uint32_t *types, uint64_t *alloc_size) {
     printf("== vkGetMemoryResourcePropertiesMESA resource=%u\n", res_id);
     VkMemoryResourceAllocationSizePropertiesMESA size = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA};
+        .sType = VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA,
+        .allocationSize = alloc_size ? *alloc_size : 0};
     VkMemoryResourcePropertiesMESA props = {.sType = VK_STRUCTURE_TYPE_MEMORY_RESOURCE_PROPERTIES_MESA,
-                                            .pNext = &size};
+                                            .pNext = &size,
+                                            .memoryTypeBits = types ? *types : 0};
     DISPATCH(vkGetMemoryResourcePropertiesMESA, .device = device, .resourceId = res_id,
              .pMemoryResourceProperties = &props);
     printf("ret=%d memoryTypeBits=0x%x allocationSize=%llu\n", last_ret, props.memoryTypeBits,
            (unsigned long long)size.allocationSize);
+    if (types)
+        *types = props.memoryTypeBits;
+    if (alloc_size)
+        *alloc_size = size.allocationSize;
     return last_ret;
+}
+
+static VkResult resource_properties(uint32_t res_id) {
+    return resource_properties_out(res_id, NULL, NULL);
 }
 
 #ifdef APPINE_DMABUF_PATCH
@@ -437,6 +448,103 @@ static bool import_android(uint32_t res_id, uint32_t width, uint32_t height, uin
     return ok;
 }
 
+static VkResult create_explicit_modifier_image(vkr_object_id id, VkFormat format, VkDeviceSize row_pitch) {
+    printf("== vkCreateImage id=%llu format=%d 1080x2400 tiling=DRM_FORMAT_MODIFIER explicit pitch=%llu\n",
+           (unsigned long long)id, format, (unsigned long long)row_pitch);
+    VkSubresourceLayout plane = {.offset = 0, .rowPitch = row_pitch};
+    VkExternalMemoryImageCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                                .handleTypes = DMA_BUF};
+    VkImageDrmFormatModifierExplicitCreateInfoEXT explicit_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+        .pNext = &external,
+        .drmFormatModifier = 0,
+        .drmFormatModifierPlaneCount = 1,
+        .pPlaneLayouts = &plane};
+    VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                              .pNext = &explicit_info,
+                              .imageType = VK_IMAGE_TYPE_2D,
+                              .format = format,
+                              .extent = {1080, 2400, 1},
+                              .mipLevels = 1,
+                              .arrayLayers = 1,
+                              .samples = VK_SAMPLE_COUNT_1_BIT,
+                              .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkImage temp = (VkImage)(uintptr_t)id;
+    DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &info, .pImage = &temp);
+    printf("ret=%d\n", last_ret);
+    return last_ret;
+}
+
+// Tests dmabuf qualification on fresh contexts (reverse-route, Vulkan 1.1 with/without
+// VK_KHR_image_format_list, and missing VK_KHR_external_memory_fd).
+static void dmabuf_qualification_scenarios(void) {
+    struct vkr_context *saved_ctx = ctx;
+    VkPhysicalDevice saved_phys = physical_device;
+    VkDevice saved_dev = device;
+
+    const struct {
+        const char *name;
+        bool reverse;
+        uint32_t api_version;
+        bool has_memory_fd;
+        bool has_image_format_list;
+        bool expect_dmabuf;
+        bool expect_device_format_list;
+    } cases[] = {
+        {"reverse-route", true, VK_API_VERSION_1_3, true, false, false, false},
+        {"vk1.1 without image_format_list", false, VK_API_VERSION_1_1, true, false, false, false},
+        {"vk1.1 with image_format_list", false, VK_API_VERSION_1_1, true, true, true, true},
+        {"missing external_memory_fd", false, VK_API_VERSION_1_3, false, false, false, false},
+    };
+    struct appine_allocator allocator = {.fd = -1, .route = {.cpu_type = 4, .gpu_type = 0}};
+    for (uint32_t i = 0; i < VK_UUID_SIZE; i++)
+        allocator.route.uuid[i] = (uint8_t)(0xa0 + i);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        printf("== qualification case: %s\n", cases[i].name);
+        fake_host_set_caps(cases[i].api_version, cases[i].has_memory_fd, cases[i].has_image_format_list);
+        ctx = vkr_context_create((uint32_t)(10 + i), retire, 4, "qual");
+        EXPECT(ctx != NULL);
+        if (!ctx)
+            continue;
+        ctx->appine_dmabuf = 1;
+        if (cases[i].reverse)
+            ctx->appine_allocator = &allocator;
+
+        VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                                 .apiVersion = cases[i].api_version};
+        VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+        vkr_object_id storage;
+        VkInstance inst_temp = new_handle(&storage, 1, VK_OBJECT_TYPE_INSTANCE);
+        DISPATCH(vkCreateInstance, .pCreateInfo = &ici, .pInstance = &inst_temp);
+        EXPECT(last_ret == VK_SUCCESS);
+        VkInstance inst = (VkInstance)ctx->instance;
+        uint32_t count = 1;
+        VkPhysicalDevice gpu_temp = new_handle(&storage, 2, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+        DISPATCH(vkEnumeratePhysicalDevices, .instance = inst, .pPhysicalDeviceCount = &count,
+                 .pPhysicalDevices = &gpu_temp);
+        EXPECT(last_ret == VK_SUCCESS && count == 1);
+        physical_device = object(2);
+        EXPECT(has_extension("VK_EXT_external_memory_dma_buf") == cases[i].expect_dmabuf);
+        EXPECT(has_extension("VK_EXT_image_drm_format_modifier") == cases[i].expect_dmabuf);
+
+        if (cases[i].expect_device_format_list) {
+            create_device(true);
+            EXPECT(last_ret == VK_SUCCESS);
+            EXPECT(fake_host_last_device_has_extension("VK_KHR_image_format_list"));
+            DISPATCH_VOID(vkDestroyDevice, .device = device);
+        }
+        DISPATCH_VOID(vkDestroyInstance, .instance = inst);
+        vkr_context_destroy(ctx);
+    }
+
+    fake_host_set_caps(VK_API_VERSION_1_3, true, false);
+    ctx = saved_ctx;
+    physical_device = saved_phys;
+    device = saved_dev;
+}
+
 // The emulation's own scenarios, which the switch-off and base builds have
 // nothing to compare with. *id is the next free memory id.
 static void dmabuf_scenarios(vkr_object_id *id) {
@@ -517,16 +625,117 @@ static void dmabuf_scenarios(vkr_object_id *id) {
         EXPECT(!"type 4 allocation");
     }
 
-    // Resources from another context's AHBs: BLOBs and the emulated image formats,
-    // no larger than the AHB's pages.
+    // Resources from another context's AHBs: BLOBs up to their page-rounded size,
+    // and linear images at least as large as their pixel bytes (including
+    // page-rounded props.allocationSize > stride*height*bpp).
     EXPECT(import_android(530, 65536, 1, AHARDWAREBUFFER_FORMAT_BLOB, 65536));
-    EXPECT(resource_properties(530) == VK_SUCCESS);
+    uint32_t res_types = 0;
+    uint64_t res_size = 0;
+    EXPECT(resource_properties_out(530, &res_types, &res_size) == VK_SUCCESS);
+    // BLOB AHBs keep their host-visible memory types.
+    EXPECT(res_types == 0x3f8 && res_size == 65536);
     EXPECT(allocate((*id)++, 4, 65536, 0, 530, true));
     EXPECT(import_android(531, 4000, 1, AHARDWAREBUFFER_FORMAT_BLOB, 4096));
     EXPECT(!import_android(532, 4000, 1, AHARDWAREBUFFER_FORMAT_BLOB, 8192));
+    EXPECT(!import_android(538, 65536, 1, AHARDWAREBUFFER_FORMAT_BLOB, 0));
     EXPECT(import_android(533, 1080, 2400, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, 1088ull * 2400 * 4));
     EXPECT(!import_android(534, 1080, 2400, 0x23 /* Y8Cb8Cr8_420 */, 4096));
     EXPECT(!import_android(530, 4096, 1, AHARDWAREBUFFER_FORMAT_BLOB, 4096));
+    EXPECT(!import_android(536, 1080, 2400, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, 1088ull * 2400 * 4 - 4096));
+
+    // Cross-context image AHB import using the exported image's page-rounded reqs.size
+    // (1088*2400*4 + 4096, because fake_host adds 64B past the pixel bytes).
+    const uint64_t image_reqs_size = 1088ull * 2400 * 4 + 4096;
+    EXPECT(import_android(535, 1080, 2400, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, image_reqs_size));
+    res_types = 0;
+    res_size = 0;
+    EXPECT(resource_properties_out(535, &res_types, &res_size) == VK_SUCCESS);
+    // Image AHBs strip HOST_VISIBLE in vkGetMemoryResourcePropertiesMESA and page-round allocationSize.
+    EXPECT(res_types == 0x7 && res_size == image_reqs_size);
+    // Explicit-modifier image offers all memory types so UMA GPUs never intersect to zero.
+    EXPECT(create_explicit_modifier_image(503, VK_FORMAT_R8G8B8A8_UNORM, 1088 * 4) == VK_SUCCESS);
+    const VkMemoryRequirements explicit_reqs = image_requirements(503);
+    EXPECT(explicit_reqs.memoryTypeBits == ((1u << 10) - 1));
+    EXPECT(allocate_dedicated((*id)++, lowest_type(explicit_reqs.memoryTypeBits & res_types), image_reqs_size, 0,
+                              535, true, 503));
+    // Oversized image import is rejected at vkAllocateMemory against props.allocationSize.
+    EXPECT(import_android(537, 1080, 2400, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, image_reqs_size + 4096));
+    EXPECT(!allocate_dedicated((*id)++, lowest_type(res_types), image_reqs_size + 4096, 0, 537, true, 503));
+
+    // vkGetMemoryResourcePropertiesMESA returns early on host error without clobbering outputs.
+    fake_host_fail_ahb_properties(1);
+    res_types = 0xdeadbeefu;
+    res_size = 0x12345678ull;
+    EXPECT(resource_properties_out(535, &res_types, &res_size) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    EXPECT(res_types == 0xdeadbeefu && res_size == 0x12345678ull);
+
+    // VK_NULL_HANDLE image on vkGetImageDrmFormatModifierPropertiesEXT does not crash.
+    VkImageDrmFormatModifierPropertiesEXT null_mod = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT};
+    DISPATCH(vkGetImageDrmFormatModifierPropertiesEXT, .device = device, .image = VK_NULL_HANDLE,
+             .pProperties = &null_mod);
+    EXPECT(last_ret == VK_ERROR_UNKNOWN);
+
+    // Non-modifier DMA_BUF image creation and device image queries are rejected before host.
+    {
+        fake_host_reset_image_calls();
+        VkExternalMemoryImageCreateInfo dmabuf_ext = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = DMA_BUF};
+        VkImageCreateInfo opt_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                      .pNext = &dmabuf_ext,
+                                      .imageType = VK_IMAGE_TYPE_2D,
+                                      .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                      .extent = {64, 64, 1},
+                                      .mipLevels = 1,
+                                      .arrayLayers = 1,
+                                      .samples = VK_SAMPLE_COUNT_1_BIT,
+                                      .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                      .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
+        VkImage opt_img = (VkImage)(uintptr_t)504;
+        DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &opt_info, .pImage = &opt_img);
+        EXPECT(last_ret == VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+        VkDeviceImageMemoryRequirements dev_req_info = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &opt_info};
+        VkMemoryRequirements2 dev_reqs = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+                                          .memoryRequirements = {.size = 1234, .memoryTypeBits = 0xf}};
+        DISPATCH_VOID(vkGetDeviceImageMemoryRequirements, .device = device, .pInfo = &dev_req_info,
+                      .pMemoryRequirements = &dev_reqs);
+        EXPECT(dev_reqs.memoryRequirements.size == 0 && dev_reqs.memoryRequirements.memoryTypeBits == 0);
+
+        VkImageSubresource2 sub2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2,
+                                    .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}};
+        VkDeviceImageSubresourceInfo dev_sub_info = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO,
+            .pCreateInfo = &opt_info,
+            .pSubresource = &sub2};
+        VkSubresourceLayout2 dev_layout = {.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2,
+                                           .subresourceLayout = {.rowPitch = 9999}};
+        DISPATCH_VOID(vkGetDeviceImageSubresourceLayout, .device = device, .pInfo = &dev_sub_info,
+                      .pLayout = &dev_layout);
+        EXPECT(dev_layout.subresourceLayout.rowPitch == 0);
+        EXPECT(fake_host_image_calls() == 0);
+
+        // Failed modifier vkGetDeviceImageSubresourceLayout zeroes output instead of returning stale plane.
+        VkSubresourceLayout plane = {.offset = 0, .rowPitch = 4352};
+        VkExternalMemoryImageCreateInfo bad_ext = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = OPAQUE_FD};
+        VkImageDrmFormatModifierExplicitCreateInfoEXT exp_mod = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            .pNext = &bad_ext,
+            .drmFormatModifier = 0,
+            .drmFormatModifierPlaneCount = 1,
+            .pPlaneLayouts = &plane};
+        VkImageCreateInfo mod_info = opt_info;
+        mod_info.extent = (VkExtent3D){1080, 2400, 1};
+        mod_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        mod_info.pNext = &exp_mod;
+        dev_sub_info.pCreateInfo = &mod_info;
+        dev_layout.subresourceLayout.rowPitch = 9999;
+        DISPATCH_VOID(vkGetDeviceImageSubresourceLayout, .device = device, .pInfo = &dev_sub_info,
+                      .pLayout = &dev_layout);
+        EXPECT(dev_layout.subresourceLayout.rowPitch == 0 && dev_layout.subresourceLayout.size == 0);
+    }
 
     // Failed exports, sent as Mesa's Venus sends them (vn_device_memory_alloc_export):
     // without asking for a reply, then the blob, whose failure the guest's
@@ -539,9 +748,63 @@ static void dmabuf_scenarios(vkr_object_id *id) {
     const vkr_object_id refused = (*id)++;
     fake_host_fail_imports(1);
     EXPECT(!allocate_dedicated(refused, lowest_type(wsi.memoryTypeBits), wsi.size, DMA_BUF, 0, false, 502));
+    // Zombie failed-export memory must never reach host bind or query functions.
+    {
+        fake_host_reset_memory_calls();
+        VkDeviceMemory zombie = memory_handle(refused);
+        DISPATCH(vkBindImageMemory, .device = device, .image = (VkImage)object(502), .memory = zombie);
+        EXPECT(last_ret == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        VkBindImageMemoryInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = (VkImage)object(502), .memory = zombie};
+        DISPATCH(vkBindImageMemory2, .device = device, .bindInfoCount = 1, .pBindInfos = &bi);
+        EXPECT(last_ret == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+        VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                  .size = 4096,
+                                  .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        VkBuffer buf_temp = (VkBuffer)(uintptr_t)505;
+        DISPATCH(vkCreateBuffer, .device = device, .pCreateInfo = &bci, .pBuffer = &buf_temp);
+        EXPECT(last_ret == VK_SUCCESS);
+        DISPATCH(vkBindBufferMemory, .device = device, .buffer = (VkBuffer)object(505), .memory = zombie);
+        EXPECT(last_ret == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        VkBindBufferMemoryInfo bb = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, .buffer = (VkBuffer)object(505), .memory = zombie};
+        DISPATCH(vkBindBufferMemory2, .device = device, .bindInfoCount = 1, .pBindInfos = &bb);
+        EXPECT(last_ret == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        VkDeviceSize committed = 999;
+        DISPATCH_VOID(vkGetDeviceMemoryCommitment, .device = device, .memory = zombie,
+                      .pCommittedMemoryInBytes = &committed);
+        EXPECT(committed == 0);
+        VkDeviceMemoryOpaqueCaptureAddressInfo addr_info = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO, .memory = zombie};
+        struct vn_command_vkGetDeviceMemoryOpaqueCaptureAddress addr_args = {
+            .device = device, .pInfo = &addr_info, .ret = 999};
+        ctx->dispatch.dispatch_vkGetDeviceMemoryOpaqueCaptureAddress(&ctx->dispatch, &addr_args);
+        EXPECT(addr_args.ret == 0);
+        EXPECT(fake_host_memory_calls() == 0);
+        DISPATCH_VOID(vkDestroyBuffer, .device = device, .buffer = (VkBuffer)object(505));
+    }
     EXPECT(!export_blob(540, refused, wsi.size, VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
     EXPECT(decode_free_memory(refused));
     EXPECT(!vkr_context_get_object(ctx, refused));
+
+    // Export struct with handleTypes == 0 is not an export: failure creates no zombie object.
+    {
+        const vkr_object_id zero_export = (*id)++;
+        VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                                   .image = (VkImage)object(502)};
+        VkExportMemoryAllocateInfo export_zero = {
+            .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &dedicated, .handleTypes = 0};
+        VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     .pNext = &export_zero,
+                                     .allocationSize = wsi.size,
+                                     .memoryTypeIndex = lowest_type(wsi.memoryTypeBits)};
+        VkDeviceMemory temp = (VkDeviceMemory)(uintptr_t)zero_export;
+        fake_host_fail_imports(1);
+        DISPATCH(vkAllocateMemory, .device = device, .pAllocateInfo = &info, .pMemory = &temp);
+        EXPECT(last_ret == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        EXPECT(!vkr_context_get_object(ctx, zero_export));
+    }
     // A buffer export whose BLOB AHB cannot be allocated:
     const vkr_object_id no_blob = (*id)++;
     fake_host_fail_allocations(1);
@@ -576,6 +839,8 @@ static void dmabuf_scenarios(vkr_object_id *id) {
         EXPECT(decode_free_memory(refused_type));
     }
     fake_host_blob_memory_types(0);
+    printf("== vkDestroyImage id=503\n");
+    DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(503));
     printf("== vkDestroyImage id=502\n");
     DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(502));
 
@@ -583,6 +848,8 @@ static void dmabuf_scenarios(vkr_object_id *id) {
         printf("== vkDestroyImage id=%llu\n", (unsigned long long)(500 + i));
         DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(500 + i));
     }
+
+    dmabuf_qualification_scenarios();
 }
 #endif
 
@@ -622,6 +889,18 @@ int main(int argc, char **argv) {
     for (size_t i = 1; i < sizeof(handles) / sizeof(handles[0]); i++)
         external_buffer(handles[i]);
     create_device(on);
+
+    // VK_NULL_HANDLE image on memory-requirement queries must not crash (switch off or on).
+    {
+        VkMemoryRequirements reqs1 = {0};
+        DISPATCH_VOID(vkGetImageMemoryRequirements, .device = device, .image = VK_NULL_HANDLE,
+                      .pMemoryRequirements = &reqs1);
+        VkImageMemoryRequirementsInfo2 info2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+                                                .image = VK_NULL_HANDLE};
+        VkMemoryRequirements2 reqs2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        DISPATCH_VOID(vkGetImageMemoryRequirements2, .device = device, .pInfo = &info2,
+                      .pMemoryRequirements = &reqs2);
+    }
 
     // Ordinary host-visible memory: the forward route's BLOB.
     if (allocate(10, 4, 65536, 0, 0, false) &&

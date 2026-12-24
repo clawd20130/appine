@@ -14,7 +14,7 @@ static int request(int fd, const struct gpu_request *req, int attached, const ui
     union {
         struct cmsghdr alignment;
         char data[CMSG_SPACE(sizeof(int))];
-    } out;
+    } out = {0};
     struct iovec head = {.iov_base = (void *)req, .iov_len = sizeof(*req)};
     struct msghdr sent = {.msg_iov = &head, .msg_iovlen = 1};
     if (attached >= 0) {
@@ -46,7 +46,7 @@ static int request(int fd, const struct gpu_request *req, int attached, const ui
         goto broken;
     int result = -1, count = 0;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0))
             continue;
         for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++) {
             int handle;

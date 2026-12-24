@@ -138,10 +138,12 @@ static void test_formats_and_usage(void) {
 }
 
 static void test_extensions(void) {
-    CHECK(appine_dmabuf_wanted(true, false, false));
-    CHECK(!appine_dmabuf_wanted(false, false, false));
-    CHECK(!appine_dmabuf_wanted(true, true, false));
-    CHECK(!appine_dmabuf_wanted(true, false, true));
+    CHECK(appine_dmabuf_wanted(true, false, false, true, true));
+    CHECK(!appine_dmabuf_wanted(false, false, false, true, true));
+    CHECK(!appine_dmabuf_wanted(true, true, false, true, true));
+    CHECK(!appine_dmabuf_wanted(true, false, true, true, true));
+    CHECK(!appine_dmabuf_wanted(true, false, false, false, true));
+    CHECK(!appine_dmabuf_wanted(true, false, false, true, false));
 
     VkExtensionProperties exts[4] = {{.extensionName = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, .specVersion = 1}};
     uint32_t count = appine_dmabuf_add_extensions(exts, 1, spec_version);
@@ -230,12 +232,77 @@ static void test_rewrite_image(void) {
     CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
     explicit_info.drmFormatModifier = APPINE_DRM_FORMAT_MOD_LINEAR;
 
-    // Both modifier structs (VUID-VkImageCreateInfo-tiling-02261).
+    // Explicit plane layout validation (NULL, non-zero offset, narrow/unaligned/overflow pitch, short size).
+    explicit_info.pPlaneLayouts = NULL;
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    explicit_info.pPlaneLayouts = &plane;
+    plane = (VkSubresourceLayout){.offset = 64, .rowPitch = 4352};
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    plane = (VkSubresourceLayout){.offset = 0, .rowPitch = 4316};
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    plane = (VkSubresourceLayout){.offset = 0, .rowPitch = 4322};
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    plane = (VkSubresourceLayout){.offset = 0, .rowPitch = ((uint64_t)UINT32_MAX + 1) * 4};
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    plane = (VkSubresourceLayout){.offset = 0, .rowPitch = (UINT64_MAX / 2400) + 4};
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    plane = (VkSubresourceLayout){.offset = 0, .rowPitch = 4352, .size = 100};
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+    plane = (VkSubresourceLayout){.offset = 0, .rowPitch = 4352, .size = 4352ull * 2400};
+    info = image_info(&explicit_info);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_SUCCESS);
+    plane = (VkSubresourceLayout){.offset = 0, .rowPitch = 4352};
+
+    // Both modifier structs (VUID-VkImageCreateInfo-tiling-02261) and duplicates.
     tiled.pNext = &explicit_info;
     explicit_info.pNext = NULL;
     info = image_info(&tiled);
     CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_FORMAT_NOT_SUPPORTED);
     tiled.pNext = NULL;
+    VkImageDrmFormatModifierListCreateInfoEXT dup_list = list;
+    dup_list.pNext = NULL;
+    list.pNext = &dup_list;
+    info = image_info(&list);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    list.pNext = NULL;
+    VkExternalMemoryImageCreateInfo dup_ext1 = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = DMA_BUF};
+    VkExternalMemoryImageCreateInfo dup_ext0 = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = &dup_ext1, .handleTypes = DMA_BUF};
+    list.pNext = &dup_ext0;
+    info = image_info(&list);
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    list.pNext = NULL;
+
+    // Zero extent rejected.
+    info = image_info(&list);
+    info.extent.width = 0;
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    info = image_info(&list);
+    info.extent.height = 0;
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+    // Non-modifier DMA_BUF detection (including duplicate external structs).
+    VkExternalMemoryImageCreateInfo opaque_ext = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+    VkExternalMemoryImageCreateInfo dmabuf_ext = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = DMA_BUF};
+    info = image_info(NULL);
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    CHECK(!appine_dmabuf_image_has_dmabuf(&info));
+    info.pNext = &opaque_ext;
+    CHECK(!appine_dmabuf_image_has_dmabuf(&info));
+    opaque_ext.pNext = &dmabuf_ext;
+    CHECK(appine_dmabuf_image_has_dmabuf(&info));
+    opaque_ext.pNext = NULL;
 
     // Another handle type, mipmaps, layers, an unsupported format.
     VkExternalMemoryImageCreateInfo opaque = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -328,6 +395,18 @@ static void test_rewrite_srgb(void) {
     info.format = VK_FORMAT_R8G8B8A8_SRGB;
     info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+    // Duplicate VkImageFormatListCreateInfo rejected.
+    VkImageFormatListCreateInfo dup_guest = guest;
+    dup_guest.viewFormatCount = 1;
+    dup_guest.pNext = NULL;
+    guest.viewFormatCount = 1;
+    guest.pNext = &dup_guest;
+    list.pNext = &guest;
+    info = image_info(&list);
+    info.format = VK_FORMAT_R8G8B8A8_SRGB;
+    CHECK(appine_dmabuf_rewrite_image(&info, &local, &img) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    guest.pNext = NULL;
 
     // An SRGB image takes its UNORM AHB (VUID-VkMemoryAllocateInfo-pNext-02387
     // compares formats in the driver; this compares AHB formats).
@@ -444,6 +523,30 @@ static void test_image_format_properties(void) {
     CHECK(seen_format == VK_FORMAT_R8G8B8A8_UNORM && seen_flags == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT &&
           ext.externalMemoryProperties.compatibleHandleTypes == DMA_BUF);
     CHECK(info.format == VK_FORMAT_R8G8B8A8_SRGB && !info.flags && external.handleType == DMA_BUF);
+
+    // Duplicate modifier or external structs never reach the host.
+    host_calls = 0;
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT dup_mod = modifier;
+    dup_mod.pNext = NULL;
+    modifier.pNext = &dup_mod;
+    info.pNext = &modifier;
+    info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    CHECK(appine_dmabuf_image_format_properties(fake_image_format, NULL, &info, &props) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+    CHECK(host_calls == 0 && info.pNext == &modifier && modifier.pNext == &dup_mod);
+    modifier.pNext = NULL;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    CHECK(appine_dmabuf_image_format_properties(fake_image_format, NULL, &info, &props) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+    CHECK(host_calls == 0);
+    VkPhysicalDeviceExternalImageFormatInfo opaque_ext = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .pNext = &external,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+    info.pNext = &opaque_ext;
+    CHECK(appine_dmabuf_image_format_properties(fake_image_format, NULL, &info, &props) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+    CHECK(host_calls == 0);
 }
 
 static void test_format_properties(void) {
@@ -498,6 +601,16 @@ static void test_format_properties(void) {
               (entries[0].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
         CHECK(list2.drmFormatModifierCount == 1);
     }
+
+    // Duplicate modifier list never reaches the host and stays linked.
+    VkDrmFormatModifierPropertiesListEXT dup_list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT, .drmFormatModifierCount = 7};
+    list.pNext = &dup_list;
+    dup_list.pNext = &props3;
+    list.pDrmFormatModifierProperties = NULL;
+    appine_dmabuf_format_properties(fake_format, NULL, VK_FORMAT_R8G8B8A8_UNORM, &props);
+    CHECK(list.drmFormatModifierCount == 1 && dup_list.drmFormatModifierCount == 0);
+    CHECK(find(&props, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT) != NULL);
 }
 
 static void test_buffers(void) {
@@ -520,11 +633,15 @@ static void test_buffers(void) {
     appine_dmabuf_fix_external_properties(&none);
     CHECK(none.externalMemoryFeatures == 0 && none.compatibleHandleTypes == 0);
 
+    VkExternalMemoryBufferCreateInfo external2 = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                                  .handleTypes = DMA_BUF};
     VkExternalMemoryBufferCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                                 .pNext = &external2,
                                                  .handleTypes = DMA_BUF};
     VkBufferCreateInfo create = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external, .size = 4096};
     appine_dmabuf_rewrite_buffer(&create);
-    CHECK(external.handleTypes == AHB);
+    CHECK(external.handleTypes == AHB && external2.handleTypes == AHB);
+    external.pNext = NULL;
     external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     appine_dmabuf_rewrite_buffer(&create);
     CHECK(external.handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
@@ -541,6 +658,18 @@ static void test_requirements_and_layout(void) {
                                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     CHECK(appine_dmabuf_image_memory_types(0xf, &mem) == 0x7);
     CHECK(appine_dmabuf_image_memory_types(0x8, &mem) == 0x8);
+
+    // UMA GPU: general types are HOST_VISIBLE; only LAZILY_ALLOCATED and PROTECTED omit it.
+    // Filtering the AHB's actual types (0x3) preserves them instead of narrowing to 0xc.
+    VkPhysicalDeviceMemoryProperties uma = {.memoryTypeCount = 4};
+    uma.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uma.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uma.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    uma.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT;
+    CHECK(appine_dmabuf_image_memory_types(0x3, &uma) == 0x3);
+    CHECK(appine_dmabuf_image_memory_types(0xf, &uma) == 0xc);
 
     struct appine_dmabuf_image img = {.format = VK_FORMAT_R8G8B8A8_UNORM,
                                       .width = 1080,
@@ -610,8 +739,16 @@ static void test_allocations(void) {
     CHECK(appine_dmabuf_classify(&info, false, true, &img) == APPINE_DMABUF_IMAGE);
     CHECK(appine_dmabuf_classify(&info, false, true, NULL) == APPINE_DMABUF_INVALID);
     CHECK(appine_dmabuf_classify(&info, false, false, NULL) == APPINE_DMABUF_BUFFER);
+    // Mixed or unsupported export handleTypes are rejected on modifier images and DMA_BUF allocations.
+    export.handleTypes = DMA_BUF | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    CHECK(appine_dmabuf_classify(&info, false, false, NULL) == APPINE_DMABUF_INVALID);
+    CHECK(appine_dmabuf_classify(&info, false, true, &img) == APPINE_DMABUF_INVALID);
     export.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     CHECK(appine_dmabuf_classify(&info, false, false, NULL) == APPINE_DMABUF_NONE);
+    CHECK(appine_dmabuf_classify(&info, false, true, &img) == APPINE_DMABUF_INVALID);
+    export.handleTypes = 0;
+    CHECK(appine_dmabuf_classify(&info, false, false, NULL) == APPINE_DMABUF_NONE);
+    CHECK(appine_dmabuf_classify(&info, false, true, &img) == APPINE_DMABUF_IMAGE);
     // Memory bound to a modifier image without export still uses its AHB.
     info.pNext = &dedicated;
     CHECK(appine_dmabuf_classify(&info, false, true, &img) == APPINE_DMABUF_IMAGE);
@@ -627,11 +764,29 @@ static void test_allocations(void) {
     CHECK(appine_dmabuf_classify(&info, true, false, NULL) == APPINE_DMABUF_IMPORT);
     CHECK(appine_dmabuf_classify(&info, true, true, NULL) == APPINE_DMABUF_INVALID);
     CHECK(appine_dmabuf_classify(&info, false, true, &img) == APPINE_DMABUF_NONE);
+    export = (VkExportMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                          .pNext = &resource,
+                                          .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+    info.pNext = &export;
+    CHECK(appine_dmabuf_classify(&info, true, false, NULL) == APPINE_DMABUF_INVALID);
+    export.handleTypes = DMA_BUF | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    CHECK(appine_dmabuf_classify(&info, true, false, NULL) == APPINE_DMABUF_INVALID);
+    export.handleTypes = DMA_BUF;
+    CHECK(appine_dmabuf_classify(&info, true, false, NULL) == APPINE_DMABUF_IMPORT);
 
+    // Duplicate import/export structs are all stripped.
     VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-    export = (VkExportMemoryAllocateInfo){
+    VkExportMemoryAllocateInfo export2 = {
         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &flags, .handleTypes = DMA_BUF};
+    struct {
+        VkStructureType sType;
+        const void *pNext;
+        uint32_t resourceId;
+    } resource2 = {.sType = IMPORT_MEMORY_RESOURCE_INFO_MESA, .pNext = &export2, .resourceId = 8};
+    export = (VkExportMemoryAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &resource2, .handleTypes = DMA_BUF};
     dedicated.pNext = &export;
+    info.pNext = &resource;
     appine_dmabuf_strip_allocate_info(&info);
     CHECK(info.pNext == &dedicated && dedicated.pNext == &flags && !flags.pNext);
 }

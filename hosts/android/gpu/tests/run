@@ -69,20 +69,27 @@ build() {
     sources="$sources $src/mesa/util/ralloc.c $src/mesa/util/u_debug.c $src/mesa/util/anon_file.c"
     sources="$sources $src/virgl_util.c $gpu/android_blob.c"
     defines=
+    strict_objs=
     if [ "$dmabuf" = yes ]; then
-        sources="$sources $gpu/dmabuf.c $gpu/dmabuf_ahb.c"
         defines=-DAPPINE_DMABUF_PATCH
     fi
     flags="-std=gnu11 $cflags $defines -D_GNU_SOURCE -include $gen/config.h -I$here/decoder/include -I$gen"
     flags="$flags -I$src -I$src/venus -I$src/gallium/include -I$src/gallium/auxiliary -I$src/mesa"
     flags="$flags -I$src/mesa/compat -I$src/mesa/pipe -I$src/mesa/util -I$src/drm/drm-uapi -I$gpu"
-    # Only the test's own sources must build without warnings.
+    # Our own C sources and the test sources must build without warnings.
     # shellcheck disable=SC2086 # flags and sources hold several words
     for f in fake_host decoder_test; do
         $cc $flags -Wall -Wextra -Werror -c -o "$gen/$f.o" "$here/decoder/$f.c"
+        strict_objs="$strict_objs $gen/$f.o"
     done
+    if [ "$dmabuf" = yes ]; then
+        for f in dmabuf dmabuf_ahb; do
+            $cc $flags -Wall -Wextra -Werror -c -o "$gen/$f.o" "$gpu/$f.c"
+            strict_objs="$strict_objs $gen/$f.o"
+        done
+    fi
     # shellcheck disable=SC2086
-    $cc $flags -w -o "$gen/decoder_test" $sources "$gen/fake_host.o" "$gen/decoder_test.o" -lpthread -lm
+    $cc $flags -w -o "$gen/decoder_test" $sources $strict_objs -lpthread -lm
 }
 build base no android-blob.patch venus-teardown.patch
 build dmabuf yes android-blob.patch venus-teardown.patch dmabuf.patch
@@ -127,7 +134,11 @@ flags="$flags -I$src/mesa/compat -I$src/mesa/pipe -I$src/mesa/util -I$src/drm/dr
 # shellcheck disable=SC2086 # flags holds several words
 $cc $flags -Wall -Wextra -Werror -c -o "$out/worker_test.o" "$here/worker/worker_test.c"
 # shellcheck disable=SC2086
-$cc $flags -w -o "$out/worker_test" "$out/worker_test.o" "$gpu/worker.c" "$gpu/client.c" \
+$cc $flags -Wall -Wextra -Werror -c -o "$out/worker.o" "$gpu/worker.c"
+# shellcheck disable=SC2086
+$cc $flags -Wall -Wextra -Werror -c -o "$out/client.o" "$gpu/client.c"
+# shellcheck disable=SC2086
+$cc $flags -w -o "$out/worker_test" "$out/worker_test.o" "$out/worker.o" "$out/client.o" \
     "$virgl/server/render_socket.c" "$virgl/server/render_common.c" -lpthread
 if ! "$out/worker_test" >"$out/worker.txt" 2>"$out/worker.log" ||
     ! grep -q '^== live AHBs at exit: 0$' "$out/worker.txt" ||

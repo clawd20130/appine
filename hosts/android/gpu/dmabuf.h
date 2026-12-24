@@ -78,8 +78,12 @@ bool appine_dmabuf_ahb_size(const struct appine_ahb_desc *desc, uint64_t *size);
 uint64_t appine_dmabuf_image_usage(VkImageUsageFlags usage, VkImageCreateFlags flags);
 uint64_t appine_dmabuf_buffer_usage(void);
 
-// The host needs emulation when it has AHBs but neither dma-buf extension.
-bool appine_dmabuf_wanted(bool host_ahb, bool host_dma_buf, bool host_modifier);
+// The host needs emulation when it has AHBs, external_memory_fd, and
+// image_format_list (core 1.2 or extension), but neither dma-buf extension.
+bool appine_dmabuf_wanted(bool host_ahb, bool host_dma_buf, bool host_modifier,
+                          bool host_memory_fd, bool host_image_format_list);
+// Whether a non-modifier image create info names the DMA_BUF handle type.
+bool appine_dmabuf_image_has_dmabuf(const VkImageCreateInfo *info);
 // Appends the emulated extensions not already in exts (room for two more).
 uint32_t appine_dmabuf_add_extensions(VkExtensionProperties *exts, uint32_t count,
                                       uint32_t (*spec_version)(const char *name));

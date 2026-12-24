@@ -150,13 +150,13 @@ static bool run(struct worker *w, struct render_socket *socket) {
     bool initialized = false;
     struct gpu_request req;
     size_t read;
-    int in, received;
-    while (render_socket_receive_request_with_fds(socket, &req, sizeof(req), &read, &in, 1, &received)) {
-        // Only GPU_IMPORT carries an fd, and it always does.
+    int in[2], received;
+    while (render_socket_receive_request_with_fds(socket, &req, sizeof(req), &read, in, 2, &received)) {
+        // Only GPU_IMPORT carries an fd, and it always carries exactly one.
         if (read != sizeof(req) || (!initialized && req.op != GPU_OPEN) ||
-            (received != 0) != (req.op == GPU_IMPORT)) {
-            if (received)
-                close(in);
+            received != (req.op == GPU_IMPORT ? 1 : 0)) {
+            for (int i = 0; i < received; i++)
+                close(in[i]);
             return false;
         }
         struct gpu_reply reply = {0};
@@ -207,7 +207,7 @@ static bool run(struct worker *w, struct render_socket *socket) {
             vkr_context_destroy_resource(w->ctx, req.id);
             break;
         case GPU_IMPORT:
-            reply.error = import_resource(w->ctx, req.id, req.size, in);
+            reply.error = import_resource(w->ctx, req.id, req.size, in[0]);
             break;
         case GPU_SUBMIT:
             if (req.ring >= GPU_RING_COUNT || req.size > GPU_MAX_COMMAND_SIZE)

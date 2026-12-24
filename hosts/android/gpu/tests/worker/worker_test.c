@@ -245,24 +245,27 @@ static struct connection open_worker(uint32_t dmabuf) {
     }
     return c;
 }
-// Sends a request as client.c does, with fd attached unless it is -1.
-static bool send_request(int fd, const struct gpu_request *req, int attached) {
+// Sends a request as client.c does, with fds[0..count) attached when count > 0.
+static bool send_request_fds(int fd, const struct gpu_request *req, const int *fds, int count) {
     union {
         struct cmsghdr alignment;
-        char data[CMSG_SPACE(sizeof(int))];
-    } control;
+        char data[CMSG_SPACE(2 * sizeof(int))];
+    } control = {0};
     struct iovec head = {.iov_base = (void *)req, .iov_len = sizeof(*req)};
     struct msghdr msg = {.msg_iov = &head, .msg_iovlen = 1};
-    if (attached >= 0) {
+    if (count > 0) {
         msg.msg_control = control.data;
-        msg.msg_controllen = sizeof(control.data);
+        msg.msg_controllen = CMSG_SPACE((size_t)count * sizeof(int));
         struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
         c->cmsg_level = SOL_SOCKET;
         c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &attached, sizeof(int));
+        c->cmsg_len = CMSG_LEN((size_t)count * sizeof(int));
+        memcpy(CMSG_DATA(c), fds, (size_t)count * sizeof(int));
     }
     return sendmsg(fd, &msg, MSG_NOSIGNAL) == sizeof(*req);
+}
+static bool send_request(int fd, const struct gpu_request *req, int attached) {
+    return send_request_fds(fd, req, &attached, attached >= 0 ? 1 : 0);
 }
 // Whether the worker hung up without a reply.
 static bool hung_up(int fd) {
@@ -354,28 +357,39 @@ static void fds_only_with_import(void) {
         const char *name;
         bool opened;
         const struct gpu_request *req;
-        bool fd;
+        int fds;
     } cases[] = {
-        {"GPU_CREATE with an fd", true, &create, true},
-        {"GPU_IMPORT without an fd", true, &import, false},
-        {"GPU_IMPORT before GPU_OPEN", false, &import, true},
-        {"GPU_OPEN with an fd", false, &opening, true},
+        {"GPU_CREATE with an fd", true, &create, 1},
+        {"GPU_CREATE with two fds", true, &create, 2},
+        {"GPU_IMPORT without an fd", true, &import, 0},
+        {"GPU_IMPORT with two fds", true, &import, 2},
+        {"GPU_IMPORT before GPU_OPEN", false, &import, 1},
+        {"GPU_OPEN with an fd", false, &opening, 1},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         struct connection c = cases[i].opened ? open_worker(1) : connect_worker();
-        int pair[2] = {-1, -1};
-        if (cases[i].fd)
+        int send_fds[2] = {-1, -1};
+        int peer_fds[2] = {-1, -1};
+        for (int j = 0; j < cases[i].fds; j++) {
+            int pair[2] = {-1, -1};
             EXPECT(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+            send_fds[j] = pair[0];
+            peer_fds[j] = pair[1];
+        }
         const int imports = calls.imports;
-        EXPECT(send_request(c.fd, cases[i].req, pair[0]));
-        if (pair[0] >= 0)
-            close(pair[0]);
-        const bool ok = hung_up(c.fd) && (pair[1] < 0 || peer_closed(pair[1])) && calls.imports == imports;
+        EXPECT(send_request_fds(c.fd, cases[i].req, send_fds, cases[i].fds));
+        for (int j = 0; j < cases[i].fds; j++)
+            if (send_fds[j] >= 0)
+                close(send_fds[j]);
+        bool ok = hung_up(c.fd) && calls.imports == imports;
+        for (int j = 0; j < cases[i].fds; j++)
+            ok = ok && (peer_fds[j] < 0 || peer_closed(peer_fds[j]));
         if (!ok)
             printf("CHECK FAILED: %s did not end the connection\n", cases[i].name);
         failures += !ok;
-        if (pair[1] >= 0)
-            close(pair[1]);
+        for (int j = 0; j < cases[i].fds; j++)
+            if (peer_fds[j] >= 0)
+                close(peer_fds[j]);
         disconnect(&c);
     }
     printf("protocol: an fd on another request, or GPU_IMPORT without one, ends the connection\n");

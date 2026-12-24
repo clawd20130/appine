@@ -115,8 +115,19 @@ uint64_t appine_dmabuf_buffer_usage(void) {
     return APPINE_AHB_GPU_DATA_BUFFER | APPINE_AHB_CPU_READ_OFTEN | APPINE_AHB_CPU_WRITE_OFTEN;
 }
 
-bool appine_dmabuf_wanted(bool host_ahb, bool host_dma_buf, bool host_modifier) {
-    return host_ahb && !host_dma_buf && !host_modifier;
+bool appine_dmabuf_wanted(bool host_ahb, bool host_dma_buf, bool host_modifier,
+                          bool host_memory_fd, bool host_image_format_list) {
+    return host_ahb && host_memory_fd && host_image_format_list && !host_dma_buf && !host_modifier;
+}
+
+bool appine_dmabuf_image_has_dmabuf(const VkImageCreateInfo *info) {
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO &&
+            (((const VkExternalMemoryImageCreateInfo *)s)->handleTypes &
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
+            return true;
+    }
+    return false;
 }
 
 uint32_t appine_dmabuf_add_extensions(VkExtensionProperties *exts, uint32_t count,
@@ -184,6 +195,8 @@ static bool srgb_views(VkImageCreateInfo *info, struct appine_dmabuf_chain *loca
         return true;
     const VkImageFormatListCreateInfo *guest =
         (const void *)find(info, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
+    if (guest && find(guest, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO))
+        return false;
     const bool was_mutable = info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     info->format = unorm;
     info->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -203,7 +216,8 @@ static bool srgb_views(VkImageCreateInfo *info, struct appine_dmabuf_chain *loca
             return false;
         local->formats[count++] = guest->pViewFormats[i];
     }
-    unlink_struct(info, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL);
+    while (unlink_struct(info, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL))
+        ;
     local->list = (VkImageFormatListCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
                                                 .pNext = info->pNext,
                                                 .viewFormatCount = count,
@@ -219,8 +233,9 @@ VkResult appine_dmabuf_rewrite_image(VkImageCreateInfo *info, struct appine_dmab
                                         .width = info->extent.width,
                                         .height = info->extent.height};
     if (info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-        !plain_2d(info->imageType, info->format, info->flags) || info->extent.depth != 1 || info->mipLevels != 1 ||
-        info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT)
+        !plain_2d(info->imageType, info->format, info->flags) || !info->extent.width || !info->extent.height ||
+        info->extent.depth != 1 || info->mipLevels != 1 || info->arrayLayers != 1 ||
+        info->samples != VK_SAMPLE_COUNT_1_BIT)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     appine_dmabuf_format(info->format, &img->ahb_format, &img->bpp);
 
@@ -228,7 +243,9 @@ VkResult appine_dmabuf_rewrite_image(VkImageCreateInfo *info, struct appine_dmab
         info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, NULL);
     const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit = (const void *)unlink_struct(
         info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL);
-    if (!list == !explicit) // VUID-VkImageCreateInfo-tiling-02261
+    if (!list == !explicit || // VUID-VkImageCreateInfo-tiling-02261
+        find(info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT) ||
+        find(info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (list) {
         bool linear = false;
@@ -237,14 +254,25 @@ VkResult appine_dmabuf_rewrite_image(VkImageCreateInfo *info, struct appine_dmab
         if (!linear)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
     } else {
-        if (explicit->drmFormatModifier != APPINE_DRM_FORMAT_MOD_LINEAR || explicit->drmFormatModifierPlaneCount != 1)
+        if (explicit->drmFormatModifier != APPINE_DRM_FORMAT_MOD_LINEAR ||
+            explicit->drmFormatModifierPlaneCount != 1 || !explicit->pPlaneLayouts)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+        const VkSubresourceLayout plane = explicit->pPlaneLayouts[0];
+        const VkDeviceSize min_pitch = (VkDeviceSize)img->width * img->bpp;
+        if (plane.offset != 0 || plane.rowPitch < min_pitch || plane.rowPitch % img->bpp != 0 ||
+            plane.rowPitch / img->bpp > UINT32_MAX || plane.rowPitch > UINT64_MAX / img->height)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+        const VkDeviceSize min_size = plane.rowPitch * img->height;
+        if (plane.size && plane.size < min_size)
             return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
         img->explicit_layout = true;
-        img->plane = explicit->pPlaneLayouts[0];
+        img->plane = plane;
     }
 
     VkExternalMemoryImageCreateInfo *external =
         (void *)find(info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+    if (external && find(external, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (!use_ahb(info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
                  external ? &external->handleTypes : NULL, (VkBaseOutStructure *)&local->external))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -260,11 +288,14 @@ VkResult appine_dmabuf_rewrite_image(VkImageCreateInfo *info, struct appine_dmab
 }
 
 void appine_dmabuf_rewrite_buffer(VkBufferCreateInfo *info) {
-    VkExternalMemoryBufferCreateInfo *external =
-        (void *)find(info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
-    if (external && (external->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
-        external->handleTypes = (external->handleTypes & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) |
-                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    for (VkBaseOutStructure *s = (void *)info->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
+            continue;
+        VkExternalMemoryBufferCreateInfo *external = (void *)s;
+        if (external->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+            external->handleTypes = (external->handleTypes & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) |
+                                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    }
 }
 
 void appine_dmabuf_fix_external_properties(VkExternalMemoryProperties *props) {
@@ -283,10 +314,20 @@ VkResult appine_dmabuf_image_format_properties(PFN_vkGetPhysicalDeviceImageForma
                                                VkImageFormatProperties2 *props) {
     VkPhysicalDeviceExternalImageFormatInfo *external =
         (void *)find(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+    const bool dup_external =
+        external && find(external, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) != NULL;
+    bool any_dma_buf = false;
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO &&
+            ((const VkPhysicalDeviceExternalImageFormatInfo *)s)->handleType ==
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+            any_dma_buf = true;
     const bool dma_buf = external && external->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     if (info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
-        // Only modifier images can be dma-bufs.
-        return dma_buf ? VK_ERROR_FORMAT_NOT_SUPPORTED : host(device, info, props);
+        // Only modifier images can be dma-bufs, and modifier structs cannot reach the host.
+        if (any_dma_buf || find(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        return host(device, info, props);
     }
     VkBaseOutStructure *prev = NULL;
     VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier = (void *)unlink_struct(
@@ -294,7 +335,8 @@ VkResult appine_dmabuf_image_format_properties(PFN_vkGetPhysicalDeviceImageForma
     VkResult result = VK_ERROR_FORMAT_NOT_SUPPORTED;
     VkPhysicalDeviceExternalImageFormatInfo local = {0};
     const VkExternalMemoryHandleTypeFlagBits handle = external ? external->handleType : 0;
-    if (!modifier || modifier->drmFormatModifier != APPINE_DRM_FORMAT_MOD_LINEAR ||
+    if (!modifier || find(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT) ||
+        dup_external || modifier->drmFormatModifier != APPINE_DRM_FORMAT_MOD_LINEAR ||
         !plain_2d(info->type, info->format, info->flags) || (handle && !dma_buf))
         goto out;
     // Every modifier image is AHB-backed, external or not.
@@ -344,7 +386,24 @@ void appine_dmabuf_format_properties(PFN_vkGetPhysicalDeviceFormatProperties2 ho
         (void *)unlink_struct(props, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT, &prev1);
     VkDrmFormatModifierPropertiesList2EXT *list2 =
         (void *)unlink_struct(props, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT, &prev2);
+    // Strip any duplicate modifier lists so none can reach the host, and restore them after.
+    VkBaseOutStructure *extra = NULL;
+    VkBaseOutStructure *dup;
+    while ((dup = unlink_struct(props, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT, NULL)) ||
+           (dup = unlink_struct(props, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT, NULL))) {
+        dup->pNext = extra;
+        extra = dup;
+    }
     host(device, format, props);
+    while (extra) {
+        VkBaseOutStructure *next = extra->pNext;
+        if (extra->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT)
+            ((VkDrmFormatModifierPropertiesListEXT *)extra)->drmFormatModifierCount = 0;
+        else
+            ((VkDrmFormatModifierPropertiesList2EXT *)extra)->drmFormatModifierCount = 0;
+        relink((VkBaseOutStructure *)props, extra);
+        extra = next;
+    }
     relink(prev2, (VkBaseOutStructure *)list2);
     relink(prev1, (VkBaseOutStructure *)list);
 
@@ -423,8 +482,14 @@ void appine_dmabuf_image_requirements(const struct appine_dmabuf_image *img, VkM
     if (img->explicit_layout) {
         // The size is known once the imported AHB is bound; this lower bound
         // passes the import check, which takes the AHB's own size.
-        VkDeviceSize plane = img->plane.size ? img->plane.size : img->plane.rowPitch * img->height;
-        *r = (VkMemoryRequirements){.size = img->plane.offset + plane, .alignment = 4096, .memoryTypeBits = img->memory_types};
+        VkDeviceSize plane = img->plane.size;
+        if (!plane)
+            plane = img->height && img->plane.rowPitch <= UINT64_MAX / img->height
+                        ? img->plane.rowPitch * img->height
+                        : UINT64_MAX;
+        const VkDeviceSize size =
+            img->plane.offset <= UINT64_MAX - plane ? img->plane.offset + plane : UINT64_MAX;
+        *r = (VkMemoryRequirements){.size = size, .alignment = 4096, .memoryTypeBits = img->memory_types};
     } else {
         const VkDeviceSize size = (img->size + APPINE_DMABUF_PAGE - 1) & ~(APPINE_DMABUF_PAGE - 1);
         *r = (VkMemoryRequirements){.size = size, .alignment = 4096, .memoryTypeBits = img->memory_types};
@@ -463,22 +528,37 @@ bool appine_dmabuf_matches(const struct appine_dmabuf_image *img, const struct a
            (img->plane.offset == 0 && img->plane.rowPitch == (VkDeviceSize)desc->stride * img->bpp);
 }
 
+static VkExternalMemoryHandleTypeFlags export_handle_types(const void *chain) {
+    VkExternalMemoryHandleTypeFlags types = 0;
+    for (const VkBaseInStructure *s = ((const VkBaseInStructure *)chain)->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
+            types |= ((const VkExportMemoryAllocateInfo *)s)->handleTypes;
+    return types;
+}
+
 enum appine_dmabuf_alloc appine_dmabuf_classify(const VkMemoryAllocateInfo *info, bool resource_ahb,
                                                 bool dedicated_image, const struct appine_dmabuf_image *image) {
+    const VkExternalMemoryHandleTypeFlags export_types = export_handle_types(info);
+    const bool bad_export = (export_types & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0;
     if (find(info, IMPORT_MEMORY_RESOURCE_INFO_MESA)) {
         if (!resource_ahb)
             return APPINE_DMABUF_NONE;
-        return dedicated_image && !image ? APPINE_DMABUF_INVALID : APPINE_DMABUF_IMPORT;
+        if (bad_export || (dedicated_image && !image))
+            return APPINE_DMABUF_INVALID;
+        return APPINE_DMABUF_IMPORT;
     }
     if (image)
-        return APPINE_DMABUF_IMAGE;
-    const VkExportMemoryAllocateInfo *export = (const void *)find(info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
-    if (!export || !(export->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
+        return bad_export ? APPINE_DMABUF_INVALID : APPINE_DMABUF_IMAGE;
+    if (!(export_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
         return APPINE_DMABUF_NONE;
-    return dedicated_image ? APPINE_DMABUF_INVALID : APPINE_DMABUF_BUFFER;
+    if (bad_export || dedicated_image)
+        return APPINE_DMABUF_INVALID;
+    return APPINE_DMABUF_BUFFER;
 }
 
 void appine_dmabuf_strip_allocate_info(VkMemoryAllocateInfo *info) {
-    unlink_struct(info, IMPORT_MEMORY_RESOURCE_INFO_MESA, NULL);
-    unlink_struct(info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL);
+    while (unlink_struct(info, IMPORT_MEMORY_RESOURCE_INFO_MESA, NULL))
+        ;
+    while (unlink_struct(info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL))
+        ;
 }

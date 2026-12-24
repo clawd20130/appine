@@ -97,8 +97,14 @@ static AHardwareBuffer *ahb_new(const AHardwareBuffer_Desc *desc) {
     return b;
 }
 
-static int failing_allocations, failing_imports;
+static int failing_allocations, failing_imports, failing_ahb_properties;
 static uint32_t blob_memory_types;
+static uint32_t host_api_version = VK_API_VERSION_1_3;
+static bool host_has_memory_fd = true;
+static bool host_has_image_format_list = false;
+static char last_device_exts[16][VK_MAX_EXTENSION_NAME_SIZE];
+static uint32_t last_device_ext_count;
+static int memory_calls, image_calls;
 
 void fake_host_fail_allocations(int count) {
     failing_allocations = count;
@@ -110,6 +116,39 @@ void fake_host_blob_memory_types(uint32_t types) {
 
 void fake_host_fail_imports(int count) {
     failing_imports = count;
+}
+
+void fake_host_fail_ahb_properties(int count) {
+    failing_ahb_properties = count;
+}
+
+void fake_host_set_caps(uint32_t api_version, bool has_memory_fd, bool has_image_format_list) {
+    host_api_version = api_version;
+    host_has_memory_fd = has_memory_fd;
+    host_has_image_format_list = has_image_format_list;
+}
+
+bool fake_host_last_device_has_extension(const char *name) {
+    for (uint32_t i = 0; i < last_device_ext_count; i++)
+        if (!strcmp(last_device_exts[i], name))
+            return true;
+    return false;
+}
+
+int fake_host_memory_calls(void) {
+    return memory_calls;
+}
+
+void fake_host_reset_memory_calls(void) {
+    memory_calls = 0;
+}
+
+int fake_host_image_calls(void) {
+    return image_calls;
+}
+
+void fake_host_reset_image_calls(void) {
+    image_calls = 0;
 }
 
 int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *desc, AHardwareBuffer **out) {
@@ -262,7 +301,7 @@ static VkResult VKAPI_CALL EnumeratePhysicalDeviceGroups(VkInstance i, uint32_t 
 static void VKAPI_CALL GetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDeviceProperties *props) {
     (void)p;
     *props = (VkPhysicalDeviceProperties){
-        .apiVersion = VK_API_VERSION_1_3,
+        .apiVersion = host_api_version,
         .vendorID = 0x5143,
         .deviceID = 0x44050001,
         .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
@@ -323,14 +362,23 @@ static VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice p
                                                               VkExtensionProperties *props) {
     (void)p;
     (void)layer;
+    VkExtensionProperties list[COUNT(device_extensions) + 1];
+    uint32_t total = 0;
+    for (size_t i = 0; i < COUNT(device_extensions); i++) {
+        if (!host_has_memory_fd && !strcmp(device_extensions[i].extensionName, "VK_KHR_external_memory_fd"))
+            continue;
+        list[total++] = device_extensions[i];
+    }
+    if (host_has_image_format_list)
+        list[total++] = (VkExtensionProperties){"VK_KHR_image_format_list", 1};
     if (!props) {
-        *count = COUNT(device_extensions);
+        *count = total;
         return VK_SUCCESS;
     }
-    uint32_t n = *count < COUNT(device_extensions) ? *count : COUNT(device_extensions);
-    memcpy(props, device_extensions, n * sizeof(*props));
+    uint32_t n = *count < total ? *count : total;
+    memcpy(props, list, n * sizeof(*props));
     *count = n;
-    return n < COUNT(device_extensions) ? VK_INCOMPLETE : VK_SUCCESS;
+    return n < total ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 static void VKAPI_CALL GetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice p,
@@ -431,9 +479,15 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice p, const VkDeviceCreate
                                         const VkAllocationCallbacks *alloc, VkDevice *out) {
     (void)p;
     (void)alloc;
+    last_device_ext_count = 0;
     printf("  host: vkCreateDevice queues=%u extensions:", info->queueCreateInfoCount);
-    for (uint32_t i = 0; i < info->enabledExtensionCount; i++)
+    for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
         printf(" %s", info->ppEnabledExtensionNames[i]);
+        if (last_device_ext_count < COUNT(last_device_exts)) {
+            snprintf(last_device_exts[last_device_ext_count++], VK_MAX_EXTENSION_NAME_SIZE, "%s",
+                     info->ppEnabledExtensionNames[i]);
+        }
+    }
     printf("\n");
     *out = &device;
     return VK_SUCCESS;
@@ -618,6 +672,10 @@ static VkResult VKAPI_CALL GetAndroidHardwareBufferPropertiesANDROID(VkDevice d,
                                                                      VkAndroidHardwareBufferPropertiesANDROID *props) {
     (void)d;
     HOST("vkGetAndroidHardwareBufferPropertiesANDROID ahb#%d\n", b->id);
+    if (failing_ahb_properties > 0) {
+        failing_ahb_properties--;
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
     props->allocationSize = ahb_size(b);
     props->memoryTypeBits = ahb_memory_types(b);
     for (VkBaseOutStructure *s = props->pNext; s; s = s->pNext)
@@ -638,6 +696,7 @@ static VkResult VKAPI_CALL CreateImage(VkDevice d, const VkImageCreateInfo *info
                                        VkImage *out) {
     (void)d;
     (void)alloc;
+    image_calls++;
     last_image = (struct fake_host_image){.format = info->format, .flags = info->flags};
     for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
         const VkImageFormatListCreateInfo *l = (const void *)s;
@@ -658,6 +717,92 @@ static void VKAPI_CALL DestroyImage(VkDevice d, VkImage image, const VkAllocatio
     (void)alloc;
     if (image)
         HOST("vkDestroyImage\n");
+}
+
+static void VKAPI_CALL GetImageMemoryRequirements(VkDevice d, VkImage image, VkMemoryRequirements *reqs) {
+    (void)d;
+    HOST("vkGetImageMemoryRequirements image=%s\n", image ? "valid" : "null");
+    *reqs = (VkMemoryRequirements){0};
+}
+
+static void VKAPI_CALL GetImageMemoryRequirements2(VkDevice d, const VkImageMemoryRequirementsInfo2 *info,
+                                                   VkMemoryRequirements2 *reqs) {
+    (void)d;
+    HOST("vkGetImageMemoryRequirements2 image=%s\n", info->image ? "valid" : "null");
+    reqs->memoryRequirements = (VkMemoryRequirements){0};
+}
+
+static void VKAPI_CALL GetDeviceImageMemoryRequirements(VkDevice d, const VkDeviceImageMemoryRequirements *info,
+                                                        VkMemoryRequirements2 *reqs) {
+    (void)d;
+    (void)info;
+    image_calls++;
+    HOST("vkGetDeviceImageMemoryRequirements\n");
+    reqs->memoryRequirements = (VkMemoryRequirements){0};
+}
+
+static void VKAPI_CALL GetDeviceImageSubresourceLayout(VkDevice d, const VkDeviceImageSubresourceInfo *info,
+                                                       VkSubresourceLayout2 *layout) {
+    (void)d;
+    (void)info;
+    image_calls++;
+    HOST("vkGetDeviceImageSubresourceLayout\n");
+    layout->subresourceLayout = (VkSubresourceLayout){0};
+}
+
+static VkResult VKAPI_CALL BindImageMemory(VkDevice d, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
+    (void)d;
+    (void)image;
+    (void)memory;
+    (void)offset;
+    memory_calls++;
+    HOST("vkBindImageMemory\n");
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL BindImageMemory2(VkDevice d, uint32_t count, const VkBindImageMemoryInfo *infos) {
+    (void)d;
+    (void)count;
+    (void)infos;
+    memory_calls++;
+    HOST("vkBindImageMemory2\n");
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL BindBufferMemory(VkDevice d, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
+    (void)d;
+    (void)buffer;
+    (void)memory;
+    (void)offset;
+    memory_calls++;
+    HOST("vkBindBufferMemory\n");
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL BindBufferMemory2(VkDevice d, uint32_t count, const VkBindBufferMemoryInfo *infos) {
+    (void)d;
+    (void)count;
+    (void)infos;
+    memory_calls++;
+    HOST("vkBindBufferMemory2\n");
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL GetDeviceMemoryCommitment(VkDevice d, VkDeviceMemory memory, VkDeviceSize *committed) {
+    (void)d;
+    (void)memory;
+    memory_calls++;
+    HOST("vkGetDeviceMemoryCommitment\n");
+    *committed = 0;
+}
+
+static uint64_t VKAPI_CALL GetDeviceMemoryOpaqueCaptureAddress(VkDevice d,
+                                                               const VkDeviceMemoryOpaqueCaptureAddressInfo *info) {
+    (void)d;
+    (void)info;
+    memory_calls++;
+    HOST("vkGetDeviceMemoryOpaqueCaptureAddress\n");
+    return 0;
 }
 
 static VkResult VKAPI_CALL CreateBuffer(VkDevice d, const VkBufferCreateInfo *info, const VkAllocationCallbacks *alloc,
@@ -722,6 +867,16 @@ static const struct entry device_entries[] = {
     E(GetAndroidHardwareBufferPropertiesANDROID),
     E(CreateImage),
     E(DestroyImage),
+    E(GetImageMemoryRequirements),
+    E(GetImageMemoryRequirements2),
+    E(GetDeviceImageMemoryRequirements),
+    E(GetDeviceImageSubresourceLayout),
+    E(BindImageMemory),
+    E(BindImageMemory2),
+    E(BindBufferMemory),
+    E(BindBufferMemory2),
+    E(GetDeviceMemoryCommitment),
+    E(GetDeviceMemoryOpaqueCaptureAddress),
     E(CreateBuffer),
     E(DestroyBuffer),
 };
