@@ -110,6 +110,11 @@ impl RenderFile {
         Ok(id)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_next_id(&self, next: u32) {
+        self.next.set(next);
+    }
+
     pub(crate) fn mapping(&self, offset: u64, len: u64) -> Result<Arc<dyn Mapping>, Errno> {
         // Each handle has a distinct 4 GiB mmap-offset range. Blob sizes fit in a u32.
         if offset as u32 != 0 {
@@ -489,30 +494,32 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) 
         k if k == ioc_key(VIRTGPU_RESOURCE_CREATE_BLOB) => {
             create(cx, file, &arg(VIRTGPU_RESOURCE_CREATE_BLOB))
         }
-        k if k == ioc_key(VIRTGPU_MAP) || k == ioc_key(VIRTGPU_RESOURCE_INFO) => {
-            let is_map = k == ioc_key(VIRTGPU_MAP);
-            let arg = arg(if is_map {
-                VIRTGPU_MAP
-            } else {
-                VIRTGPU_RESOURCE_INFO
-            });
+        k if k == ioc_key(VIRTGPU_MAP) => {
+            let arg = arg(VIRTGPU_MAP);
             let mut req: [u8; 16] = arg.get(cx)?;
-            let id = u32_at(&req, if is_map { 8 } else { 0 });
-            let (size, mappable) = {
-                let gems = file.gems.borrow();
-                let gem = gems.get(&id).ok_or(Errno::ENOENT)?;
-                (gem.size, gem.mapping.is_some())
-            };
-            if is_map && !mappable {
+            let id = u32_at(&req, 8);
+            let mappable = file
+                .gems
+                .borrow()
+                .get(&id)
+                .ok_or(Errno::ENOENT)?
+                .mapping
+                .is_some();
+            if !mappable {
                 return Err(Errno::EINVAL);
             }
-            if is_map {
-                req[..8].copy_from_slice(&((id as u64) << 32).to_le_bytes());
-            } else {
-                req[4..8].copy_from_slice(&id.to_le_bytes());
-                req[8..12].copy_from_slice(&(size as u32).to_le_bytes());
-                req[12..].copy_from_slice(&2u32.to_le_bytes());
-            }
+            req[..8].copy_from_slice(&((id as u64) << 32).to_le_bytes());
+            arg.put(cx, 0, req)?;
+            Ok(0)
+        }
+        k if k == ioc_key(VIRTGPU_RESOURCE_INFO) => {
+            let arg = arg(VIRTGPU_RESOURCE_INFO);
+            let mut req: [u8; 16] = arg.get(cx)?;
+            let id = u32_at(&req, 0);
+            let size = file.gems.borrow().get(&id).ok_or(Errno::ENOENT)?.size;
+            req[4..8].copy_from_slice(&id.to_le_bytes());
+            req[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+            req[12..].copy_from_slice(&2u32.to_le_bytes());
             arg.put(cx, 0, req)?;
             Ok(0)
         }
