@@ -1,6 +1,6 @@
-//! Unit tests for the render node's dma-buf support (shareable blobs, PRIME, guest dma-bufs and
-//! their sync files) against a fake renderer, and for the render node's ABI with the dma-buf
-//! switch off.
+//! Unit tests for the render node against a fake renderer: `drm_ioctl`-style size/direction
+//! dispatch, blob creation (page rounding and embedded commands), dma-buf support (shareable
+//! blobs, PRIME, guest dma-bufs and their sync files), and the ABI with the dma-buf switch off.
 
 use std::any::Any;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -33,6 +33,8 @@ const VIRTGPU_CONTEXT_INIT: u32 = 0xc010644b;
 const VIRTGPU_RESOURCE_CREATE_BLOB: u32 = 0xc030644a;
 const VIRTGPU_MAP: u32 = 0xc0106441;
 const VIRTGPU_RESOURCE_INFO: u32 = 0xc0106445;
+/// DRM_IOCTL_VIRTGPU_WAIT, which the render node does not implement.
+const VIRTGPU_WAIT: u32 = 0xc0086448;
 const VIRTGPU_EXECBUFFER: u32 = 0xc0406442;
 const DMA_BUF_IOCTL_SYNC: u32 = 0x40086200;
 const DMA_BUF_SET_NAME_B: u32 = 0x40086201;
@@ -44,6 +46,7 @@ const DRM_RDWR: u32 = oflags::O_RDWR;
 const SEEK_SET: u32 = 0;
 const SEEK_CUR: u32 = 1;
 const SEEK_END: u32 = 2;
+const MAX_COMMAND: u32 = 1 << 20;
 const PAGE: u64 = 4096;
 const SYNC_READ: u32 = 1;
 const SYNC_WRITE: u32 = 2;
@@ -56,11 +59,22 @@ const EPOLL_CTL_ADD: u32 = 1;
 const EPOLL_CTL_MOD: u32 = 3;
 const EPOLLET: u32 = 1 << 31;
 
+/// What the fake host was asked to do, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum Call {
+    /// Resource id, blob id, size.
+    Create(u32, u64, u64),
+    /// Ring, command, whether a fence was asked for, number of buffers.
+    Submit(u32, Vec<u8>, bool, usize),
+}
+
 /// What the fake host was asked to do, and what it still holds.
 #[derive(Default)]
 struct Log {
     /// The flags of each create.
     created: Mutex<Vec<u32>>,
+    /// Create and submit calls in the order they reached the host.
+    calls: Mutex<Vec<Call>>,
     imports: AtomicUsize,
     live_resources: AtomicUsize,
     live_buffers: AtomicUsize,
@@ -68,6 +82,8 @@ struct Log {
     released: Mutex<Vec<u32>>,
     /// The host refuses to share blobs (a decoder export failure).
     no_share: AtomicBool,
+    /// The host fails `submit` with `EIO`.
+    fail_submit: AtomicBool,
     /// Minimum host mapping size (to simulate 16 KiB host mappings larger than a 4 KiB blob).
     min_mapping_size: AtomicUsize,
 }
@@ -181,8 +197,13 @@ impl FakeContext {
 }
 
 impl Context for FakeContext {
-    fn create(&self, id: u32, _blob: u64, size: u64, flags: u32) -> Result<Blob, Errno> {
+    fn create(&self, id: u32, blob: u64, size: u64, flags: u32) -> Result<Blob, Errno> {
         self.log.created.lock().unwrap().push(flags);
+        self.log
+            .calls
+            .lock()
+            .unwrap()
+            .push(Call::Create(id, blob, size));
         let map_len = (size as usize).max(self.log.min_mapping_size.load(Ordering::SeqCst));
         let memory = (flags & BLOB_MAPPABLE != 0).then(|| Memory::new(map_len));
         let share = flags & BLOB_SHAREABLE != 0 && !self.log.no_share.load(Ordering::SeqCst);
@@ -210,11 +231,20 @@ impl Context for FakeContext {
 
     fn submit(
         &self,
-        _ring: u32,
-        _command: &[u8],
+        ring: u32,
+        command: &[u8],
         fence: bool,
         buffers: Vec<Arc<dyn Resource>>,
     ) -> Result<Option<OwnedFd>, Errno> {
+        self.log.calls.lock().unwrap().push(Call::Submit(
+            ring,
+            command.to_vec(),
+            fence,
+            buffers.len(),
+        ));
+        if self.log.fail_submit.load(Ordering::SeqCst) {
+            return Err(Errno::EIO);
+        }
         let (read, write) = appine_hal::pipe_nonblock().map_err(Errno)?;
         self.in_flight.lock().unwrap().push((buffers, write));
         Ok(fence.then_some(read))
@@ -374,17 +404,61 @@ fn open_render(cx: &mut Cx<'_>, io: u64) -> i32 {
     fd
 }
 
+/// Builder for a 48-byte `drm_virtgpu_resource_create_blob` request (host-3D, mappable, one page,
+/// blob id 7 by default).
+struct BlobReq {
+    flags: u32,
+    size: u64,
+    pad: u32,
+    cmd_size: u32,
+    cmd: u64,
+    blob_id: u64,
+}
+
+impl Default for BlobReq {
+    fn default() -> Self {
+        Self {
+            flags: BLOB_MAPPABLE,
+            size: PAGE,
+            pad: 0,
+            cmd_size: 0,
+            cmd: 0,
+            blob_id: 7,
+        }
+    }
+}
+
+impl BlobReq {
+    fn bytes(&self) -> [u8; 48] {
+        let mut req = [0u8; 48];
+        req[..4].copy_from_slice(&2u32.to_le_bytes());
+        req[4..8].copy_from_slice(&self.flags.to_le_bytes());
+        req[16..24].copy_from_slice(&self.size.to_le_bytes());
+        req[24..28].copy_from_slice(&self.pad.to_le_bytes());
+        req[28..32].copy_from_slice(&self.cmd_size.to_le_bytes());
+        req[32..40].copy_from_slice(&self.cmd.to_le_bytes());
+        req[40..48].copy_from_slice(&self.blob_id.to_le_bytes());
+        req
+    }
+
+    fn send(&self, cx: &mut Cx<'_>, io: u64, render: i32) -> (Result<u64, Errno>, Vec<u8>) {
+        write(cx, io, &self.bytes());
+        let result = fs::ioctl(cx, render, VIRTGPU_RESOURCE_CREATE_BLOB, io);
+        (result, guest_bytes(cx, io, 48))
+    }
+}
+
 /// RESOURCE_CREATE_BLOB of a host-3D blob: its GEM handle.
 fn create(cx: &mut Cx<'_>, io: u64, render: i32, flags: u32, size: u64) -> Result<u32, Errno> {
-    let mut req = [0u8; 48];
-    req[..4].copy_from_slice(&2u32.to_le_bytes());
-    req[4..8].copy_from_slice(&flags.to_le_bytes());
-    req[16..24].copy_from_slice(&size.to_le_bytes());
-    req[40..48].copy_from_slice(&7u64.to_le_bytes());
-    write(cx, io, &req);
-    fs::ioctl(cx, render, VIRTGPU_RESOURCE_CREATE_BLOB, io)?;
-    let handle = u32_at(cx, io + 8);
-    assert_eq!(u32_at(cx, io + 12), handle, "res_handle is the GEM handle");
+    let (res, out) = BlobReq {
+        flags,
+        size,
+        ..Default::default()
+    }
+    .send(cx, io, render);
+    res?;
+    let handle = u32_in(&out, 8);
+    assert_eq!(u32_in(&out, 12), handle, "res_handle is the GEM handle");
     Ok(handle)
 }
 
@@ -1263,6 +1337,29 @@ fn prime_import_and_fd_returning_ioctls_do_not_leak_on_efault() {
             Err(Errno::EFAULT)
         );
         assert_eq!(next_free_fd(cx), next_fd);
+
+        // 5. VIRTGPU_RESOURCE_CREATE_BLOB on a read-only mapping must not leak a host resource or
+        //    shared buffer.
+        let create_req = BlobReq {
+            flags: BLOB_SHAREABLE | BLOB_MAPPABLE,
+            ..Default::default()
+        }
+        .bytes();
+        write_ro(cx, ro, &create_req);
+        let before_resources = guests.log().live_resources.load(Ordering::SeqCst);
+        let before_buffers = guests.log().live_buffers.load(Ordering::SeqCst);
+        assert_eq!(
+            fs::ioctl(cx, render, VIRTGPU_RESOURCE_CREATE_BLOB, ro),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(
+            guests.log().live_resources.load(Ordering::SeqCst),
+            before_resources
+        );
+        assert_eq!(
+            guests.log().live_buffers.load(Ordering::SeqCst),
+            before_buffers
+        );
     });
 }
 
@@ -1315,5 +1412,372 @@ fn dma_buf_and_render_boundary_checks() {
         assert_eq!(fs::write(cx, rw, io, 16), Err(Errno::EINVAL));
         assert_eq!(fs::read(cx, ro, io, 16), Err(Errno::EINVAL));
         assert_eq!(fs::write(cx, ro, io, 16), Err(Errno::EBADF));
+    });
+}
+
+fn u32_in(bytes: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
+}
+
+fn u64_in(bytes: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
+}
+
+/// `cmd` with another `_IOC_SIZE`.
+fn sized(cmd: u32, size: u32) -> u32 {
+    (cmd & !0x3fff_0000) | (size << 16)
+}
+
+/// Mesa 26.2's RESOURCE_CREATE_BLOB has the 56-byte struct of Linux 7.2's uapi, which appended
+/// blob_hints and pad2. The kernel finds the command by its number and reads the 48 bytes it
+/// knows, as a kernel before 7.2 does: the blob and the handles are the same as with the 48-byte
+/// command, and the 8 bytes past them are left as they were.
+#[test]
+fn create_blob_takes_a_larger_struct_like_a_kernel_without_its_new_fields() {
+    let mut out = Vec::new();
+    for size in [48, 56] {
+        with_guest(false, |cx, io, guests| {
+            let render = open_render(cx, io);
+            let mut req = [0xa5; 56];
+            req[..48].copy_from_slice(&BlobReq::default().bytes());
+            write(cx, io, &req);
+            let cmd = sized(VIRTGPU_RESOURCE_CREATE_BLOB, size);
+            assert_eq!(fs::ioctl(cx, render, cmd, io), Ok(0), "{size} bytes");
+            out.push(guest_bytes(cx, io, 56));
+            assert_eq!(
+                *guests.log().calls.lock().unwrap(),
+                [Call::Create(1, 7, PAGE)],
+                "{size} bytes"
+            );
+        });
+    }
+    assert_eq!(out[1], out[0]);
+    assert_eq!((u32_in(&out[1], 8), u32_in(&out[1], 12)), (1, 1));
+    assert_eq!(out[1][48..], [0xa5; 8]);
+}
+
+/// A struct shorter than the kernel's reads as zero past its end, and nothing is written past it
+/// (drm_ioctl copies the caller's size into a zeroed struct and back out): a 40-byte
+/// RESOURCE_CREATE_BLOB, which stops before blob_id, creates blob 0 though the guest memory after
+/// it holds 7, and an EXECBUFFER of the 40-byte layout from before syncobjs does not see the
+/// nonzero bytes after it. Without `_IOC_READ` in the caller's command nothing is copied back;
+/// without `_IOC_WRITE` nothing is copied in.
+#[test]
+fn shorter_structs_read_as_zero_past_their_end() {
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let default_blob = BlobReq::default().bytes();
+        write(cx, io, &default_blob);
+        let cmd = sized(VIRTGPU_RESOURCE_CREATE_BLOB, 40);
+        assert_eq!(fs::ioctl(cx, render, cmd, io), Ok(0));
+        let out = guest_bytes(cx, io, 48);
+        assert_eq!((u32_in(&out, 8), u32_in(&out, 12)), (1, 1));
+        assert_eq!(out[40..], 7u64.to_le_bytes());
+
+        // _IOW: the kernel reads the struct but does not copy it back.
+        write(cx, io, &default_blob);
+        let write_only = VIRTGPU_RESOURCE_CREATE_BLOB & !0x8000_0000;
+        assert_eq!(fs::ioctl(cx, render, write_only, io), Ok(0));
+        assert_eq!(guest_bytes(cx, io, 48), default_blob);
+
+        // _IOR: without _IOC_WRITE the kernel reads zeros, so blob_mem != 2 -> EINVAL.
+        let read_only = VIRTGPU_RESOURCE_CREATE_BLOB & !0x4000_0000;
+        assert_eq!(fs::ioctl(cx, render, read_only, io), Err(Errno::EINVAL));
+        assert_eq!(guest_bytes(cx, io, 48), default_blob);
+
+        let mut req = [0xff; 64];
+        req[..40].fill(0);
+        req[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+        write(cx, io, &req);
+        let cmd = sized(VIRTGPU_EXECBUFFER, 40);
+        assert_eq!(fs::ioctl(cx, render, cmd, io), Ok(0));
+        assert_eq!(guest_bytes(cx, io + 40, 24), [0xff; 24]);
+
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [
+                Call::Create(1, 0, PAGE),
+                Call::Create(2, 7, PAGE),
+                Call::Submit(0, Vec::new(), false, 0),
+            ]
+        );
+    });
+}
+
+/// Only the type and number select a command: another type, or a number the render node does
+/// not implement, is ENOTTY whatever the size, and touches nothing. PRIME ioctls follow the same
+/// size lookup when dma-buf is on and stay ENOTTY regardless of size when it is off.
+#[test]
+fn unknown_types_and_numbers_stay_enotty() {
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let default_blob = BlobReq::default().bytes();
+        write(cx, io, &default_blob);
+        for cmd in [
+            // Type 'e' with RESOURCE_CREATE_BLOB's number, at both sizes.
+            0xc030654a,
+            0xc038654a,
+            VIRTGPU_WAIT,
+            sized(VIRTGPU_WAIT, 48),
+            // No virtio-gpu command has number 0x4c.
+            0xc030644c,
+            // PRIME is disabled when the dma-buf switch is off, at any size.
+            sized(DRM_PRIME_HANDLE_TO_FD, 16),
+            sized(DRM_PRIME_FD_TO_HANDLE, 16),
+        ] {
+            assert_eq!(
+                fs::ioctl(cx, render, cmd, io),
+                Err(Errno::ENOTTY),
+                "{cmd:#x}"
+            );
+        }
+        assert_eq!(guest_bytes(cx, io, 48), default_blob);
+        assert!(guests.log().calls.lock().unwrap().is_empty());
+    });
+
+    with_guest(true, |cx, io, _guests| {
+        let render = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE, PAGE).unwrap();
+        let mut req = [0xa5; 16];
+        req[..4].copy_from_slice(&handle.to_le_bytes());
+        req[4..8].copy_from_slice(&DRM_CLOEXEC.to_le_bytes());
+        req[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        write(cx, io, &req);
+        assert_eq!(
+            fs::ioctl(cx, render, sized(DRM_PRIME_HANDLE_TO_FD, 16), io),
+            Ok(0)
+        );
+        let exported = guest_bytes(cx, io, 16);
+        let dmabuf_fd = u32_in(&exported, 8) as i32;
+        assert!(dmabuf_fd >= 0);
+        assert_eq!(exported[12..], [0xa5; 4]);
+
+        let mut import_req = [0x5a; 16];
+        import_req[..8].fill(0);
+        import_req[8..12].copy_from_slice(&dmabuf_fd.to_le_bytes());
+        write(cx, io, &import_req);
+        assert_eq!(
+            fs::ioctl(cx, render, sized(DRM_PRIME_FD_TO_HANDLE, 16), io),
+            Ok(0)
+        );
+        let imported = guest_bytes(cx, io, 16);
+        assert_eq!(u32_in(&imported, 0), handle);
+        assert_eq!(imported[12..], [0x5a; 4]);
+    });
+}
+
+/// Mesa 26.2's Venus no longer rounds blob sizes itself: it leaves that to the kernel unless
+/// VIRTGPU_PARAM_BLOB_ALIGNMENT names an alignment, and asks for its instance ring at the ring's
+/// own size, 192 + 128 KiB + 4 bytes. Linux rounds the blob up to whole pages: the host blob,
+/// RESOURCE_INFO, dma-bufs and the bound on mmap use the rounded size, and the caller's struct
+/// keeps its own. Venus then maps the ring at its own size.
+#[test]
+fn create_blob_rounds_the_size_up_to_whole_pages() {
+    const RING: u64 = 192 + (128 << 10) + 4;
+    const ROUNDED: u64 = 33 * PAGE;
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let (result, out) = BlobReq {
+            size: RING,
+            blob_id: 0,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Ok(0));
+        let handle = u32_in(&out, 8);
+        assert_eq!((handle, u64_in(&out, 16)), (1, RING));
+
+        // res_handle, size, blob_mem (HOST3D)
+        assert_eq!(info(cx, io, render, handle), (handle, ROUNDED as u32, 2));
+
+        let offset = map_offset(cx, io, render, handle).unwrap();
+        let ring = mem::mmap(cx, 0, RING, READ | WRITE, MAP_SHARED, render, offset).unwrap();
+        // The ring's last word, the seqno Venus keeps after the buffer.
+        write(cx, ring + RING - 4, &[1, 2, 3, 4]);
+        assert_eq!(guest_bytes(cx, ring + RING - 4, 4), [1, 2, 3, 4]);
+        // Past the rounded size there is nothing to map.
+        let whole = mem::mmap(cx, 0, ROUNDED, READ, MAP_SHARED, render, offset);
+        assert!(whole.is_ok());
+        let more = mem::mmap(cx, 0, ROUNDED + 1, READ, MAP_SHARED, render, offset);
+        assert_eq!(more, Err(Errno::EINVAL));
+
+        // One byte is one page.
+        let (result, _) = BlobReq {
+            size: 1,
+            blob_id: 0,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Ok(0));
+
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Create(1, 0, ROUNDED), Call::Create(2, 0, PAGE)]
+        );
+    });
+
+    // Shareable blobs also expose the page-rounded size through RESOURCE_INFO, fstat and lseek.
+    with_guest(true, |cx, io, guests| {
+        let render = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE | BLOB_MAPPABLE, PAGE + 1).unwrap();
+        assert_eq!(info(cx, io, render, handle), (handle, (2 * PAGE) as u32, 2));
+        let dmabuf_fd = export(cx, io, render, handle, DRM_CLOEXEC).unwrap();
+        assert_eq!(stat(cx, io, dmabuf_fd).1, 2 * PAGE);
+        assert_eq!(fs::lseek(cx, dmabuf_fd, 0, SEEK_END), Ok(2 * PAGE));
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Create(1, 7, 2 * PAGE)]
+        );
+    });
+}
+
+/// The size limits apply to the rounded size: an empty blob, one that only rounding takes past
+/// this kernel's u32 limit, a larger one, and one whose rounding overflows are EINVAL, and the
+/// host is asked for nothing.
+#[test]
+fn create_blob_rejects_empty_and_oversized_blobs() {
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        for size in [0, u32::MAX as u64 - PAGE + 2, 1 << 40, u64::MAX] {
+            let (result, out) = BlobReq {
+                size,
+                blob_id: 0,
+                ..Default::default()
+            }
+            .send(cx, io, render);
+            assert_eq!(result, Err(Errno::EINVAL), "{size:#x}");
+            assert_eq!(u64_in(&out, 8), 0, "{size:#x}: no handles written");
+        }
+        assert!(guests.log().calls.lock().unwrap().is_empty());
+    });
+}
+
+/// Mesa 26.2's Venus creates the blob of a VkDeviceMemory whose allocation may still be queued
+/// on its ring with a command in the create: a 24-byte vkWaitRingSeqnoMESA. Linux sends the
+/// command to the context ahead of the create, so the host has the memory when it makes the
+/// blob: no fence, no buffers. A command pointer without a size is ignored, as on Linux.
+#[test]
+fn create_blob_runs_its_command_before_the_blob() {
+    let command: Vec<u8> = (1..=24).collect();
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        write(cx, io + 256, &command);
+        let (result, out) = BlobReq {
+            cmd_size: 24,
+            cmd: io + 256,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Ok(0));
+        assert_eq!((u32_in(&out, 8), u32_in(&out, 12)), (1, 1));
+
+        let (result, _) = BlobReq {
+            cmd: io + 256,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Ok(0));
+
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [
+                Call::Submit(0, command.clone(), false, 0),
+                Call::Create(1, 7, PAGE),
+                Call::Create(2, 7, PAGE),
+            ]
+        );
+    });
+
+    // Shareable blobs (e.g. dma-buf exports) also submit their embedded command before create.
+    with_guest(true, |cx, io, guests| {
+        let render = open_render(cx, io);
+        write(cx, io + 256, &command);
+        let (result, out) = BlobReq {
+            flags: BLOB_SHAREABLE,
+            cmd_size: 24,
+            cmd: io + 256,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Ok(0));
+        assert_eq!((u32_in(&out, 8), u32_in(&out, 12)), (1, 1));
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Submit(0, command, false, 0), Call::Create(1, 7, PAGE)]
+        );
+    });
+}
+
+/// A command whose size is not a multiple of 4 or is larger than an EXECBUFFER's, a nonzero pad,
+/// an uninitialized context, exhausted handle space, or a command the kernel cannot read fails
+/// before anything reaches the host; a host submit failure aborts before creating the blob.
+#[test]
+fn create_blob_rejects_bad_commands() {
+    with_guest(false, |cx, io, guests| {
+        // Without CONTEXT_INIT, even an unreadable command pointer returns EINVAL before read.
+        fs::tests::write_cstr(cx, io, b"/dev/dri/renderD128");
+        let uninit = fs::openat(cx, fs::AT_FDCWD, io, oflags::O_RDWR, 0).unwrap() as i32;
+        let (result, _) = BlobReq {
+            cmd_size: 8,
+            cmd: 16,
+            ..Default::default()
+        }
+        .send(cx, io, uninit);
+        assert_eq!(result, Err(Errno::EINVAL));
+
+        let render = open_render(cx, io);
+        write(cx, io + 256, &[0; 8]);
+        for (pad, cmd_size) in [(0, 6), (0, MAX_COMMAND + 4), (1, 0), (1, 8)] {
+            let (result, out) = BlobReq {
+                pad,
+                cmd_size,
+                cmd: io + 256,
+                ..Default::default()
+            }
+            .send(cx, io, render);
+            assert_eq!(result, Err(Errno::EINVAL), "pad {pad}, cmd_size {cmd_size}");
+            assert_eq!(u32_in(&out, 8), 0);
+        }
+        // In the unmapped first page.
+        let (result, out) = BlobReq {
+            cmd_size: 8,
+            cmd: 16,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Err(Errno::EFAULT));
+        assert_eq!(u32_in(&out, 8), 0);
+
+        // Exhausted handle space fails with ENOSPC before reading or submitting the command.
+        let render_file = match &cx.fds().get(render).unwrap().borrow().kind {
+            FileKind::Render { file, .. } => file.clone(),
+            _ => panic!("expected Render"),
+        };
+        render_file.set_next_id(u32::MAX);
+        let (result, out) = BlobReq {
+            cmd_size: 8,
+            cmd: io + 256,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Err(Errno::ENOSPC));
+        assert_eq!(u32_in(&out, 8), 0);
+        render_file.set_next_id(1);
+        assert!(guests.log().calls.lock().unwrap().is_empty());
+
+        // Host submit failure prevents blob creation.
+        guests.log().fail_submit.store(true, Ordering::SeqCst);
+        let (result, out) = BlobReq {
+            cmd_size: 8,
+            cmd: io + 256,
+            ..Default::default()
+        }
+        .send(cx, io, render);
+        assert_eq!(result, Err(Errno::EIO));
+        assert_eq!(u32_in(&out, 8), 0);
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [Call::Submit(0, vec![0; 8], false, 0)]
+        );
     });
 }
