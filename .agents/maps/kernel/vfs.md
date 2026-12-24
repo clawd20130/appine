@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 7 confirmed bugs)
 >
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: made unlinked-tmpfs/memfd/store inode eviction edge-triggered with per-inode `ReleasedInos` filtering and sorted range-guarded `dead_store_inodes`)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: aligned `open_char_device` `rdev` list with capture PCM `116:24`)
 
 ## Responsibilities
 
@@ -71,7 +71,7 @@ Path resolution, mount-flag checks, tmpfs instances/accounting, `/dev` setup, `/
 ### Boot devices and host helpers
 
 - `Vfs::open_with_devices(dir, gpu, audio, display)` opens `Store` (cleaning legacy `dev/shm`, `run` when sole user) and runs `boot_mount_points` (single read snapshot probing `/proc`, `/dev`, `/sys`, `/run`, `dev_nodes_present`, `needs_resolv_conf`). Missing skeleton calls `dev::ensure_dev_nodes` + `dev::populate` (`null`/`zero`/`full`/`random`/`urandom`/`tty`/`ptmx`/`fuse`, `kmsg`, `console`, gid 6 `loop-control` & `loop0`–`loop7`, stdio symlinks, `pts`/`shm`/`mqueue`).
-- `DEV_MOUNT` failure falls back unless `gpu` or `audio` is enabled (`ENODEV`); `populate_gpu` creates `/dev/dri/renderD128` (226:128, 0666), `populate_audio` creates `/dev/snd/{controlC0,pcmC0D0p,timer}` (116:{0,16,33}, 0666). `display` requires `RUN_MOUNT` (`ENODEV` if `/run` missing, else `boot_tmpfs` error) and `populate_display` creates `/run/appine/wayland-0` (`S_IFSOCK | 0666`), storing `display_socket_ino`. `open_char_device` dispatches by `rdev` (`5:0/1/2`, `226:128`, `116:0/16/33`, `fuse`, `136:N`, `Device::from_rdev`, else `ENXIO` + stub hit).
+- `DEV_MOUNT` failure falls back unless `gpu` or `audio` is enabled (`ENODEV`); `populate_gpu` creates `/dev/dri/renderD128` (226:128, 0666), `populate_audio` creates `/dev/snd/{controlC0,pcmC0D0p,pcmC0D0c,timer}` (116:{0,16,24,33}, 0666). `display` requires `RUN_MOUNT` (`ENODEV` if `/run` missing, else `boot_tmpfs` error) and `populate_display` creates `/run/appine/wayland-0` (`S_IFSOCK | 0666`), storing `display_socket_ino`. `open_char_device` dispatches by `rdev` (`5:0/1/2`, `226:128`, `116:0/16/24/33`, `fuse`, `136:N`, `Device::from_rdev`, else `ENXIO` + stub hit).
 - Host `write_file`/`write_file_owned`/`read_file` validate abs non-NUL non-`..` paths, never follow symlinks, cache object stat on write, and boot seeds `/etc/resolv.conf` (`nameserver 127.0.0.53\n`, 0644) if `/etc` exists.
 
 ## Dependencies (inbound / outbound)

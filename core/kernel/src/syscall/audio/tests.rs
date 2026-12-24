@@ -1,13 +1,14 @@
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::hw_params::SndInterval;
 use super::*;
 use crate::audio::{
-    AudioBackend, AudioCard, AudioStream, LatencyHint, MAX_PLAYBACK_SUBSTREAMS, RenderStatus,
-    SampleFormat, SharedRing, StreamParams, pcm_state, tstamp_type,
+    AudioBackend, AudioCard, AudioStream, Direction, LatencyHint, MAX_CAPTURE_SUBSTREAMS,
+    MAX_PLAYBACK_SUBSTREAMS, RenderStatus, SampleFormat, SharedRing, StreamParams, pcm_state,
+    tstamp_type,
 };
 use crate::errno::Errno;
 use crate::fd::oflags;
@@ -24,6 +25,7 @@ struct MockAudioStream {
     paused: AtomicBool,
     stopped: AtomicBool,
     closed: AtomicBool,
+    pause_err: AtomicI32,
     closed_counter: Arc<AtomicUsize>,
     captured_f32: Mutex<Vec<f32>>,
     captured_i16: Mutex<Vec<i16>>,
@@ -43,6 +45,17 @@ impl MockAudioStream {
         self.captured_i16.lock().unwrap().extend_from_slice(&buf);
         (buf, status)
     }
+
+    /// Plays the host microphone for a capture stream: produces interleaved `input` frames.
+    fn produce_f32(&self, input: &[f32], extra_delay: u32) -> RenderStatus {
+        assert_eq!(self.params.direction, Direction::Capture);
+        self.ring.capture_f32(input, extra_delay)
+    }
+
+    fn produce_i16(&self, input: &[i16], extra_delay: u32) -> RenderStatus {
+        assert_eq!(self.params.direction, Direction::Capture);
+        self.ring.capture_i16(input, extra_delay)
+    }
 }
 
 impl AudioStream for MockAudioStream {
@@ -59,6 +72,10 @@ impl AudioStream for MockAudioStream {
     }
 
     fn pause(&self, paused: bool) -> Result<(), Errno> {
+        let err = self.pause_err.load(Ordering::SeqCst);
+        if err != 0 {
+            return Err(Errno(err));
+        }
         self.paused.store(paused, Ordering::SeqCst);
         Ok(())
     }
@@ -75,6 +92,8 @@ struct MockAudioBackend {
     opened_count: AtomicUsize,
     closed_count: Arc<AtomicUsize>,
     shutdown_count: AtomicUsize,
+    /// Errno `capture_access` returns (0: recording allowed), like a missing Android permission.
+    capture_denied: AtomicI32,
 }
 
 impl MockAudioBackend {
@@ -84,7 +103,26 @@ impl MockAudioBackend {
             opened_count: AtomicUsize::new(0),
             closed_count: Arc::new(AtomicUsize::new(0)),
             shutdown_count: AtomicUsize::new(0),
+            capture_denied: AtomicI32::new(0),
         })
+    }
+
+    fn open_stream(&self, params: &StreamParams, ring: Arc<SharedRing>) -> Arc<MockAudioStream> {
+        self.opened_count.fetch_add(1, Ordering::SeqCst);
+        let s = Arc::new(MockAudioStream {
+            params: *params,
+            ring,
+            started: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            pause_err: AtomicI32::new(0),
+            closed_counter: self.closed_count.clone(),
+            captured_f32: Mutex::new(Vec::new()),
+            captured_i16: Mutex::new(Vec::new()),
+        });
+        self.streams.lock().unwrap().push(s.clone());
+        s
     }
 
     fn latest_stream(&self) -> Option<Arc<MockAudioStream>> {
@@ -98,20 +136,24 @@ impl AudioBackend for MockAudioBackend {
         params: &StreamParams,
         ring: Arc<SharedRing>,
     ) -> Result<Arc<dyn AudioStream>, Errno> {
-        self.opened_count.fetch_add(1, Ordering::SeqCst);
-        let s = Arc::new(MockAudioStream {
-            params: *params,
-            ring,
-            started: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            closed_counter: self.closed_count.clone(),
-            captured_f32: Mutex::new(Vec::new()),
-            captured_i16: Mutex::new(Vec::new()),
-        });
-        self.streams.lock().unwrap().push(s.clone());
-        Ok(s)
+        assert_eq!(params.direction, Direction::Playback);
+        Ok(self.open_stream(params, ring))
+    }
+
+    fn capture_access(&self) -> Result<(), Errno> {
+        match self.capture_denied.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            e => Err(Errno(e)),
+        }
+    }
+
+    fn open_capture(
+        &self,
+        params: &StreamParams,
+        ring: Arc<SharedRing>,
+    ) -> Result<Arc<dyn AudioStream>, Errno> {
+        assert_eq!(params.direction, Direction::Capture);
+        Ok(self.open_stream(params, ring))
     }
 
     fn shutdown(&self) {
@@ -320,6 +362,7 @@ fn devices_proc_sys_present_only_with_audio_backend() {
         for (path, rdev_val) in [
             (&b"/tmp/ctl"[..], dev::ALSA_CONTROL_RDEV),
             (&b"/tmp/pcm"[..], dev::ALSA_PCM_PLAYBACK_RDEV),
+            (&b"/tmp/cap"[..], dev::ALSA_PCM_CAPTURE_RDEV),
             (&b"/tmp/tmr"[..], dev::ALSA_TIMER_RDEV),
         ] {
             fs::tests::write_cstr(cx, addr, path);
@@ -338,10 +381,11 @@ fn devices_proc_sys_present_only_with_audio_backend() {
     // With audio + GPU as unprivileged UID 1000: all nodes accessible and deduplicated.
     let mock = MockAudioBackend::new();
     with_audio_guest(1000, true, Some(mock), |cx, addr| {
-        // Unprivileged UID 1000 can open all three /dev/snd/* devices (0666).
+        // Unprivileged UID 1000 can open all four /dev/snd/* devices (0666).
         for path in [
             &b"/dev/snd/controlC0"[..],
             &b"/dev/snd/pcmC0D0p"[..],
+            &b"/dev/snd/pcmC0D0c"[..],
             &b"/dev/snd/timer"[..],
         ] {
             let fd = open_path(cx, addr, path, oflags::O_RDWR).unwrap();
@@ -358,9 +402,10 @@ fn devices_proc_sys_present_only_with_audio_backend() {
         assert!(cards.contains("Appine Virtual Audio"));
         let devices = read_file_text(cx, addr, b"/proc/asound/devices").unwrap();
         assert!(devices.contains("control") && devices.contains("digital audio playback"));
+        assert!(devices.contains(" 24: [ 0- 0]: digital audio capture\n"));
         assert_eq!(
             read_file_text(cx, addr, b"/proc/asound/pcm").unwrap(),
-            "00-00: Appine PCM : Appine PCM : playback 16\n"
+            "00-00: Appine PCM : Appine PCM : playback 16 : capture 16\n"
         );
         assert!(
             read_file_text(cx, addr, b"/proc/asound/timers")
@@ -379,6 +424,28 @@ fn devices_proc_sys_present_only_with_audio_backend() {
         assert_eq!(
             read_file_text(cx, addr, b"/proc/asound/card0/pcm0p/sub0/status").unwrap(),
             "closed\n"
+        );
+        let cap_info = read_file_text(cx, addr, b"/proc/asound/card0/pcm0c/info").unwrap();
+        assert!(
+            cap_info.contains("stream: CAPTURE\n") && cap_info.contains("subdevices_avail: 16")
+        );
+        assert!(
+            read_file_text(cx, addr, b"/proc/asound/card0/pcm0c/sub15/info")
+                .unwrap()
+                .contains("stream: CAPTURE\n")
+        );
+        assert_eq!(
+            read_file_text(cx, addr, b"/proc/asound/card0/pcm0c/sub0/status").unwrap(),
+            "closed\n"
+        );
+        assert_eq!(
+            open_path(
+                cx,
+                addr,
+                b"/proc/asound/card0/pcm0c/sub16/info",
+                oflags::O_RDONLY
+            ),
+            Err(Errno::ENOENT)
         );
 
         // /sys/class/sound/* and /sys/dev/char/116:*
@@ -401,6 +468,14 @@ fn devices_proc_sys_present_only_with_audio_backend() {
         assert_eq!(
             read_file_text(cx, addr, b"/sys/dev/char/116:33/dev").unwrap(),
             "116:33\n"
+        );
+        assert_eq!(
+            read_file_text(cx, addr, b"/sys/class/sound/pcmC0D0c/dev").unwrap(),
+            "116:24\n"
+        );
+        assert_eq!(
+            read_file_text(cx, addr, b"/sys/dev/char/116:24/uevent").unwrap(),
+            "MAJOR=116\nMINOR=24\nDEVNAME=snd/pcmC0D0c\n"
         );
 
         // Ensure /sys/dev/char and /sys have no duplicate entries when GPU + audio coexist.
@@ -470,10 +545,17 @@ fn control_mixer_tlv_chmap_and_events_across_two_fds() {
         assert_eq!(r_u32(&pi, 200), 16);
         assert_eq!(r_u32(&pi, 204), 16);
 
-        // Capture stream returns ENOENT.
+        // Capture stream answers with its own direction; unknown streams return ENOENT.
         let mut cap = [0u8; 288];
-        w_u32(&mut cap, 8, 1);
+        w_u32(&mut cap, 8, SNDRV_PCM_STREAM_CAPTURE);
         put(cx, addr, cap).unwrap();
+        fs::ioctl(cx, ctl1, SNDRV_CTL_IOCTL_PCM_INFO, addr).unwrap();
+        let cap: [u8; 288] = get(cx, addr).unwrap();
+        assert_eq!(r_u32(&cap, 8), SNDRV_PCM_STREAM_CAPTURE);
+        assert_eq!(r_u32(&cap, 200), MAX_CAPTURE_SUBSTREAMS as u32);
+        let mut bad = [0u8; 288];
+        w_u32(&mut bad, 8, 2);
+        put(cx, addr, bad).unwrap();
         assert_eq!(
             fs::ioctl(cx, ctl1, SNDRV_CTL_IOCTL_PCM_INFO, addr),
             Err(Errno::ENOENT)
@@ -925,12 +1007,7 @@ fn pcm_mmap_interleaved_sync_ptr_and_pollout_epoll() {
             .unwrap();
 
         // Advance appl_ptr to 1024 via SYNC_PTR (APPL flag CLEAR => set appl_ptr).
-        let mut sp = [0u8; 136];
-        w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN); // keep avail_min, SET appl_ptr
-        w_u64(&mut sp, 72, 1024);
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
-        let sp: [u8; 136] = get(cx, addr).unwrap();
+        let sp = sync_ptr_set_appl(cx, addr, pcm, 1024);
         assert_eq!(r_u32(&sp, 8), pcm_state::RUNNING); // auto-started!
         assert_eq!(r_u64(&sp, 72), 1024);
         assert_eq!(r_u64(&sp, 80), 256);
@@ -1021,15 +1098,7 @@ fn pcm_mmap_interleaved_sync_ptr_and_pollout_epoll() {
         fs::close(cx, ep_et).unwrap();
 
         // SYNC_PTR with APPL flag SET reads back hw_ptr == 768 (512 + 256) and appl_ptr == 1024.
-        let mut sp = [0u8; 136];
-        w_u32(
-            &mut sp,
-            0,
-            SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN,
-        );
-        put(cx, addr, sp).unwrap();
-        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
-        let sp: [u8; 136] = get(cx, addr).unwrap();
+        let sp = sync_ptr_read(cx, addr, pcm);
         assert_eq!(r_u64(&sp, 16), 768);
         assert_eq!(r_u64(&sp, 72), 1024);
 
@@ -1265,7 +1334,14 @@ fn pcm_fork_mmap_lifetime_and_machine_shutdown_zero_leaks() {
                 .started
                 .load(Ordering::SeqCst)
         );
-        assert_eq!(cx.kr().audio.as_ref().unwrap().available_substreams(), 15);
+        assert_eq!(
+            cx.kr()
+                .audio
+                .as_ref()
+                .unwrap()
+                .available_substreams(Direction::Playback),
+            15
+        );
 
         // Simulate process death clearing the fd table (as happens on SIGKILL).
         let group = cx.t.group.clone();
@@ -1282,7 +1358,14 @@ fn pcm_fork_mmap_lifetime_and_machine_shutdown_zero_leaks() {
         // Drop all open fds of the dying process, then release BKL (simulating thread exit).
         let closed = cx.fds_mut().close_range(0, usize::MAX, false);
         drop(closed);
-        assert_eq!(cx.kr().audio.as_ref().unwrap().available_substreams(), 16);
+        assert_eq!(
+            cx.kr()
+                .audio
+                .as_ref()
+                .unwrap()
+                .available_substreams(Direction::Playback),
+            16
+        );
     });
     assert_eq!(mock_kill.opened_count.load(Ordering::SeqCst), 1);
     assert_eq!(mock_kill.closed_count.load(Ordering::SeqCst), 1);
@@ -1300,6 +1383,652 @@ fn pcm_fork_mmap_lifetime_and_machine_shutdown_zero_leaks() {
     assert!(mock2.shutdown_count.load(Ordering::SeqCst) >= 1);
     drop(machine);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SNDRV_PCM_IOCTL_SYNC_PTR` setting `appl_ptr` (keeping `avail_min` unchanged).
+fn sync_ptr_set_appl(cx: &mut Cx<'_>, addr: u64, fd: i32, appl: u64) -> [u8; 136] {
+    let mut sp = [0u8; 136];
+    w_u32(&mut sp, 0, SNDRV_PCM_SYNC_PTR_AVAIL_MIN);
+    w_u64(&mut sp, 72, appl);
+    put(cx, addr, sp).unwrap();
+    fs::ioctl(cx, fd, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
+    get(cx, addr).unwrap()
+}
+
+/// `SNDRV_PCM_IOCTL_SYNC_PTR` reading status, `hw_ptr`, `appl_ptr`, and `avail_min`.
+fn sync_ptr_read(cx: &mut Cx<'_>, addr: u64, fd: i32) -> [u8; 136] {
+    let mut sp = [0u8; 136];
+    w_u32(
+        &mut sp,
+        0,
+        SNDRV_PCM_SYNC_PTR_HWSYNC | SNDRV_PCM_SYNC_PTR_APPL | SNDRV_PCM_SYNC_PTR_AVAIL_MIN,
+    );
+    put(cx, addr, sp).unwrap();
+    fs::ioctl(cx, fd, SNDRV_PCM_IOCTL_SYNC_PTR, addr).unwrap();
+    get(cx, addr).unwrap()
+}
+
+/// `SNDRV_PCM_IOCTL_STATUS`: (state, appl_ptr, hw_ptr, delay, avail).
+fn pcm_status(cx: &mut Cx<'_>, addr: u64, fd: i32) -> (u32, u64, u64, i64, u64) {
+    fs::ioctl(cx, fd, SNDRV_PCM_IOCTL_STATUS, addr).unwrap();
+    let st: [u8; 152] = get(cx, addr).unwrap();
+    (
+        r_u32(&st, 0),
+        r_u64(&st, 40),
+        r_u64(&st, 48),
+        r_i64(&st, 56),
+        r_u64(&st, 64),
+    )
+}
+
+/// `SNDRV_PCM_IOCTL_READI_FRAMES` of `frames` into guest memory at `data_addr`.
+fn readi(cx: &mut Cx<'_>, addr: u64, fd: i32, data_addr: u64, frames: u64) -> Result<u64, Errno> {
+    let mut xferi = [0u8; 24];
+    w_u64(&mut xferi, 8, data_addr);
+    w_u64(&mut xferi, 16, frames);
+    put(cx, addr, xferi).unwrap();
+    fs::ioctl(cx, fd, SNDRV_PCM_IOCTL_READI_FRAMES, addr)?;
+    let out: [u8; 24] = get(cx, addr).unwrap();
+    Ok(r_i64(&out, 0) as u64)
+}
+
+/// Decodes guest PCM bytes of `fmt` to `f32` samples.
+fn decode_samples(fmt: SampleFormat, raw: &[u8]) -> Vec<f32> {
+    raw.chunks_exact(fmt.bytes_per_sample())
+        .map(|b| match fmt {
+            SampleFormat::U8 => (b[0] as i32 - 128) as f32 / 128.0,
+            SampleFormat::S16Le => i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0,
+            SampleFormat::S24Le => {
+                ((i32::from_le_bytes([b[0], b[1], b[2], b[3]]) << 8) >> 8) as f32 / 8388608.0
+            }
+            SampleFormat::S24_3Le => {
+                ((i32::from_le_bytes([b[0], b[1], b[2], 0]) << 8) >> 8) as f32 / 8388608.0
+            }
+            SampleFormat::S32Le => {
+                i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.0
+            }
+            SampleFormat::FloatLe => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        })
+        .collect()
+}
+
+fn i16_samples(raw: &[u8]) -> Vec<i16> {
+    raw.chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
+
+/// Consecutive mono `i16` samples `start, start + 1, ...`, to find frames again in the ring.
+fn ramp(start: i16, n: usize) -> Vec<i16> {
+    (0..n).map(|i| start + i as i16).collect()
+}
+
+#[test]
+fn capture_open_permission_slots_and_pcm_info_direction() {
+    let mock = MockAudioBackend::new();
+    with_audio_guest(1000, false, Some(mock.clone()), |cx, addr| {
+        let card = cx.kr().audio.clone().unwrap();
+
+        // Without the host's permission (Android's RECORD_AUDIO) the open fails cleanly with
+        // EACCES and takes no slot; playback needs no permission.
+        mock.capture_denied.store(Errno::EACCES.0, Ordering::SeqCst);
+        assert_eq!(
+            open_path(cx, addr, b"/dev/snd/pcmC0D0c", oflags::O_RDWR),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(card.available_substreams(Direction::Capture), 16);
+        let play = open_path(cx, addr, b"/dev/snd/pcmC0D0p", oflags::O_RDWR).unwrap();
+        mock.capture_denied.store(0, Ordering::SeqCst);
+
+        // 16 capture substreams, independent of playback's 16.
+        let mut caps = Vec::new();
+        for _ in 0..MAX_CAPTURE_SUBSTREAMS {
+            caps.push(open_path(cx, addr, b"/dev/snd/pcmC0D0c", oflags::O_RDWR).unwrap());
+        }
+        assert_eq!(
+            open_path(cx, addr, b"/dev/snd/pcmC0D0c", oflags::O_RDWR),
+            Err(Errno::EBUSY)
+        );
+        assert_eq!(
+            open_path(
+                cx,
+                addr,
+                b"/dev/snd/pcmC0D0c",
+                oflags::O_RDWR | oflags::O_NONBLOCK
+            ),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(card.available_substreams(Direction::Capture), 0);
+        assert_eq!(card.available_substreams(Direction::Playback), 15);
+        assert!(
+            read_file_text(cx, addr, b"/proc/asound/card0/pcm0c/info")
+                .unwrap()
+                .contains("subdevices_avail: 0")
+        );
+        assert!(
+            read_file_text(cx, addr, b"/proc/asound/card0/pcm0c/sub0/status")
+                .unwrap()
+                .starts_with("state: OPEN\n")
+        );
+
+        // PCM INFO on each fd reports its own direction and availability.
+        fs::ioctl(cx, caps[3], SNDRV_PCM_IOCTL_INFO, addr).unwrap();
+        let info: [u8; 288] = get(cx, addr).unwrap();
+        assert_eq!(r_u32(&info, 4), 3);
+        assert_eq!(r_u32(&info, 8), SNDRV_PCM_STREAM_CAPTURE);
+        assert_eq!(r_u32(&info, 200), MAX_CAPTURE_SUBSTREAMS as u32);
+        assert_eq!(r_u32(&info, 204), 0);
+        fs::ioctl(cx, play, SNDRV_PCM_IOCTL_INFO, addr).unwrap();
+        let info: [u8; 288] = get(cx, addr).unwrap();
+        assert_eq!(r_u32(&info, 8), SNDRV_PCM_STREAM_PLAYBACK);
+        assert_eq!(r_u32(&info, 204), 15);
+
+        // Control PCM_INFO for the capture stream (what `arecord -l` enumerates).
+        let ctl = open_path(cx, addr, b"/dev/snd/controlC0", oflags::O_RDWR).unwrap();
+        let mut pi = [0u8; 288];
+        w_u32(&mut pi, 4, 5);
+        w_u32(&mut pi, 8, SNDRV_PCM_STREAM_CAPTURE);
+        put(cx, addr, pi).unwrap();
+        fs::ioctl(cx, ctl, SNDRV_CTL_IOCTL_PCM_INFO, addr).unwrap();
+        let pi: [u8; 288] = get(cx, addr).unwrap();
+        assert_eq!(r_u32(&pi, 4), 5);
+        assert_eq!(r_u32(&pi, 8), SNDRV_PCM_STREAM_CAPTURE);
+        assert_eq!(cstr_bytes(&pi[16..80]), b"Appine PCM");
+        assert_eq!(r_u32(&pi, 204), 0);
+        let mut pi = [0u8; 288];
+        w_u32(&mut pi, 4, MAX_CAPTURE_SUBSTREAMS as u32);
+        w_u32(&mut pi, 8, SNDRV_PCM_STREAM_CAPTURE);
+        put(cx, addr, pi).unwrap();
+        assert_eq!(
+            fs::ioctl(cx, ctl, SNDRV_CTL_IOCTL_PCM_INFO, addr),
+            Err(Errno::ENOENT)
+        );
+
+        // Wrong-direction transfers: a capture fd cannot be written, a playback fd cannot be read.
+        assert_eq!(fs::write(cx, caps[0], addr + 4096, 64), Err(Errno::EINVAL));
+        assert_eq!(fs::read(cx, play, addr + 4096, 64), Err(Errno::EINVAL));
+        assert_eq!(readi(cx, addr, play, addr + 4096, 16), Err(Errno::EINVAL));
+
+        for fd in caps {
+            fs::close(cx, fd).unwrap();
+        }
+        fs::close(cx, play).unwrap();
+        fs::close(cx, ctl).unwrap();
+        assert_eq!(card.available_substreams(Direction::Capture), 16);
+        assert_eq!(card.available_substreams(Direction::Playback), 16);
+    });
+    // No host stream was opened: AAudio input opens lazily on PREPARE.
+    assert_eq!(mock.opened_count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn capture_rw_reads_mock_frames_in_all_six_formats_and_advances_hw_ptr() {
+    let mock = MockAudioBackend::new();
+    with_audio_guest(1000, false, Some(mock.clone()), |cx, addr| {
+        let frames = 256usize;
+        let rate = 48_000u32;
+
+        // Reference stereo sine wave in [-0.75, 0.75], as the host microphone delivers it.
+        let mut input = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (rate as f32);
+            input.push(0.75 * phase.sin());
+            input.push(-0.5 * phase.cos());
+        }
+        let formats = [
+            (SampleFormat::U8, 0.01f32),
+            (SampleFormat::S16Le, 0.0001f32),
+            (SampleFormat::S24Le, 0.0001f32),
+            (SampleFormat::S24_3Le, 0.0001f32),
+            (SampleFormat::S32Le, 0.0001f32),
+            (SampleFormat::FloatLe, 0.0f32),
+        ];
+
+        for (fmt, tol) in formats {
+            let pcm = open_path(cx, addr, b"/dev/snd/pcmC0D0c", oflags::O_RDWR).unwrap();
+            configure_pcm(
+                cx,
+                addr,
+                pcm,
+                SNDRV_PCM_ACCESS_RW_INTERLEAVED,
+                fmt,
+                2,
+                rate,
+                256,
+                4, // buffer = 1024 frames
+            );
+            configure_sw_params(cx, addr, pcm, 256, 1, 1024);
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+
+            // PREPARE opened the host input stream lazily, without starting it.
+            let stream = mock.latest_stream().unwrap();
+            assert_eq!(stream.params.direction, Direction::Capture);
+            assert_eq!(stream.params.format, fmt);
+            assert_eq!(stream.params.rate, rate);
+            assert!(!stream.started.load(Ordering::SeqCst));
+            assert_eq!(pcm_status(cx, addr, pcm), (pcm_state::PREPARED, 0, 0, 0, 0));
+            assert_eq!(poll_one(cx, addr, pcm, POLLIN | POLLRDNORM), 0);
+
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_START, 0).unwrap();
+            assert!(stream.started.load(Ordering::SeqCst));
+            assert_eq!(stream.produce_f32(&input, 32), RenderStatus::Continue);
+
+            // hw_ptr advanced by the produced frames; avail and delay count unread frames.
+            assert_eq!(
+                pcm_status(cx, addr, pcm),
+                (pcm_state::RUNNING, 0, 256, 256 + 32, 256)
+            );
+            assert_eq!(
+                poll_one(cx, addr, pcm, POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM),
+                POLLIN | POLLRDNORM
+            );
+
+            let data_addr = addr + 4096;
+            assert_eq!(readi(cx, addr, pcm, data_addr, frames as u64), Ok(256));
+            let mut raw = vec![0u8; frames * 2 * fmt.bytes_per_sample()];
+            cx.read_user(UserSlice::new(data_addr, raw.len()), &mut raw)
+                .unwrap();
+            for (i, (&got, &want)) in decode_samples(fmt, &raw).iter().zip(&input).enumerate() {
+                assert!(
+                    (got - want).abs() <= tol,
+                    "format {fmt:?} sample {i}: got {got}, want {want}"
+                );
+            }
+            let (state, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
+            assert_eq!((state, appl, hw, avail), (pcm_state::RUNNING, 256, 256, 0));
+            assert_eq!(poll_one(cx, addr, pcm, POLLIN | POLLRDNORM), 0);
+            fs::close(cx, pcm).unwrap();
+        }
+
+        // A non-blocking read of at least start_threshold frames starts a prepared stream
+        // (Linux `__snd_pcm_lib_xfer`; arecord's start_threshold is 1) and finds nothing yet.
+        let pcm = open_path(
+            cx,
+            addr,
+            b"/dev/snd/pcmC0D0c",
+            oflags::O_RDWR | oflags::O_NONBLOCK,
+        )
+        .unwrap();
+        configure_pcm(
+            cx,
+            addr,
+            pcm,
+            SNDRV_PCM_ACCESS_RW_INTERLEAVED,
+            SampleFormat::S16Le,
+            1,
+            rate,
+            128,
+            4,
+        );
+        configure_sw_params(cx, addr, pcm, 128, 1, 512);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+        assert_eq!(fs::read(cx, pcm, addr + 4096, 256), Err(Errno::EAGAIN));
+        assert!(mock.latest_stream().unwrap().started.load(Ordering::SeqCst));
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::RUNNING);
+        fs::close(cx, pcm).unwrap();
+
+        // A blocking read(2) through the i16 host fallback waits for the producer to deliver
+        // all requested frames, and auto-starts the stream itself.
+        let pcm = open_path(cx, addr, b"/dev/snd/pcmC0D0c", oflags::O_RDWR).unwrap();
+        configure_pcm(
+            cx,
+            addr,
+            pcm,
+            SNDRV_PCM_ACCESS_RW_INTERLEAVED,
+            SampleFormat::S16Le,
+            1,
+            rate,
+            128,
+            4,
+        );
+        configure_sw_params(cx, addr, pcm, 128, 1, 512);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+        let producer = mock.latest_stream().unwrap();
+        let feeder = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            while !producer.started.load(Ordering::SeqCst) {
+                assert!(t0.elapsed() < Duration::from_secs(10), "read never started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+            assert_eq!(
+                producer.produce_i16(&ramp(1, 100), 0),
+                RenderStatus::Continue
+            );
+            std::thread::sleep(Duration::from_millis(15));
+            assert_eq!(
+                producer.produce_i16(&ramp(101, 100), 0),
+                RenderStatus::Continue
+            );
+        });
+        assert_eq!(fs::read(cx, pcm, addr + 4096, 400).unwrap(), 400);
+        feeder.join().unwrap();
+        let mut raw = vec![0u8; 400];
+        cx.read_user(UserSlice::new(addr + 4096, 400), &mut raw)
+            .unwrap();
+        assert_eq!(i16_samples(&raw), ramp(1, 200));
+        let (state, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
+        assert_eq!((state, appl, hw, avail), (pcm_state::RUNNING, 200, 200, 0));
+        fs::close(cx, pcm).unwrap();
+    });
+    assert_eq!(mock.closed_count.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn capture_xrun_freewheel_rewind_forward_pause_drain_and_drop() {
+    let mock = MockAudioBackend::new();
+    with_audio_guest(1000, false, Some(mock.clone()), |cx, addr| {
+        let pcm = open_path(cx, addr, b"/dev/snd/pcmC0D0c", oflags::O_RDWR).unwrap();
+        configure_pcm(
+            cx,
+            addr,
+            pcm,
+            SNDRV_PCM_ACCESS_RW_INTERLEAVED,
+            SampleFormat::S16Le,
+            1,
+            48_000,
+            128,
+            4, // buffer = 512 frames
+        );
+        let boundary = configure_sw_params(cx, addr, pcm, 64, 1, 512);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_START, 0).unwrap();
+        let stream = mock.latest_stream().unwrap();
+        let ring_samples = || {
+            let mut raw = vec![0u8; 512 * 2];
+            stream.ring.read_frames(0, &mut raw);
+            i16_samples(&raw)
+        };
+
+        // Overrun: 400 frames fit; of the next 200 only 112 do. The producer keeps the 400 unread
+        // frames, fills the buffer, and enters XRUN (stop_threshold == buffer_size).
+        assert_eq!(stream.produce_i16(&ramp(1, 400), 0), RenderStatus::Continue);
+        assert_eq!(stream.produce_i16(&ramp(1001, 200), 0), RenderStatus::Stop);
+        let (state, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
+        assert_eq!((state, appl, hw, avail), (pcm_state::XRUN, 0, 512, 512));
+        let ring = ring_samples();
+        assert_eq!(ring[..400], ramp(1, 400)[..]);
+        assert_eq!(ring[400..], ramp(1001, 112)[..]);
+        assert_eq!(
+            poll_one(cx, addr, pcm, POLLIN | POLLRDNORM),
+            POLLIN | POLLRDNORM | POLLERR
+        );
+        assert_eq!(readi(cx, addr, pcm, addr + 4096, 64), Err(Errno::EPIPE));
+        assert_eq!(fs::read(cx, pcm, addr + 4096, 128), Err(Errno::EPIPE));
+        // An overrun stream takes no more input.
+        assert_eq!(stream.produce_i16(&ramp(1, 10), 0), RenderStatus::Stop);
+        assert_eq!(pcm_status(cx, addr, pcm).2, 512);
+
+        // PREPARE recovers with fresh pointers.
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+        assert_eq!(pcm_status(cx, addr, pcm), (pcm_state::PREPARED, 0, 0, 0, 0));
+
+        // Freewheeling (stop_threshold == boundary, PulseAudio/PipeWire): hw_ptr runs past the
+        // reader, the oldest frames are overwritten, and the stream keeps RUNNING.
+        configure_sw_params(cx, addr, pcm, 64, 1, boundary);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_START, 0).unwrap();
+        assert_eq!(stream.produce_i16(&ramp(1, 600), 0), RenderStatus::Continue);
+        let (state, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
+        assert_eq!((state, appl, hw, avail), (pcm_state::RUNNING, 0, 600, 600));
+        let ring = ring_samples();
+        assert_eq!(ring[87], 600); // frame 599 at 599 % 512
+        assert_eq!(ring[88], 89); // frame 88, the oldest one kept
+
+        // FORWARD skips unread frames; REWIND returns over frames already read, up to the buffer.
+        put(cx, addr, 1000u64.to_le_bytes()).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_FORWARD, addr).unwrap();
+        assert_eq!(u64::from_le_bytes(get(cx, addr).unwrap()), 600);
+        put(cx, addr, 1000u64.to_le_bytes()).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_REWIND, addr).unwrap();
+        assert_eq!(u64::from_le_bytes(get(cx, addr).unwrap()), 512);
+        put(cx, addr, 412u64.to_le_bytes()).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_FORWARD, addr).unwrap();
+        assert_eq!(u64::from_le_bytes(get(cx, addr).unwrap()), 412);
+        let (_, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
+        assert_eq!((appl, hw, avail), (500, 600, 100));
+
+        // PAUSE/RESUME backend errors must roll back the ring state instead of leaving it stuck.
+        stream.pause_err.store(Errno::EIO.0, Ordering::SeqCst);
+        assert_eq!(
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 1),
+            Err(Errno::EIO)
+        );
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::RUNNING);
+        stream.pause_err.store(0, Ordering::SeqCst);
+
+        // PAUSE: the producer is refused, frames captured before stay readable (Linux).
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 1).unwrap();
+        assert!(stream.paused.load(Ordering::SeqCst));
+        assert_eq!(stream.produce_i16(&ramp(1, 10), 0), RenderStatus::Stop);
+        assert_eq!(
+            poll_one(cx, addr, pcm, POLLIN | POLLRDNORM),
+            POLLIN | POLLRDNORM
+        );
+        assert_eq!(readi(cx, addr, pcm, addr + 4096, 50), Ok(50));
+
+        // Unpause / RESUME error keeps the stream PAUSED.
+        stream.pause_err.store(Errno::EIO.0, Ordering::SeqCst);
+        assert_eq!(
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 0),
+            Err(Errno::EIO)
+        );
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::PAUSED);
+        assert_eq!(
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_RESUME, 0),
+            Err(Errno::EIO)
+        );
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::PAUSED);
+        stream.pause_err.store(0, Ordering::SeqCst);
+
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PAUSE, 0).unwrap();
+        assert!(!stream.paused.load(Ordering::SeqCst));
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::RUNNING);
+
+        // DRAIN stops the host stream at once; the 50 unread frames stay readable (DRAINING),
+        // then a read that empties the ring ends in SETUP.
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_DRAIN, 0).unwrap();
+        assert!(stream.stopped.load(Ordering::SeqCst));
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::DRAINING);
+        assert_eq!(
+            poll_one(cx, addr, pcm, POLLIN | POLLRDNORM),
+            POLLIN | POLLRDNORM
+        );
+        assert_eq!(
+            fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_DELAY, addr),
+            Err(Errno::EBADFD)
+        );
+        assert_eq!(stream.produce_i16(&ramp(1, 10), 0), RenderStatus::Stop);
+        assert_eq!(readi(cx, addr, pcm, addr + 4096, 128), Ok(50));
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::SETUP);
+        assert_eq!(readi(cx, addr, pcm, addr + 4096, 128), Err(Errno::EBADFD));
+        assert_eq!(
+            poll_one(cx, addr, pcm, POLLIN | POLLRDNORM),
+            POLLIN | POLLRDNORM | POLLERR
+        );
+
+        // DROP stops a running stream and leaves nothing to read.
+        configure_sw_params(cx, addr, pcm, 64, 1, 512);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_START, 0).unwrap();
+        assert!(stream.started.load(Ordering::SeqCst));
+        assert_eq!(stream.produce_i16(&ramp(1, 64), 0), RenderStatus::Continue);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_DROP, 0).unwrap();
+        assert!(stream.stopped.load(Ordering::SeqCst));
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::SETUP);
+        assert_eq!(readi(cx, addr, pcm, addr + 4096, 64), Err(Errno::EBADFD));
+
+        // DRAIN with nothing unread goes straight to SETUP; a prepared stream stays PREPARED.
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_START, 0).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_DRAIN, 0).unwrap();
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::SETUP);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_DRAIN, 0).unwrap();
+        assert_eq!(pcm_status(cx, addr, pcm).0, pcm_state::PREPARED);
+
+        fs::close(cx, pcm).unwrap();
+    });
+    // One host stream across every PREPARE, closed with the fd.
+    assert_eq!(mock.opened_count.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.closed_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn capture_mmap_sync_ptr_and_pollin_epoll() {
+    let mock = MockAudioBackend::new();
+    with_audio_guest(1000, false, Some(mock.clone()), |cx, addr| {
+        let pcm = open_path(cx, addr, b"/dev/snd/pcmC0D0c", oflags::O_RDWR).unwrap();
+        configure_pcm(
+            cx,
+            addr,
+            pcm,
+            SNDRV_PCM_ACCESS_MMAP_INTERLEAVED,
+            SampleFormat::S16Le,
+            2,
+            48_000,
+            256,
+            4, // buffer = 1024 frames = 4096 bytes
+        );
+        configure_sw_params(cx, addr, pcm, 256, 1, 1024);
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_PREPARE, 0).unwrap();
+
+        // Status/control mmap returns ENXIO (SYNC_PTR instead); the data ring maps at offset 0.
+        assert_eq!(
+            mem::mmap(
+                cx,
+                0,
+                4096,
+                appine_engine::prot::READ,
+                crate::mm::flags::MAP_SHARED,
+                pcm,
+                SNDRV_PCM_MMAP_OFFSET_STATUS,
+            ),
+            Err(Errno::ENXIO)
+        );
+        let ring_va = mem::mmap(
+            cx,
+            0,
+            4096,
+            appine_engine::prot::READ | appine_engine::prot::WRITE,
+            crate::mm::flags::MAP_SHARED,
+            pcm,
+            SNDRV_PCM_MMAP_OFFSET_DATA,
+        )
+        .unwrap();
+
+        // Moving appl_ptr through SYNC_PTR never starts capture (alsa-lib issues START).
+        let sp = sync_ptr_set_appl(cx, addr, pcm, 0);
+        assert_eq!(r_u32(&sp, 8), pcm_state::PREPARED);
+        assert!(!mock.latest_stream().unwrap().started.load(Ordering::SeqCst));
+
+        // Level-triggered epoll on EPOLLIN stays quiet until frames arrive.
+        let ep = poll::epoll_create1(cx, 0).unwrap() as i32;
+        let mut ev = [0u8; 16];
+        w_u32(&mut ev, 0, POLLIN as u32);
+        w_u64(&mut ev, 8, 0xcafe);
+        put(cx, addr, ev).unwrap();
+        poll::epoll_ctl(cx, ep, 1, pcm, addr).unwrap();
+        let now = || Some(std::time::Instant::now());
+        assert_eq!(
+            poll::epoll_pwait(cx, ep, addr + 256, 4, now(), 0, 0).unwrap(),
+            0
+        );
+
+        fs::ioctl(cx, pcm, SNDRV_PCM_IOCTL_START, 0).unwrap();
+        let stream = mock.latest_stream().unwrap();
+        let input: Vec<f32> = (0..300).flat_map(|_| [0.5f32, -0.5]).collect();
+        assert_eq!(stream.produce_f32(&input, 0), RenderStatus::Continue);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        let out_ev: [u8; 16] = get(cx, addr + 256).unwrap();
+        assert_eq!(r_u32(&out_ev, 0), POLLIN as u32);
+        assert_eq!(r_u64(&out_ev, 8), 0xcafe);
+
+        // SYNC_PTR reads hw_ptr; the guest reads the frames straight from its mapping.
+        let sp = sync_ptr_read(cx, addr, pcm);
+        assert_eq!(r_u32(&sp, 8), pcm_state::RUNNING);
+        assert_eq!(r_u64(&sp, 16), 300);
+        assert_eq!(r_u64(&sp, 72), 0);
+        let mut raw = vec![0u8; 300 * 4];
+        cx.read_user(UserSlice::new(ring_va, raw.len()), &mut raw)
+            .unwrap();
+        let samples = i16_samples(&raw);
+        assert!(samples.chunks_exact(2).all(|f| f == [16384, -16384]));
+
+        // Committing appl_ptr consumes them: no more POLLIN.
+        sync_ptr_set_appl(cx, addr, pcm, 300);
+        let (_, appl, hw, _, avail) = pcm_status(cx, addr, pcm);
+        assert_eq!((appl, hw, avail), (300, 300, 0));
+        assert_eq!(poll_one(cx, addr, pcm, POLLIN | POLLRDNORM), 0);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep, addr + 256, 4, now(), 0, 0).unwrap(),
+            0
+        );
+
+        // Edge-triggered epoll (`EPOLLIN | EPOLLET`) and nested epoll on capture must count
+        // arrivals in the read direction (`arrivals()[0]`), so new captured frames re-arm the edge
+        // even while the ring stays above `avail_min` (e.g. partial SYNC_PTR consumption).
+        const EPOLLET: u32 = 1 << 31;
+        let ep_et = poll::epoll_create1(cx, 0).unwrap() as i32;
+        let mut ev = [0u8; 16];
+        w_u32(&mut ev, 0, (POLLIN as u32) | EPOLLET);
+        w_u64(&mut ev, 8, 0xbeef);
+        put(cx, addr, ev).unwrap();
+        poll::epoll_ctl(cx, ep_et, 1, pcm, addr).unwrap();
+
+        let ep_outer = poll::epoll_create1(cx, 0).unwrap() as i32;
+        w_u32(&mut ev, 0, (POLLIN as u32) | EPOLLET);
+        w_u64(&mut ev, 8, 0xfeed);
+        put(cx, addr, ev).unwrap();
+        poll::epoll_ctl(cx, ep_outer, 1, ep, addr).unwrap();
+
+        // First burst brings avail to 300 (>= avail_min 256): both ET and nested ET fire once.
+        assert_eq!(stream.produce_f32(&input, 0), RenderStatus::Continue);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_et, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_outer, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        // Consume only 10 frames via SYNC_PTR (avail = 290 >= 256, no read(2) drain): quiet.
+        sync_ptr_set_appl(cx, addr, pcm, 310);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_et, addr + 256, 4, now(), 0, 0).unwrap(),
+            0
+        );
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_outer, addr + 256, 4, now(), 0, 0).unwrap(),
+            0
+        );
+
+        // Second burst while still readable must re-trigger both ET and nested ET.
+        let more: Vec<f32> = (0..100).flat_map(|_| [0.25f32, -0.25]).collect();
+        assert_eq!(stream.produce_f32(&more, 0), RenderStatus::Continue);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_et, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        let out_ev: [u8; 16] = get(cx, addr + 256).unwrap();
+        assert_eq!(r_u32(&out_ev, 0), POLLIN as u32);
+        assert_eq!(r_u64(&out_ev, 8), 0xbeef);
+        assert_eq!(
+            poll::epoll_pwait(cx, ep_outer, addr + 256, 4, now(), 0, 0).unwrap(),
+            1
+        );
+        let out_ev: [u8; 16] = get(cx, addr + 256).unwrap();
+        assert_eq!(r_u32(&out_ev, 0), POLLIN as u32);
+        assert_eq!(r_u64(&out_ev, 8), 0xfeed);
+
+        fs::close(cx, ep_outer).unwrap();
+        fs::close(cx, ep_et).unwrap();
+        fs::close(cx, ep).unwrap();
+        mem::munmap(cx, ring_va, 4096).unwrap();
+        fs::close(cx, pcm).unwrap();
+    });
 }
 
 #[test]

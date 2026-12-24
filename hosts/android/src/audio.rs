@@ -1,9 +1,13 @@
-//! In-process Android NDK `libaaudio` playback backend (`AAUDIO_SHARING_MODE_SHARED`).
+//! In-process Android NDK `libaaudio` playback and capture backend
+//! (`AAUDIO_SHARING_MODE_SHARED`).
 //!
-//! Each open guest PCM playback substream binds its own shared AAudio stream so Android's
-//! AudioFlinger mixes multiple guest processes natively. The real-time data callback executes
-//! completely lock-free and allocation-free, while disconnect/route-change recovery runs on a
-//! dedicated background worker thread obeying AAudio's threading contract.
+//! Each open guest PCM substream binds its own shared AAudio stream: playback streams let
+//! Android's AudioFlinger mix multiple guest processes natively, and capture streams
+//! (`AAUDIO_DIRECTION_INPUT`, `VOICE_RECOGNITION` preset) each get the microphone. The real-time
+//! data callback executes completely lock-free and allocation-free, while disconnect/route-change
+//! recovery runs on a dedicated background worker thread obeying AAudio's threading contract.
+//! Capture needs the app's `RECORD_AUDIO` runtime permission, checked when the guest opens
+//! `/dev/snd/pcmC0D0c`.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -13,9 +17,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use appine_kernel::audio::{
-    AudioBackend, AudioStream, LatencyHint, RenderStatus, SharedRing, StreamParams, pcm_state,
+    AudioBackend, AudioStream, Direction, LatencyHint, RenderStatus, SharedRing, StreamParams,
+    pcm_state,
 };
 use appine_kernel::errno::Errno;
+use jni::objects::{GlobalRef, JClass};
+use jni::{JNIEnv, JavaVM};
 
 // ---- NDK libaaudio FFI (API 26–30 compatible; minSdk = 30) ----
 
@@ -36,6 +43,7 @@ type AAudioSharingMode = i32;
 type AAudioPerformanceMode = i32;
 type AAudioUsage = i32;
 type AAudioContentType = i32;
+type AAudioInputPreset = i32;
 type AAudioDataCallbackResult = i32;
 
 const AAUDIO_OK: AAudioResult = 0;
@@ -43,6 +51,7 @@ const AAUDIO_ERROR_DISCONNECTED: AAudioResult = -899;
 const AAUDIO_ERROR_INVALID_FORMAT: AAudioResult = -890;
 
 const AAUDIO_DIRECTION_OUTPUT: AAudioDirection = 0;
+const AAUDIO_DIRECTION_INPUT: AAudioDirection = 1;
 const AAUDIO_FORMAT_PCM_I16: AAudioFormat = 1;
 const AAUDIO_FORMAT_PCM_FLOAT: AAudioFormat = 2;
 const AAUDIO_SHARING_MODE_SHARED: AAudioSharingMode = 1;
@@ -50,6 +59,11 @@ const AAUDIO_PERFORMANCE_MODE_NONE: AAudioPerformanceMode = 10;
 const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: AAudioPerformanceMode = 12;
 const AAUDIO_USAGE_MEDIA: AAudioUsage = 1;
 const AAUDIO_CONTENT_TYPE_MUSIC: AAudioContentType = 2;
+/// Android's speech-recognition source: the CDD asks it to have flat frequency response and no
+/// noise suppression or automatic gain by default, the closest to a plain microphone that Linux
+/// programs (which do their own processing) expect; it is also AAudio's default input preset and
+/// the lowest-latency one on many devices.
+const AAUDIO_INPUT_PRESET_VOICE_RECOGNITION: AAudioInputPreset = 6;
 
 const AAUDIO_CALLBACK_RESULT_CONTINUE: AAudioDataCallbackResult = 0;
 const AAUDIO_CALLBACK_RESULT_STOP: AAudioDataCallbackResult = 1;
@@ -79,6 +93,10 @@ unsafe extern "C" {
     fn AAudioStreamBuilder_setContentType(
         builder: *mut AAudioStreamBuilder,
         content_type: AAudioContentType,
+    );
+    fn AAudioStreamBuilder_setInputPreset(
+        builder: *mut AAudioStreamBuilder,
+        input_preset: AAudioInputPreset,
     );
     fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: AAudioFormat);
     fn AAudioStreamBuilder_setSampleRate(builder: *mut AAudioStreamBuilder, sample_rate: i32);
@@ -110,6 +128,7 @@ unsafe extern "C" {
     fn AAudioStream_getFormat(stream: *mut AAudioStream) -> AAudioFormat;
     fn AAudioStream_getFramesPerBurst(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_getFramesWritten(stream: *mut AAudioStream) -> i64;
+    fn AAudioStream_getFramesRead(stream: *mut AAudioStream) -> i64;
     fn AAudioStream_getTimestamp(
         stream: *mut AAudioStream,
         clockid: libc::clockid_t,
@@ -133,18 +152,86 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// ---- RECORD_AUDIO permission (JNI -> MicrophonePermission.granted) ----
+
+struct PermissionBridge {
+    vm: JavaVM,
+    class: GlobalRef,
+}
+
+impl PermissionBridge {
+    fn log_failure_once(stage: &str) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "appine-audio: MicrophonePermission JNI bridge failed during {stage}; \
+                 falling back to AAudio permission enforcement"
+            );
+        }
+    }
+
+    fn new(env: &mut JNIEnv<'_>) -> Option<Self> {
+        let class = match env.find_class("io/github/mthli/appine/MicrophonePermission") {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = env.exception_clear();
+                Self::log_failure_once("find_class");
+                return None;
+            }
+        };
+        let Ok(vm) = env.get_java_vm() else {
+            Self::log_failure_once("get_java_vm");
+            return None;
+        };
+        let class = match env.new_global_ref(class) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = env.exception_clear();
+                Self::log_failure_once("new_global_ref");
+                return None;
+            }
+        };
+        Some(Self { vm, class })
+    }
+
+    /// Whether this app holds `RECORD_AUDIO` right now, checked through
+    /// `MicrophonePermission.granted()` (`Context.checkSelfPermission`), so it sees `pm grant`
+    /// and Settings changes at once on every supported Android version (API 30+). `None` only on
+    /// an unexpected JNI failure, in which case AAudio's own check decides when the stream opens.
+    fn record_audio_granted(&self) -> Option<bool> {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            Self::log_failure_once("attach_current_thread");
+            return None;
+        };
+        let class: &JClass = self.class.as_obj().into();
+        match env
+            .call_static_method(class, "granted", "()Z", &[])
+            .and_then(|v| v.z())
+        {
+            Ok(granted) => Some(granted),
+            Err(_) => {
+                let _ = env.exception_clear();
+                Self::log_failure_once("call_static_method(granted)");
+                None
+            }
+        }
+    }
+}
+
 // ---- Callback context & native stream wrapper ----
 
 /// Context passed as `userData` to AAudio callbacks. Owned by [`NativeStream`] via a raw `Box`
 /// pointer that is reconstructed and dropped only after `AAudioStream_close` returns.
 struct CallbackCtx {
     ring: Arc<SharedRing>,
+    direction: Direction,
     use_i16: bool,
     channels: usize,
     owner: Weak<AndroidAudioStream>,
 }
 
-/// Real-time AAudio output callback.
+/// Real-time AAudio data callback: renders guest frames for output streams, stores microphone
+/// frames for input streams.
 ///
 /// Strict real-time invariants: zero BKL, zero mutexes, zero heap allocations, zero blocking calls.
 unsafe extern "C" fn data_callback(
@@ -162,25 +249,53 @@ unsafe extern "C" fn data_callback(
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
-    // Estimate host pipeline delay from AAudio timestamp, falling back to burst size.
-    let mut frame_pos: i64 = 0;
-    let mut time_ns: i64 = 0;
-    let extra_delay = if unsafe {
-        AAudioStream_getTimestamp(stream, libc::CLOCK_MONOTONIC, &mut frame_pos, &mut time_ns)
-    } == AAUDIO_OK
-    {
-        let written = unsafe { AAudioStream_getFramesWritten(stream) };
-        written.saturating_sub(frame_pos).clamp(0, 65_536) as u32
-    } else {
-        unsafe { AAudioStream_getFramesPerBurst(stream) }.max(0) as u32
-    };
-
-    let status = if ctx.use_i16 {
-        let out = unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<i16>(), samples) };
-        ctx.ring.render_playback_i16(out, extra_delay)
-    } else {
-        let out = unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), samples) };
-        ctx.ring.render_playback_f32(out, extra_delay)
+    let status = match ctx.direction {
+        Direction::Capture => {
+            // Frames the device captured that this app has not consumed yet: the host part of the
+            // ALSA capture delay.
+            let backlog = unsafe {
+                AAudioStream_getFramesWritten(stream)
+                    .saturating_sub(AAudioStream_getFramesRead(stream))
+            }
+            .clamp(0, 65_536) as u32;
+            if ctx.use_i16 {
+                let input =
+                    unsafe { std::slice::from_raw_parts(audio_data.cast::<i16>(), samples) };
+                ctx.ring.capture_i16(input, backlog)
+            } else {
+                let input =
+                    unsafe { std::slice::from_raw_parts(audio_data.cast::<f32>(), samples) };
+                ctx.ring.capture_f32(input, backlog)
+            }
+        }
+        Direction::Playback => {
+            // Estimate host pipeline delay from AAudio timestamp, falling back to burst size.
+            let mut frame_pos: i64 = 0;
+            let mut time_ns: i64 = 0;
+            let extra_delay = if unsafe {
+                AAudioStream_getTimestamp(
+                    stream,
+                    libc::CLOCK_MONOTONIC,
+                    &mut frame_pos,
+                    &mut time_ns,
+                )
+            } == AAUDIO_OK
+            {
+                let written = unsafe { AAudioStream_getFramesWritten(stream) };
+                written.saturating_sub(frame_pos).clamp(0, 65_536) as u32
+            } else {
+                unsafe { AAudioStream_getFramesPerBurst(stream) }.max(0) as u32
+            };
+            if ctx.use_i16 {
+                let out =
+                    unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<i16>(), samples) };
+                ctx.ring.render_playback_i16(out, extra_delay)
+            } else {
+                let out =
+                    unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), samples) };
+                ctx.ring.render_playback_f32(out, extra_delay)
+            }
+        }
     };
 
     match status {
@@ -230,7 +345,7 @@ impl NativeStream {
         ring: &Arc<SharedRing>,
         owner: &Weak<AndroidAudioStream>,
     ) -> Result<Self, AAudioResult> {
-        // Prefer FLOAT output for headroom and uniform conversion; fall back to I16 if rejected.
+        // Prefer FLOAT for headroom and uniform conversion; fall back to I16 if rejected.
         match Self::open_with_format(params, ring, owner, AAUDIO_FORMAT_PCM_FLOAT) {
             Ok(s) => Ok(s),
             Err(_) => Self::open_with_format(params, ring, owner, AAUDIO_FORMAT_PCM_I16),
@@ -251,6 +366,7 @@ impl NativeStream {
 
         let ctx_raw = Box::into_raw(Box::new(CallbackCtx {
             ring: ring.clone(),
+            direction: params.direction,
             use_i16: req_format == AAUDIO_FORMAT_PCM_I16,
             channels: params.channels as usize,
             owner: owner.clone(),
@@ -262,10 +378,21 @@ impl NativeStream {
         };
 
         unsafe {
-            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+            match params.direction {
+                Direction::Playback => {
+                    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+                    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA);
+                    AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+                }
+                Direction::Capture => {
+                    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
+                    AAudioStreamBuilder_setInputPreset(
+                        builder,
+                        AAUDIO_INPUT_PRESET_VOICE_RECOGNITION,
+                    );
+                }
+            }
             AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-            AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA);
-            AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
             AAudioStreamBuilder_setFormat(builder, req_format);
             AAudioStreamBuilder_setSampleRate(builder, params.rate as i32);
             AAudioStreamBuilder_setChannelCount(builder, params.channels as i32);
@@ -426,8 +553,12 @@ impl AndroidAudioStream {
                         drop(new_native);
                         return;
                     }
+                    // A draining capture stream is already stopped; draining playback still plays.
                     let ring_state = self.ring.state().state.load(Ordering::Acquire);
-                    if ring_state == pcm_state::RUNNING || ring_state == pcm_state::DRAINING {
+                    if ring_state == pcm_state::RUNNING
+                        || (ring_state == pcm_state::DRAINING
+                            && self.params.direction == Direction::Playback)
+                    {
                         let rc = unsafe { AAudioStream_requestStart(new_native.raw) };
                         if rc != AAUDIO_OK {
                             last_err = rc;
@@ -453,6 +584,17 @@ impl AndroidAudioStream {
             self.ring.state().mark_disconnected();
         }
     }
+
+    fn handle_state_rc(&self, rc: AAudioResult) -> Result<(), Errno> {
+        match rc {
+            AAUDIO_OK => Ok(()),
+            AAUDIO_ERROR_DISCONNECTED => {
+                self.enqueue_reconnect(rc);
+                Ok(())
+            }
+            _ => Err(Errno::EIO),
+        }
+    }
 }
 
 impl AudioStream for AndroidAudioStream {
@@ -469,15 +611,7 @@ impl AudioStream for AndroidAudioStream {
                 slot.native.insert(opened)
             }
         };
-        let rc = unsafe { AAudioStream_requestStart(native.raw) };
-        if rc == AAUDIO_OK {
-            Ok(())
-        } else if rc == AAUDIO_ERROR_DISCONNECTED {
-            self.enqueue_reconnect(rc);
-            Ok(())
-        } else {
-            Err(Errno::EIO)
-        }
+        self.handle_state_rc(unsafe { AAudioStream_requestStart(native.raw) })
     }
 
     fn stop(&self) {
@@ -499,19 +633,17 @@ impl AudioStream for AndroidAudioStream {
         };
         let rc = unsafe {
             if paused {
-                AAudioStream_requestPause(native.raw)
+                match self.params.direction {
+                    Direction::Playback => AAudioStream_requestPause(native.raw),
+                    // AAudio input streams return AAUDIO_ERROR_UNIMPLEMENTED from requestPause;
+                    // NDK AAudio.h directs input callers to stop and re-start on resume.
+                    Direction::Capture => AAudioStream_requestStop(native.raw),
+                }
             } else {
                 AAudioStream_requestStart(native.raw)
             }
         };
-        if rc == AAUDIO_OK {
-            Ok(())
-        } else if rc == AAUDIO_ERROR_DISCONNECTED {
-            self.enqueue_reconnect(rc);
-            Ok(())
-        } else {
-            Err(Errno::EIO)
-        }
+        self.handle_state_rc(rc)
     }
 
     fn close(&self) {
@@ -532,6 +664,7 @@ impl Drop for AndroidAudioStream {
 
 /// Process-local Android NDK AAudio backend attached to a `Machine`.
 pub(super) struct AndroidAudioBackend {
+    permission: Option<PermissionBridge>,
     shutdown: Arc<AtomicBool>,
     reconnect_queue: Arc<ReconnectQueue>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -539,8 +672,9 @@ pub(super) struct AndroidAudioBackend {
 }
 
 impl AndroidAudioBackend {
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(env: &mut JNIEnv<'_>) -> Arc<Self> {
         Arc::new(Self {
+            permission: PermissionBridge::new(env),
             shutdown: Arc::new(AtomicBool::new(false)),
             reconnect_queue: ReconnectQueue::new(),
             worker: Mutex::new(None),
@@ -561,6 +695,61 @@ impl AndroidAudioBackend {
         {
             *guard = Some(handle);
         }
+    }
+
+    /// Opens a shared AAudio stream in `params.direction` bound to `ring` (playback or capture).
+    fn open_stream(
+        &self,
+        params: &StreamParams,
+        ring: Arc<SharedRing>,
+    ) -> Result<Arc<dyn AudioStream>, Errno> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(Errno::ENODEV);
+        }
+        self.ensure_worker();
+
+        let stream = Arc::new_cyclic(|weak| AndroidAudioStream {
+            params: *params,
+            ring: ring.clone(),
+            slot: Mutex::new(StreamSlot {
+                native: None,
+                closed: false,
+            }),
+            reconnect_pending: AtomicBool::new(false),
+            reconnect_queue: self.reconnect_queue.clone(),
+            self_weak: weak.clone(),
+        });
+        let weak = Arc::downgrade(&stream);
+
+        let native = match NativeStream::open(params, &ring, &weak) {
+            Ok(n) => n,
+            Err(rc) => {
+                eprintln!(
+                    "appine-audio: cannot open AAudio {:?} stream ({} Hz, {} ch): {}",
+                    params.direction,
+                    params.rate,
+                    params.channels,
+                    result_text(rc)
+                );
+                return Err(Errno::ENODEV);
+            }
+        };
+        {
+            let mut slot = lock_unpoisoned(&stream.slot);
+            if self.shutdown.load(Ordering::Acquire) {
+                slot.closed = true;
+                drop(slot);
+                drop(native);
+                return Err(Errno::ENODEV);
+            }
+            slot.native = Some(native);
+        }
+        {
+            let mut list = lock_unpoisoned(&self.streams);
+            list.retain(|w| w.strong_count() > 0);
+            list.push(weak);
+        }
+        Ok(stream)
     }
 }
 
@@ -593,52 +782,41 @@ impl AudioBackend for AndroidAudioBackend {
         params: &StreamParams,
         ring: Arc<SharedRing>,
     ) -> Result<Arc<dyn AudioStream>, Errno> {
+        self.open_stream(params, ring)
+    }
+
+    /// Recording needs the user's `RECORD_AUDIO` grant. Asking for it would need an activity in
+    /// the foreground, which a guest `open` on a kernel thread does not have, so the open fails
+    /// with `EACCES` until the user allows the microphone in the app's settings (or
+    /// `pm grant <package> android.permission.RECORD_AUDIO`).
+    fn capture_access(&self) -> Result<(), Errno> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(Errno::ENODEV);
         }
-        self.ensure_worker();
-
-        let stream = Arc::new_cyclic(|weak| AndroidAudioStream {
-            params: *params,
-            ring: ring.clone(),
-            slot: Mutex::new(StreamSlot {
-                native: None,
-                closed: false,
-            }),
-            reconnect_pending: AtomicBool::new(false),
-            reconnect_queue: self.reconnect_queue.clone(),
-            self_weak: weak.clone(),
-        });
-        let weak = Arc::downgrade(&stream);
-
-        let native = match NativeStream::open(params, &ring, &weak) {
-            Ok(n) => n,
-            Err(rc) => {
+        if self
+            .permission
+            .as_ref()
+            .and_then(PermissionBridge::record_audio_granted)
+            == Some(false)
+        {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
                 eprintln!(
-                    "appine-audio: cannot open AAudio stream ({} Hz, {} ch): {}",
-                    params.rate,
-                    params.channels,
-                    result_text(rc)
+                    "appine-audio: microphone refused to the guest: RECORD_AUDIO is not granted \
+                     (allow Microphone in the app's permissions)"
                 );
-                return Err(Errno::ENODEV);
             }
-        };
-        {
-            let mut slot = lock_unpoisoned(&stream.slot);
-            if self.shutdown.load(Ordering::Acquire) {
-                slot.closed = true;
-                drop(slot);
-                drop(native);
-                return Err(Errno::ENODEV);
-            }
-            slot.native = Some(native);
+            return Err(Errno::EACCES);
         }
-        {
-            let mut list = lock_unpoisoned(&self.streams);
-            list.retain(|w| w.strong_count() > 0);
-            list.push(weak);
-        }
-        Ok(stream)
+        Ok(())
+    }
+
+    fn open_capture(
+        &self,
+        params: &StreamParams,
+        ring: Arc<SharedRing>,
+    ) -> Result<Arc<dyn AudioStream>, Errno> {
+        self.open_stream(params, ring)
     }
 
     fn shutdown(&self) {

@@ -1,9 +1,11 @@
-//! Host audio interface, shared lock-free playback ring buffer, and virtual ALSA card state.
+//! Host audio interface, shared lock-free PCM ring buffer, and virtual ALSA card state.
 //!
-//! Parallels [`crate::gpu`]: no guest pointer crosses the host interface. Guest writes enter the
-//! page-aligned [`SharedRing`] either through `WRITEI_FRAMES`/`write(2)` or directly via `mmap(2)`,
-//! while the host audio callback consumes frames lock-free using atomics and signals a host
-//! `eventfd` for `poll`/`epoll` wakeups.
+//! Parallels [`crate::gpu`]: no guest pointer crosses the host interface. For playback, guest
+//! writes enter the page-aligned [`SharedRing`] either through `WRITEI_FRAMES`/`write(2)` or
+//! directly via `mmap(2)`, while the host audio callback consumes frames lock-free using atomics
+//! and signals a host `eventfd` for `poll`/`epoll` wakeups. Capture runs the other way: the host
+//! callback produces frames into the ring and the guest reads them through
+//! `READI_FRAMES`/`read(2)` or the same `mmap(2)`.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -17,14 +19,59 @@ use crate::kernel::{Tid, request_wake_object, wake};
 /// Maximum number of concurrent playback substreams on `/dev/snd/pcmC0D0p`.
 pub const MAX_PLAYBACK_SUBSTREAMS: usize = 16;
 
+/// Maximum number of concurrent capture substreams on `/dev/snd/pcmC0D0c`.
+pub const MAX_CAPTURE_SUBSTREAMS: usize = 16;
+
 /// Bounded per-control-fd event queue capacity.
 pub const MAX_CTL_EVENTS: usize = 64;
 
-/// Audio stream direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Audio stream direction: `/dev/snd/pcmC0D0p` plays, `/dev/snd/pcmC0D0c` records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Playback,
-    // Reserved for future pcmC0D0c capture support.
+    Capture,
+}
+
+impl Direction {
+    /// Linux `SNDRV_PCM_STREAM_*` number.
+    pub const fn alsa_stream(self) -> u32 {
+        match self {
+            Self::Playback => 0,
+            Self::Capture => 1,
+        }
+    }
+
+    /// Converts a Linux `SNDRV_PCM_STREAM_*` number.
+    pub const fn from_alsa_stream(stream: u32) -> Option<Self> {
+        match stream {
+            0 => Some(Self::Playback),
+            1 => Some(Self::Capture),
+            _ => None,
+        }
+    }
+
+    /// Number of substreams of card 0 device 0 in this direction.
+    pub const fn max_substreams(self) -> usize {
+        match self {
+            Self::Playback => MAX_PLAYBACK_SUBSTREAMS,
+            Self::Capture => MAX_CAPTURE_SUBSTREAMS,
+        }
+    }
+
+    /// Stream name printed in `/proc/asound/card0/pcm0{p,c}/info` (`PLAYBACK` / `CAPTURE`).
+    pub const fn proc_name(self) -> &'static str {
+        match self {
+            Self::Playback => "PLAYBACK",
+            Self::Capture => "CAPTURE",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Playback => 0,
+            Self::Capture => 1,
+        }
+    }
 }
 
 /// Supported guest PCM sample formats (little-endian interleaved).
@@ -163,7 +210,7 @@ pub mod pcm_state {
     pub const SUSPENDED: u32 = 7;
     pub const DISCONNECTED: u32 = 8;
 
-    /// Name printed in `/proc/asound/card0/pcm0p/subN/status`.
+    /// Name printed in `/proc/asound/card0/pcm0{p,c}/subN/status`.
     pub const fn name(state: u32) -> &'static str {
         match state {
             OPEN => "OPEN",
@@ -187,7 +234,8 @@ pub mod tstamp_type {
     pub const MONOTONIC_RAW: u32 = 2;
 }
 
-/// Result returned by [`SharedRing::render_playback_f32`] / [`SharedRing::render_playback_i16`].
+/// Result returned by the host callback helpers ([`SharedRing::render_playback_f32`],
+/// [`SharedRing::render_playback_i16`], [`SharedRing::capture_f32`], [`SharedRing::capture_i16`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderStatus {
     /// Keep invoking the host audio callback.
@@ -265,6 +313,23 @@ pub fn avail_frames(appl_ptr: u64, hw_ptr: u64, buffer_frames: u64, boundary: u6
         avail -= b;
     }
     avail.max(0) as u64
+}
+
+/// Computes captured frames waiting to be read (`snd_pcm_capture_avail`: `hw_ptr - appl_ptr`
+/// modulo `boundary`).
+///
+/// Normally in `0..=buffer_frames`; exceeds `buffer_frames` when a freewheeling capture stream
+/// (`stop_threshold >= boundary`) overwrote frames the guest had not read yet.
+#[inline]
+pub fn capture_avail_frames(appl_ptr: u64, hw_ptr: u64, boundary: u64) -> u64 {
+    if boundary == 0 {
+        return 0;
+    }
+    if hw_ptr >= appl_ptr {
+        hw_ptr - appl_ptr
+    } else {
+        hw_ptr + (boundary - appl_ptr)
+    }
 }
 
 /// Atomic state shared between a kernel PCM substream and the host audio callback thread.
@@ -523,27 +588,53 @@ impl SharedRing {
         unsafe { (*self.byte_ptr(offset)).store(val, Ordering::Relaxed) }
     }
 
+    /// Computes `(first_off, first_bytes, rem_bytes)` for a circular ring transfer of up to
+    /// `buffer_frames` frames starting at `start_frame`.
+    fn ring_spans(&self, start_frame: u64, byte_len: usize) -> Option<(usize, usize, usize)> {
+        let fb = self.frame_bytes();
+        let buf_frames = self.params.buffer_frames as usize;
+        if fb == 0 || buf_frames == 0 || byte_len < fb {
+            return None;
+        }
+        let frames = (byte_len / fb).min(buf_frames);
+        let start = (start_frame % buf_frames as u64) as usize;
+        let first_frames = frames.min(buf_frames - start);
+        let first_bytes = first_frames * fb;
+        let rem_bytes = frames * fb - first_bytes;
+        Some((start * fb, first_bytes, rem_bytes))
+    }
+
     /// Copies `src` (whose length must be a multiple of `frame_bytes`) into the ring starting at
     /// `start_frame` (wrapping modulo `buffer_frames`).
     pub fn write_frames(&self, start_frame: u64, src: &[u8]) {
-        let fb = self.frame_bytes();
-        if fb == 0 || src.is_empty() {
+        let Some((first_off, first_bytes, rem_bytes)) = self.ring_spans(start_frame, src.len())
+        else {
             return;
-        }
-        let buf_frames = self.params.buffer_frames as usize;
-        let frames = src.len() / fb;
-        let start = (start_frame % self.params.buffer_frames as u64) as usize;
-        let first_frames = frames.min(buf_frames - start);
-        let first_bytes = first_frames * fb;
-        let first_off = start * fb;
+        };
         for (i, &b) in src[..first_bytes].iter().enumerate() {
             self.store_byte(first_off + i, b);
         }
-        let rem_bytes = frames * fb - first_bytes;
-        if rem_bytes > 0 {
-            for (i, &b) in src[first_bytes..first_bytes + rem_bytes].iter().enumerate() {
-                self.store_byte(i, b);
-            }
+        for (i, &b) in src[first_bytes..first_bytes + rem_bytes].iter().enumerate() {
+            self.store_byte(i, b);
+        }
+    }
+
+    /// Copies `dst.len()` bytes (a multiple of `frame_bytes`) out of the ring starting at
+    /// `start_frame` (wrapping modulo `buffer_frames`); the capture counterpart of
+    /// [`Self::write_frames`].
+    pub fn read_frames(&self, start_frame: u64, dst: &mut [u8]) {
+        let Some((first_off, first_bytes, rem_bytes)) = self.ring_spans(start_frame, dst.len())
+        else {
+            return;
+        };
+        for (i, b) in dst[..first_bytes].iter_mut().enumerate() {
+            *b = self.load_byte(first_off + i);
+        }
+        for (i, b) in dst[first_bytes..first_bytes + rem_bytes]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = self.load_byte(i);
         }
     }
 
@@ -584,6 +675,14 @@ impl SharedRing {
         buffered_frames(appl, hw, self.params.buffer_frames as u64, boundary)
     }
 
+    fn running_extra_delay(&self) -> i64 {
+        if self.state.state.load(Ordering::Acquire) == pcm_state::RUNNING {
+            self.state.delay_frames.load(Ordering::Relaxed) as i64
+        } else {
+            0
+        }
+    }
+
     /// Current playback delay in frames (buffered ring frames plus extra host pipeline latency).
     pub fn playback_delay(&self) -> i64 {
         let boundary = self.state.boundary.load(Ordering::Relaxed);
@@ -591,13 +690,54 @@ impl SharedRing {
         let appl = self.state.appl_ptr.load(Ordering::Acquire);
         let hw = self.state.hw_ptr.load(Ordering::Acquire);
         let avail = avail_frames(appl, hw, buf, boundary);
-        let ring_delay = buf as i64 - avail as i64;
-        let extra = if self.state.state.load(Ordering::Acquire) == pcm_state::RUNNING {
-            self.state.delay_frames.load(Ordering::Relaxed) as i64
-        } else {
-            0
-        };
-        ring_delay + extra
+        (buf as i64 - avail as i64) + self.running_extra_delay()
+    }
+
+    /// Captured frames waiting for the guest to read.
+    pub fn capture_avail(&self) -> u64 {
+        let boundary = self.state.boundary.load(Ordering::Relaxed);
+        let appl = self.state.appl_ptr.load(Ordering::Acquire);
+        let hw = self.state.hw_ptr.load(Ordering::Acquire);
+        capture_avail_frames(appl, hw, boundary)
+    }
+
+    /// Current capture delay in frames (unread ring frames plus extra host pipeline latency,
+    /// Linux `snd_pcm_delay` for capture).
+    pub fn capture_delay(&self) -> i64 {
+        self.capture_avail().min(i64::MAX as u64) as i64 + self.running_extra_delay()
+    }
+
+    /// ALSA `avail` for this ring's direction: free frames for playback, unread frames for capture.
+    pub fn avail(&self) -> u64 {
+        match self.params.direction {
+            Direction::Playback => self.playback_avail(),
+            Direction::Capture => self.capture_avail(),
+        }
+    }
+
+    /// ALSA `delay` for this ring's direction.
+    pub fn delay(&self) -> i64 {
+        match self.params.direction {
+            Direction::Playback => self.playback_delay(),
+            Direction::Capture => self.capture_delay(),
+        }
+    }
+
+    /// Frames `REWIND` may move `appl_ptr` back (ALSA `hw_avail`): unplayed frames for playback,
+    /// already-read frames still in the ring for capture.
+    pub fn rewindable(&self) -> u64 {
+        match self.params.direction {
+            Direction::Playback => self.playback_buffered(),
+            Direction::Capture => {
+                let buf = self.params.buffer_frames as u64;
+                buf - self.capture_avail().min(buf)
+            }
+        }
+    }
+
+    /// Frames `FORWARD` may move `appl_ptr` ahead (ALSA `avail`).
+    pub fn forwardable(&self) -> u64 {
+        self.avail()
     }
 
     #[inline]
@@ -739,51 +879,31 @@ impl SharedRing {
         }
 
         let stop_threshold = self.state.stop_threshold.load(Ordering::Relaxed);
-        let mut status = RenderStatus::Continue;
-        let mut force_wake = false;
-        let new_hw;
-
-        if state == pcm_state::DRAINING {
-            new_hw = add_ptr(hw, to_play as u64, boundary);
-            if (to_play as u64) == avail_to_read {
-                let _ = self.state.state.compare_exchange(
-                    pcm_state::DRAINING,
-                    pcm_state::SETUP,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                force_wake = true;
-                status = RenderStatus::Stop;
-            }
-        } else if to_play < num_frames {
-            // Underrun: either freewheel (PulseAudio/PipeWire: stop_threshold >= boundary) or XRUN.
-            if stop_threshold >= boundary {
-                new_hw = add_ptr(hw, num_frames as u64, boundary);
-            } else {
-                new_hw = add_ptr(hw, to_play as u64, boundary);
-                let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
-                if post_avail >= stop_threshold {
-                    self.state.enter_xrun();
-                    force_wake = true;
-                    status = RenderStatus::Stop;
-                }
-            }
+        let new_hw = if state == pcm_state::DRAINING
+            || (to_play < num_frames && stop_threshold < boundary)
+        {
+            add_ptr(hw, to_play as u64, boundary)
         } else {
-            new_hw = add_ptr(hw, num_frames as u64, boundary);
-            let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
-            if stop_threshold < buf_frames && post_avail >= stop_threshold {
-                self.state.enter_xrun();
-                force_wake = true;
-                status = RenderStatus::Stop;
-            }
-        }
+            add_ptr(hw, num_frames as u64, boundary)
+        };
+        let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
+        let drain_done = state == pcm_state::DRAINING && (to_play as u64) == avail_to_read;
+        let xrun = state != pcm_state::DRAINING
+            && post_avail >= stop_threshold
+            && if to_play < num_frames {
+                stop_threshold < boundary
+            } else {
+                stop_threshold < buf_frames
+            };
+        let stop = drain_done || xrun;
 
-        // Handle finite silence_threshold / silence_size (fill ahead of appl_ptr when low).
-        if silence_size > 0 && silence_size < boundary && status == RenderStatus::Continue {
+        // Handle finite silence_threshold / silence_size (fill ahead of appl_ptr when low,
+        // before publishing `new_hw` so the guest cannot overwrite the same slots concurrently).
+        if silence_size > 0 && silence_size < boundary && !stop {
             let silence_threshold = self.state.silence_threshold.load(Ordering::Relaxed);
             let rem_buffered = buffered_frames(appl, new_hw, buf_frames, boundary);
             if silence_threshold > 0 && rem_buffered < silence_threshold {
-                let free = avail_frames(appl, new_hw, buf_frames, boundary).min(buf_frames);
+                let free = post_avail.min(buf_frames);
                 let to_zero = silence_size.min(free);
                 if to_zero > 0 {
                     self.zero_frames(appl, to_zero);
@@ -792,12 +912,40 @@ impl SharedRing {
         }
 
         self.state.hw_ptr.store(new_hw, Ordering::Release);
+        if drain_done {
+            let _ = self.state.state.compare_exchange(
+                pcm_state::DRAINING,
+                pcm_state::SETUP,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        } else if xrun {
+            self.state.enter_xrun();
+        }
+        self.finish_hw_update(hw, new_hw, post_avail, extra_delay_frames, stop);
+
+        if stop {
+            RenderStatus::Stop
+        } else {
+            RenderStatus::Continue
+        }
+    }
+
+    /// Updates delay, timestamp, `avail_max`, and wakes waiters after `hw_ptr` advances.
+    #[inline]
+    fn finish_hw_update(
+        &self,
+        old_hw: u64,
+        new_hw: u64,
+        post_avail: u64,
+        extra_delay_frames: u32,
+        force_wake: bool,
+    ) {
         self.state
             .delay_frames
             .store(extra_delay_frames, Ordering::Relaxed);
         self.state.update_tstamp();
 
-        let post_avail = avail_frames(appl, new_hw, buf_frames, boundary);
         let prev_max = self.state.avail_max.load(Ordering::Relaxed);
         if post_avail > prev_max {
             self.state.avail_max.store(post_avail, Ordering::Relaxed);
@@ -805,12 +953,147 @@ impl SharedRing {
 
         let avail_min = self.state.avail_min.load(Ordering::Relaxed).max(1);
         let period = self.params.period_frames.max(1) as u64;
-        let crossed_period = (hw / period) != (new_hw / period);
+        let crossed_period = (old_hw / period) != (new_hw / period);
         if force_wake || post_avail >= avail_min || crossed_period {
             self.state.signal_wake();
         }
+    }
 
-        status
+    /// Stores one `f32` sample (`[-1.0, 1.0]`, clamped) at `byte_off` in the guest format; the
+    /// inverse of [`Self::read_sample_f32`].
+    #[inline]
+    fn write_sample_f32(&self, byte_off: usize, v: f32) {
+        let v = if v.is_finite() {
+            v.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        match self.params.format {
+            SampleFormat::U8 => {
+                let b = ((v * 128.0).round() as i32 + 128).clamp(0, 255) as u8;
+                self.store_byte(byte_off, b);
+            }
+            SampleFormat::S16Le => {
+                let raw = (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                for (i, b) in raw.to_le_bytes().into_iter().enumerate() {
+                    self.store_byte(byte_off + i, b);
+                }
+            }
+            SampleFormat::S24Le | SampleFormat::S24_3Le => {
+                let raw = (v * 8388608.0).round().clamp(-8388608.0, 8388607.0) as i32;
+                // S24_LE keeps the sign-extended upper byte of its 32-bit container.
+                let n = self.params.format.bytes_per_sample();
+                for (i, b) in raw.to_le_bytes().into_iter().take(n).enumerate() {
+                    self.store_byte(byte_off + i, b);
+                }
+            }
+            SampleFormat::S32Le => {
+                let raw = (f64::from(v) * 2147483648.0)
+                    .round()
+                    .clamp(-2147483648.0, 2147483647.0) as i32;
+                for (i, b) in raw.to_le_bytes().into_iter().enumerate() {
+                    self.store_byte(byte_off + i, b);
+                }
+            }
+            SampleFormat::FloatLe => {
+                for (i, b) in v.to_le_bytes().into_iter().enumerate() {
+                    self.store_byte(byte_off + i, b);
+                }
+            }
+        }
+    }
+
+    /// Lock-free real-time capture producer storing interleaved host `f32` input samples
+    /// (`[-1.0, 1.0]`) into the ring in the guest format.
+    ///
+    /// Same real-time rules as [`Self::render_playback_f32`]. Used by both the Android AAudio
+    /// input callback and the deterministic `MockAudioBackend` in tests.
+    pub fn capture_f32(&self, input: &[f32], extra_delay_frames: u32) -> RenderStatus {
+        self.capture_samples(input, extra_delay_frames, |v| v)
+    }
+
+    /// Lock-free real-time capture producer for interleaved `i16` input (fallback when a host
+    /// device rejects `AAUDIO_FORMAT_PCM_FLOAT`).
+    pub fn capture_i16(&self, input: &[i16], extra_delay_frames: u32) -> RenderStatus {
+        self.capture_samples(input, extra_delay_frames, |v| {
+            f32::from(v) * (1.0 / 32768.0)
+        })
+    }
+
+    /// Stores interleaved host input frames at `hw_ptr` and advances it, following Linux's capture
+    /// rules: an overrun (`avail >= stop_threshold`) enters `XRUN` and stops the callback.
+    ///
+    /// Without freewheeling the producer never overwrites frames the guest has not read: frames
+    /// that do not fit are dropped and the stream overruns. When freewheeling
+    /// (`stop_threshold >= boundary`, PulseAudio/PipeWire), `hw_ptr` always advances by the whole
+    /// callback and the oldest unread frames are overwritten, as on Linux hardware.
+    #[inline]
+    fn capture_samples<T: Copy>(
+        &self,
+        input: &[T],
+        extra_delay_frames: u32,
+        to_f32: impl Fn(T) -> f32,
+    ) -> RenderStatus {
+        let channels = self.params.channels as usize;
+        if channels == 0 || input.len() < channels {
+            return RenderStatus::Continue;
+        }
+        if self.state.state.load(Ordering::Acquire) != pcm_state::RUNNING {
+            return RenderStatus::Stop;
+        }
+        let boundary = self.state.boundary.load(Ordering::Relaxed);
+        let buf_frames = self.params.buffer_frames as u64;
+        if boundary == 0 || buf_frames == 0 {
+            return RenderStatus::Continue;
+        }
+        let appl = self.state.appl_ptr.load(Ordering::Acquire);
+        let hw = self.state.hw_ptr.load(Ordering::Acquire);
+        let stop_threshold = self.state.stop_threshold.load(Ordering::Relaxed);
+        let freewheel = stop_threshold >= boundary;
+        let n = (input.len() / channels) as u64;
+
+        // (frames of this callback skipped before storing, frames stored, hw_ptr advance)
+        let (skip, store, advance) = if freewheel {
+            let store = n.min(buf_frames);
+            (n - store, store, n)
+        } else {
+            let unread = capture_avail_frames(appl, hw, boundary).min(buf_frames);
+            let store = n.min(buf_frames - unread);
+            (0, store, store)
+        };
+        let bps = self.params.format.bytes_per_sample();
+        let buf_len = buf_frames as usize;
+        let mut ring_frame = (add_ptr(hw, skip, boundary) % buf_frames) as usize;
+        for i in 0..store as usize {
+            let frame = skip as usize + i;
+            let frame_off = ring_frame * (bps * channels);
+            for (ch, &v) in input[frame * channels..(frame + 1) * channels]
+                .iter()
+                .enumerate()
+            {
+                self.write_sample_f32(frame_off + ch * bps, to_f32(v));
+            }
+            ring_frame += 1;
+            if ring_frame == buf_len {
+                ring_frame = 0;
+            }
+        }
+
+        let new_hw = add_ptr(hw, advance, boundary);
+        self.state.hw_ptr.store(new_hw, Ordering::Release);
+
+        let post_avail = capture_avail_frames(appl, new_hw, boundary);
+        let xrun = !freewheel && (store < n || post_avail >= stop_threshold);
+        if xrun {
+            self.state.enter_xrun();
+        }
+        self.finish_hw_update(hw, new_hw, post_avail, extra_delay_frames, xrun);
+
+        if xrun {
+            RenderStatus::Stop
+        } else {
+            RenderStatus::Continue
+        }
     }
 }
 
@@ -825,6 +1108,24 @@ pub trait AudioBackend: Send + Sync {
         ring: Arc<SharedRing>,
     ) -> Result<Arc<dyn AudioStream>, Errno>;
 
+    /// Checks, when a guest opens `/dev/snd/pcmC0D0c`, that the host lets it record: `EACCES`
+    /// when the user has not allowed recording (Android's `RECORD_AUDIO`). Backends without
+    /// capture keep this default, so the open fails with `ENODEV`.
+    fn capture_access(&self) -> Result<(), Errno> {
+        Err(Errno::ENODEV)
+    }
+
+    /// Opens a capture stream filling `ring` with `params` (`params.direction` is
+    /// [`Direction::Capture`]).
+    fn open_capture(
+        &self,
+        params: &StreamParams,
+        ring: Arc<SharedRing>,
+    ) -> Result<Arc<dyn AudioStream>, Errno> {
+        let _ = (params, ring);
+        Err(Errno::ENODEV)
+    }
+
     /// Immediately closes all active host streams during machine teardown.
     fn shutdown(&self);
 }
@@ -835,7 +1136,8 @@ pub trait AudioStream: Send + Sync {
     fn start(&self) -> Result<(), Errno>;
     /// Immediately stops the host audio stream (ALSA `DROP`).
     fn stop(&self);
-    /// Pauses (`paused == true`) or unpauses (`paused == false`) playback without flushing pointers.
+    /// Pauses (`paused == true`) or unpauses (`paused == false`) the stream without flushing
+    /// pointers.
     fn pause(&self, paused: bool) -> Result<(), Errno>;
     /// Idempotent teardown, releasing native resources and any reconnect work.
     fn close(&self);
@@ -939,7 +1241,7 @@ impl ControlEvents {
     }
 }
 
-/// Snapshot metadata stored per occupied playback substream slot for `/proc/asound` and `PCM_INFO`.
+/// Snapshot metadata stored per occupied substream slot for `/proc/asound` and `PCM_INFO`.
 #[derive(Clone)]
 pub(crate) struct SubstreamSlot {
     pub owner_pid: Tid,
@@ -956,7 +1258,8 @@ pub(crate) struct AudioCard {
     master_volume: AtomicU32,
     master_switch: AtomicBool,
     master_gain: Arc<AtomicU32>,
-    substreams: Mutex<[Option<SubstreamSlot>; MAX_PLAYBACK_SUBSTREAMS]>,
+    /// Substream slots of `pcmC0D0p` and `pcmC0D0c`, indexed by [`Direction::index`].
+    substreams: [Mutex<Box<[Option<SubstreamSlot>]>>; 2],
     ctl_listeners: Mutex<Vec<Weak<ControlEvents>>>,
 }
 
@@ -967,7 +1270,8 @@ impl AudioCard {
             master_volume: AtomicU32::new(100),
             master_switch: AtomicBool::new(true),
             master_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            substreams: Mutex::new(std::array::from_fn(|_| None)),
+            substreams: [Direction::Playback, Direction::Capture]
+                .map(|d| Mutex::new(vec![None; d.max_substreams()].into_boxed_slice())),
             ctl_listeners: Mutex::new(Vec::new()),
         })
     }
@@ -1043,16 +1347,23 @@ impl AudioCard {
         });
     }
 
-    /// Allocates a free playback substream slot (`0..MAX_PLAYBACK_SUBSTREAMS`).
+    fn slots(
+        &self,
+        direction: Direction,
+    ) -> std::sync::MutexGuard<'_, Box<[Option<SubstreamSlot>]>> {
+        self.substreams[direction.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Allocates a free substream slot of `direction` (`0..direction.max_substreams()`).
     pub(crate) fn alloc_substream(
         &self,
+        direction: Direction,
         preferred: Option<usize>,
         owner_pid: Tid,
     ) -> Option<usize> {
-        let mut slots = self
-            .substreams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slots = self.slots(direction);
         let empty = SubstreamSlot {
             owner_pid,
             access: 0,
@@ -1062,7 +1373,7 @@ impl AudioCard {
             period_step: 1,
         };
         if let Some(pref) = preferred
-            && pref < MAX_PLAYBACK_SUBSTREAMS
+            && pref < slots.len()
             && slots[pref].is_none()
         {
             slots[pref] = Some(empty);
@@ -1077,8 +1388,10 @@ impl AudioCard {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_substream(
         &self,
+        direction: Direction,
         index: usize,
         access: u32,
         ring: Option<Arc<SharedRing>>,
@@ -1086,10 +1399,7 @@ impl AudioCard {
         tstamp_mode: u32,
         period_step: u32,
     ) {
-        let mut slots = self
-            .substreams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slots = self.slots(direction);
         if let Some(Some(slot)) = slots.get_mut(index) {
             slot.access = access;
             slot.ring = ring;
@@ -1099,30 +1409,22 @@ impl AudioCard {
         }
     }
 
-    pub(crate) fn release_substream(&self, index: usize) {
-        let mut slots = self
-            .substreams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = slots.get_mut(index) {
+    pub(crate) fn release_substream(&self, direction: Direction, index: usize) {
+        if let Some(slot) = self.slots(direction).get_mut(index) {
             *slot = None;
         }
     }
 
-    pub(crate) fn substream_snapshot(&self, index: usize) -> Option<SubstreamSlot> {
-        let slots = self
-            .substreams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots.get(index).and_then(Clone::clone)
+    pub(crate) fn substream_snapshot(
+        &self,
+        direction: Direction,
+        index: usize,
+    ) -> Option<SubstreamSlot> {
+        self.slots(direction).get(index).and_then(Clone::clone)
     }
 
-    pub(crate) fn available_substreams(&self) -> u32 {
-        let slots = self
-            .substreams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots.iter().filter(|s| s.is_none()).count() as u32
+    pub(crate) fn available_substreams(&self, direction: Direction) -> u32 {
+        self.slots(direction).iter().filter(|s| s.is_none()).count() as u32
     }
 
     pub(crate) fn shutdown(&self) {

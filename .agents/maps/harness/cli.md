@@ -4,6 +4,8 @@
 > See `.agents/decisions/harness/cli.md` for the paired decision history (pre-split decisions D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41 stay in `.agents/decisions/harness.md`).
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 9 confirmed, 1 partial patched)
+>
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `PacedNullAudioBackend` and `tests/guest/audio.c` cover ALSA capture, `EPOLLET`, and `capture_denied` (`audio` 5 tests))
 
 ## Responsibilities
 
@@ -13,14 +15,14 @@ Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `
 
 - `RunOptions`, `Terminal`, `RunReport`, `RunError`, `ExitStatus`, `DbtStats`, `Tier` — kernel launch/exit/stats types from `appine_kernel`.
 - `Interactive` (`hosts/cli/tests/rootfs.rs`) — PTY-backed `appine-run --pty /bin/sh -i` test driver (`appine$ `, 30 s deadlines, kill-on-drop).
-- `PacedNullAudioBackend` / `PacedNullStream` (`audio.rs`) — wall-clock-paced test `AudioBackend` verifying stream lifecycle, frame count, and peak amplitude.
+- `PacedNullAudioBackend` / `PacedNullStream` (`audio.rs`) — wall-clock-paced test `AudioBackend` verifying playback/capture stream lifecycle, permission gating, frame count, and peak amplitude.
 - `TestDisplayBackend` / `TestDisplayConn` (`display.rs`) — mock `DisplayBackend` testing `HostFd` (`PinnedMemfd`, `Memfd`, `Pipe`) and `eventfd` wakes.
 - `TestSink`, `ConsoleCapture`, `GuestProc`, `WaylandSession` (`wayland.rs`, `wayland_apps.rs`) — headless `appine_wayland::Compositor` E2E harnesses.
 
 ## Public entry points
 
 - Binary `appine-run [options] [--] <program> [args...]`, `--rootfs <dir> --import <tar.gz>`, `--rootfs <dir> --export <tar.gz>` (`--tier 0|1`, `--env`, `--pty`/`--no-pty`, `--memory-limit`, `--low-port-offset`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`, `--version` printing AGPLv3+ notice).
-- Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` plus 7 `linux`/`aarch64`-gated suites (`audio` 4, `bench` 1, `display` 2, `guest` 51, `rootfs` 75, `wayland` 1, `wayland_apps` 4).
+- Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` plus 7 `linux`/`aarch64`-gated suites (`audio` 5, `bench` 1, `display` 2, `guest` 51, `rootfs` 75, `wayland` 1, `wayland_apps` 4).
 
 ## Data flow / lifecycle
 
@@ -34,7 +36,7 @@ Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `
 
 - `guest.rs` (51): compiles `tests/guest/*.S` (`cc -nostdlib -static -no-pie`) and `*.c` (`musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`), testing Tier 0/1 flags, ELF/faults, `churn`/`posix`/`threads`/`net*`/`jit` (`DC CVAP`/`DC CVADP` faults), stdio, `store_relatime`, `overlay_*`, `ptrace_fuse`, `fuse_mm_fixes`, and debug-assertion hooks (`bugs`, `clockjump`, `sockfilter`, `bkl_watchdog_*`, `bkl_stall_reaches_the_host`).
 - `rootfs.rs` (75): shares an imported Alpine store covering busybox, `uname` (`6.12.0-appine`), coredumps, `waits`/`tiocsti`/`linux612`/sysctls/`dmesg`/`ioprio`/`traffic`/`reflink`/`crashlog`, `Machine` multi-console/password/`--init`/low-ports/OOM/`browse_changing` + `hostclone`, backup `--export`/`--import`, Tier 1 code-cache sharing, PTY `Interactive`, and `APPINE_NETWORK_TESTS=1`.
-- `audio.rs` (4), `display.rs` (2), `wayland.rs` (1), `wayland_apps.rs` (4, `APPINE_REQUIRE_WAYLAND_APPS=1` for `weston-simple-shm`, `wl-copy`/`wl-paste`, `foot`, and rootful `Xwayland` with embedded `appine-x11.sh`), and `bench.rs` (1, comparing `appine_bench::PROGRAMS` across native/Tier 0/1).
+- `audio.rs` (5), `display.rs` (2), `wayland.rs` (1), `wayland_apps.rs` (4, `APPINE_REQUIRE_WAYLAND_APPS=1` for `weston-simple-shm`, `wl-copy`/`wl-paste`, `foot`, and rootful `Xwayland` with embedded `appine-x11.sh`), and `bench.rs` (1, comparing `appine_bench::PROGRAMS` across native/Tier 0/1).
 
 ## Dependencies (inbound / outbound)
 

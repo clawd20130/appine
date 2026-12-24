@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full source-verified refresh across pseudo.rs sysfs tables/handlers and hal host_cpus; 9 confirmed, 1 partial applied, 1 bug recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: split shared SYS_PLATFORM from SYS_GPU and add conditional SYS_AUDIO /sys/class/sound and /sys/dev/char/116:* paths)
+> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: SYS_AUDIO adds the capture PCM class/sound/pcmC0D0c and /sys/dev/char/116:24)
 
 ## Responsibilities
 
@@ -81,9 +81,9 @@ host CPU and `tx_queue_len` probes (`hal`).
   (`drm/renderD128/`, symlink `subsystem -> /sys/bus/platform`, and `uevent` reporting
   `OF_FULLNAME=/appine-gpu`, `OF_COMPATIBLE_N=1`, `OF_COMPATIBLE_0=virtio,mmio`) so `libdrm`
   discovers `/dev/dri/renderD128`.
-- When `k.audio.is_some()`, `SYS_AUDIO` adds `class/sound/{card0,controlC0,pcmC0D0p,timer}/*`
+- When `k.audio.is_some()`, `SYS_AUDIO` adds `class/sound/{card0,controlC0,pcmC0D0c,pcmC0D0p,timer}/*`
   (`id`, `number`, `dev`, `uevent`, `device`/`subsystem` symlinks) and
-  `dev/char/116:{0,16,33}` symlinks to `/sys/class/sound/{controlC0,pcmC0D0p,timer}` so
+  `dev/char/116:{0,16,24,33}` symlinks to `/sys/class/sound/{controlC0,pcmC0D0p,pcmC0D0c,timer}` so
   `alsa-lib`, PulseAudio, and PipeWire discover card 0 without `udevd`.
 - Metadata (`stat`): directories are `0755`, symlinks `0777`, regular files `0444` with reported
   `size = 4096` and `blocks = Some(0)` (`st_blksize` 4096), owned by `(0, 0)`. `SysRoot` has inode
@@ -183,7 +183,7 @@ host CPU and `tx_queue_len` probes (`hal`).
 - `cpus()` must stay consistent with `/proc/cpuinfo`, `/proc/stat`, `status`, `sched_getaffinity`,
   and cgroup `cpuset`.
 - `SYS_GPU`'s device number (`226:128`) must match `/dev/dri/renderD128` and `SYS_AUDIO`'s device
-  numbers (`116:{0,16,33}`) must match `/dev/snd/{controlC0,pcmC0D0p,timer}` (`kernel/vfs`,
+  numbers (`116:{0,16,24,33}`) must match `/dev/snd/{controlC0,pcmC0D0p,pcmC0D0c,timer}` (`kernel/vfs`,
   `kernel/files`), while `SYS_STATIC` supplies `dev/` and `SYS_PLATFORM` supplies `bus/`,
   `bus/platform/`, and `dev/char/` without duplication.
 - `HOST_CPU_FILES` must stay strictly lexicographically sorted because `host_cpu_has` indexes

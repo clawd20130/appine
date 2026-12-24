@@ -1,8 +1,8 @@
 # Guest Audio Support Design
 
-> **Status**: Proposed (2026-12-12).
+> **Status**: Proposed (2026-12-12). Microphone capture (`pcmC0D0c`) added 2026-12-23.
 >
-> **Scope**: Native virtual ALSA playback in `core/kernel` (`/dev/snd/*`, `/proc/asound/*`, `/sys/class/sound/*`) paired with an in-process NDK AAudio backend in `hosts/android` (`android/native`), leaving extension points for future microphone capture.
+> **Scope**: Native virtual ALSA playback and microphone capture in `core/kernel` (`/dev/snd/*`, `/proc/asound/*`, `/sys/class/sound/*`) paired with an in-process NDK AAudio backend (output and input streams) in `hosts/android` (`android/native`).
 >
 > **Key references**: `core/kernel/src/{gpu.rs,fd.rs,mm.rs,machine.rs,pseudo.rs}`, `core/kernel/src/vfs/dev.rs`, `core/kernel/src/syscall/{gpu.rs,fs.rs,mem.rs,poll.rs}`, `hosts/android/src/{lib.rs,gpu.rs}`, `hosts/android/build.rs`, `docs/mobile-gpu.md`, and `.agents/maps/{kernel/files,kernel/vfs,kernel/mm,kernel/hostmem,kernel/poll,kernel/procfs,kernel/sysfs,android/native,android/service}.md`.
 
@@ -12,15 +12,17 @@
 
 | Area | Decision | Rationale |
 | --- | --- | --- |
-| **Direction and scope** | Playback first; reserve capture extension points | Covers `aplay`, `mpv`, `ffmpeg`, TTS, and audio libraries with zero new Android permissions or foreground service types. Keeping `Direction` in the kernel trait and device layout lets `pcmC0D0c` slot in later without redesigning the ABI. |
+| **Direction and scope** | Playback (`pcmC0D0p`) and microphone capture (`pcmC0D0c`) on the same card and device | Playback covers `aplay`, `mpv`, `ffmpeg`, TTS, and audio libraries with zero Android permissions. Capture lets `arecord`, PulseAudio and PipeWire sources, and speech tools record from the Android microphone; it is the only part that needs a permission (`RECORD_AUDIO`). `Direction` in the kernel trait selects the slot table, pointer rules, and AAudio direction. |
 | **Guest interface** | Native virtual ALSA devices (`/dev/snd/*`, `/proc/asound/*`, `/sys/class/sound/*`) | Matches Appine's user-space kernel model (parallel to `/dev/dri/renderD128` for GPU). Works with unmodified Alpine and Debian programs without a guest daemon, custom `.so` plugins, or `PULSE_SERVER` setup. |
 | **Host coverage** | Real backend on Android only; mock backend for tests; `appine-run` CLI disabled by default | Matches GPU host scoping. Keeps CI and the Docker dev container free of host audio dependencies while letting kernel tests inspect rendered PCM frames directly. |
 | **Android backend** | Direct NDK `libaaudio` (`AAUDIO_SHARING_MODE_SHARED`), in-process | `minSdk` is 30 (Android 11), where NDK 29 ships stable AAudio with system resampling and native mixing. Avoids third-party C++ dependencies, extra notice maintenance, JNI data copies, and a separate helper process. |
-| **Concurrency and transfer** | 16 concurrent playback substreams; `RW_INTERLEAVED` and `MMAP_INTERLEAVED` (with `SYNC_PTR`) | Each open playback substream binds its own `SHARED` AAudio stream so Android's AudioFlinger mixes multiple guest processes natively. Supporting `MMAP_INTERLEAVED` alongside `RW_INTERLEAVED` enables `mpv`, `dmix`, PulseAudio, and PipeWire. |
+| **Concurrency and transfer** | 16 concurrent playback and 16 concurrent capture substreams; `RW_INTERLEAVED` and `MMAP_INTERLEAVED` (with `SYNC_PTR`) in both directions | Each open substream binds its own `SHARED` AAudio stream so Android's AudioFlinger mixes multiple guest players and shares the microphone between several guest recorders. Supporting `MMAP_INTERLEAVED` alongside `RW_INTERLEAVED` enables `mpv`, `dmix`, `dsnoop`, PulseAudio, and PipeWire. |
 | **Formats and mixer** | Native `U8`, `S16_LE`, `S24_LE`, `S24_3LE`, `S32_LE`, `FLOAT_LE`; 1–2 channels; 8–192 kHz; internal software Master volume and mute | Accepting common PCM formats directly lets `hw:0,0` and `default` work without modifying `/etc/asound.conf`. Software Master gain and mute stay scoped to Appine and never mutate Android's system media volume. |
 | **Daemon compatibility** | Full ALSA scheduling semantics, control events + TLV, and `/dev/snd/timer` | Supports guest-installed PulseAudio or PipeWire using the virtual card as an ALSA sink (`stop_threshold >= boundary`, `REWIND`/`FORWARD`, monotonic timestamps, dB TLV, control `poll`/`read`, and system timer). |
 | **Performance mode** | Adaptive: `NONE` by default, `LOW_LATENCY` when requested period/buffer <= 10 ms | Keeps battery usage low and absorbs Tier 1 DBT compilation jitter during media playback while granting low latency to interactive clients that ask for short periods. |
-| **Settings and lifecycle** | Enabled by default, lazy AAudio open, no Settings toggle | Opening AAudio streams only when a guest prepares playback costs zero idle resources and requires no permissions, so no toggle is needed in Settings. |
+| **Settings and lifecycle** | Enabled by default, lazy AAudio open, no Settings toggle | Opening AAudio streams only when a guest prepares a substream costs zero idle resources, so no toggle is needed in Settings. The Android microphone permission is the switch for capture. |
+| **Microphone permission** | Manifest declares `RECORD_AUDIO`; opening `pcmC0D0c` fails with `EACCES` unless the user granted it; no runtime dialog in v1 | A guest `open` runs on a kernel thread with no activity to show a dialog from. A live check through JNI (`MicrophonePermission.granted()` -> `Context.checkSelfPermission`) makes a grant in Settings or `pm grant` take effect without restarting the guest across API 30+, and a refused open is a clean error that `arecord` prints, instead of a stream that records silence. |
+| **Microphone source** | AAudio input, `SHARED`, `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` | Android's CDD asks this source for flat frequency response with noise suppression and automatic gain off, the closest to a plain microphone that Linux programs (which do their own processing) expect. It is also AAudio's default preset and the lowest-latency input on many devices. `GENERIC` (`MIC`) may run vendor processing. |
 | **Focus, routing, background** | `USAGE_MEDIA` without grabbing AudioFocus; automatic route-change reconnect; continues in background and under Privacy Mode lock | Short chimes and TTS do not pause other music apps. Bluetooth/headset changes reconnect transparently in AAudio's error handler. Background playback follows existing `RunPolicy` and stops cleanly on kernel shutdown or restart. |
 | **Guest permissions** | `/dev/snd/*` mode `0666` (`0:0`); no `/etc/asound.conf` edits or bundled packages | Unprivileged UID 1000 shells play audio out of the box without group changes, matching `/dev/dri/renderD128`. |
 
@@ -35,6 +37,7 @@ Guest processes (aplay, mpv, ffmpeg, sox, PipeWire, PulseAudio)
 core/kernel
   ├─ /dev/snd/controlC0 (116:0)  ──► Card info, software Master volume/mute, TLV, chmap, ctl events
   ├─ /dev/snd/pcmC0D0p (116:16)  ──► Up to 16 independent playback substreams (RW + MMAP + SYNC_PTR)
+  ├─ /dev/snd/pcmC0D0c (116:24)  ──► Up to 16 independent capture substreams (RW + MMAP + SYNC_PTR)
   ├─ /dev/snd/timer    (116:33)  ──► System clock timer for dmix / audio daemons
   ├─ /proc/asound/* & /sys/class/sound/* & /sys/dev/char/116:*
   └─ AudioBackend / AudioStream traits (lock-free atomic ring + host eventfd wakeup)
@@ -43,6 +46,8 @@ core/kernel
         └─ Android (hosts/android/src/audio.rs): NDK libaaudio
               ├─ Main/syscall thread: open/prepare/start/pause/drop/close streams off the BKL
               ├─ AAudio RT callback: lock-free ring read -> format convert -> atomic gain -> write out
+              │                      -> update hw_ptr & monotonic tstamp -> signal eventfd
+              ├─ AAudio input callback: microphone frames -> format convert -> lock-free ring write
               │                      -> update hw_ptr & monotonic tstamp -> signal eventfd
               └─ Reconnect worker: handles AAUDIO_ERROR_DISCONNECTED on Bluetooth/headset switch
 ```
@@ -57,8 +62,8 @@ Define a host-agnostic backend trait in `core/kernel`, following the same bounda
 
 ```rust
 pub enum Direction {
-    Playback,
-    // Reserved for future pcmC0D0c capture support.
+    Playback, // pcmC0D0p
+    Capture,  // pcmC0D0c
 }
 
 pub enum SampleFormat {
@@ -90,14 +95,14 @@ pub struct StreamParams {
 
 Each prepared PCM substream allocates one page-aligned shared ring buffer (`SharedRing`) backed by an anonymous host memory mapping (or `memfd` mapping compatible with `kernel/hostmem` and `Mm::mmap_gpu`-style foreign/shared mappings):
 
-- **Ring payload**: Guest writes interleaved frames into the ring either via `SNDRV_PCM_IOCTL_WRITEI_FRAMES` / `write(2)` (kernel copies from user memory) or directly through `mmap(2)` (`MAP_SHARED`, offset `0`).
+- **Ring payload**: For playback, the guest writes interleaved frames into the ring either via `SNDRV_PCM_IOCTL_WRITEI_FRAMES` / `write(2)` (kernel copies from user memory) or directly through `mmap(2)` (`MAP_SHARED`, offset `0`). For capture, the host input callback writes microphone frames in the guest's format and the guest reads them through `SNDRV_PCM_IOCTL_READI_FRAMES` / `read(2)` or the same `mmap`.
 - **Atomic control block** (`Arc<RingState>`): Shared between the kernel substream and the host audio callback, holding only atomics (`Acquire`/`Release` ordering):
-  - `appl_ptr: AtomicU64` (monotonic frame count written by the guest, modulo `boundary` in ALSA ABI)
-  - `hw_ptr: AtomicU64` (monotonic frame count consumed by the host callback)
+  - `appl_ptr: AtomicU64` (monotonic frame count written (playback) or read (capture) by the guest, modulo `boundary` in ALSA ABI)
+  - `hw_ptr: AtomicU64` (monotonic frame count consumed (playback) or produced (capture) by the host callback)
   - `tstamp_sec: AtomicI64`, `tstamp_nsec: AtomicI64` (`CLOCK_MONOTONIC` / `CLOCK_MONOTONIC_RAW` snapshot at the last `hw_ptr` update)
   - `state: AtomicU32` (`OPEN`, `SETUP`, `PREPARED`, `RUNNING`, `XRUN`, `DRAINING`, `PAUSED`, `DISCONNECTED`)
   - `stop_threshold: AtomicU64`, `avail_min: AtomicU64`, `silence_threshold: AtomicU64`, `silence_size: AtomicU64`
-  - `delay_frames: AtomicU32` (extra host pipeline latency reported by `AAudioStream_getTimestamp` or burst size)
+  - `delay_frames: AtomicU32` (extra host pipeline latency: for playback from `AAudioStream_getTimestamp` or burst size, for capture the frames AAudio captured that the callback has not delivered yet)
   - `master_gain: AtomicU32` (card-wide reference to the linear `f32` gain bits derived from Master volume + mute switch)
   - `wake_fd: RawFd` (non-blocking host `eventfd` signaled when `avail` crosses `avail_min`, a period finishes, drain completes, or `XRUN` triggers)
 
@@ -105,6 +110,8 @@ Each prepared PCM substream allocates one page-aligned shared ring buffer (`Shar
 
 - `AudioBackend: Send + Sync`:
   - `open_playback(&self, params: &StreamParams, ring: Arc<SharedRing>) -> Result<Arc<dyn AudioStream>, Errno>`
+  - `capture_access(&self) -> Result<(), Errno>` (asked when the guest opens `pcmC0D0c`, off the BKL; default `ENODEV`, Android returns `EACCES` without `RECORD_AUDIO`)
+  - `open_capture(&self, params: &StreamParams, ring: Arc<SharedRing>) -> Result<Arc<dyn AudioStream>, Errno>` (default `ENODEV`: a backend without a microphone keeps the node but every open fails)
   - `shutdown(&self)` (closes active streams immediately during machine teardown)
 - `AudioStream: Send + Sync`:
   - `start(&self) -> Result<(), Errno>`
@@ -112,7 +119,7 @@ Each prepared PCM substream allocates one page-aligned shared ring buffer (`Shar
   - `pause(&self, paused: bool) -> Result<(), Errno>`
   - `close(&self)` (idempotent teardown, joins or detaches reconnect work)
 
-`Machine::start_with_devices` (generalizing `Machine::start_with_renderer` in `core/kernel/src/machine.rs`) accepts both `gpu: Option<Arc<dyn Renderer>>` and `audio: Option<Arc<dyn AudioBackend>>`. `Kernel` holds `audio: Option<Arc<AudioCard>>` where `AudioCard` owns the card-wide mixer state, control event queues, substream slot table (16 playback slots), and `Arc<dyn AudioBackend>`.
+`Machine::start_with_devices` (generalizing `Machine::start_with_renderer` in `core/kernel/src/machine.rs`) accepts both `gpu: Option<Arc<dyn Renderer>>` and `audio: Option<Arc<dyn AudioBackend>>`. `Kernel` holds `audio: Option<Arc<AudioCard>>` where `AudioCard` owns the card-wide mixer state, control event queues, substream slot tables (16 playback and 16 capture slots), and `Arc<dyn AudioBackend>`.
 
 ---
 
@@ -129,7 +136,7 @@ When `audio.is_some()`, boot devtmpfs population creates `/dev/snd` (`0755`, `0:
 | `/dev/snd/controlC0` | `116:0` | `0666` | `0:0` | Card 0 control and mixer interface |
 | `/dev/snd/pcmC0D0p` | `116:16` | `0666` | `0:0` | Card 0, device 0 playback PCM (16 substreams) |
 | `/dev/snd/timer` | `116:33` | `0666` | `0:0` | ALSA global timer |
-| *(`/dev/snd/pcmC0D0c`)* | *(`116:24`)* | *(`0666`)* | *(`0:0`)* | *Reserved for future capture support* |
+| `/dev/snd/pcmC0D0c` | `116:24` | `0666` | `0:0` | Card 0, device 0 capture PCM (16 substreams) |
 
 When `audio` is `None` (CLI default or tests without audio), none of `/dev/snd/*`, `/proc/asound/*`, or `/sys/class/sound/*` exist, and opening a manually `mknod`ed major `116` node returns `ENXIO`.
 
@@ -143,12 +150,13 @@ Expose read-only synthetic files queried by `aplay -l`, `alsa-lib`, `amixer`, Pu
    0 [Appine         ]: Appine - Appine Virtual Audio
                         Appine Virtual Audio
   ```
-- `/proc/asound/devices`: lists control (`0-0`), playback (`0-0`), and timer (`33`).
-- `/proc/asound/pcm`: `00-00: Appine PCM : Appine PCM : playback 16`
+- `/proc/asound/devices`: lists control (`0-0`), playback (`0-0`, minor `16`), capture (`0-0`, minor `24`), and timer (`33`).
+- `/proc/asound/pcm`: `00-00: Appine PCM : Appine PCM : playback 16 : capture 16`
 - `/proc/asound/timers`: `G0: system timer : 1000.000us (10000000 ticks)`
 - `/proc/asound/Appine` -> symlink to `card0`
 - `/proc/asound/card0/id`: `Appine\n`
 - `/proc/asound/card0/pcm0p/info` and `/proc/asound/card0/pcm0p/sub<0..15>/{info,status,hw_params,sw_params}`
+- `/proc/asound/card0/pcm0c/info` and `/proc/asound/card0/pcm0c/sub<0..15>/{info,status,hw_params,sw_params}` (`stream: CAPTURE`)
 
 #### `/sys/class/sound` and `/sys/dev/char` (`core/kernel/src/pseudo.rs`, `kernel/sysfs`)
 
@@ -157,8 +165,9 @@ PulseAudio (`module-alsa-card` / `acp`) and PipeWire (`spa-alsa`) inspect sysfs 
 - `/sys/class/sound/card0/{id,number,uevent}` (and `device` / `subsystem` symlinks matching the conditional platform pattern used by `SYS_GPU`)
 - `/sys/class/sound/controlC0/{dev,uevent}` (`116:0`)
 - `/sys/class/sound/pcmC0D0p/{dev,uevent}` (`116:16`)
+- `/sys/class/sound/pcmC0D0c/{dev,uevent}` (`116:24`)
 - `/sys/class/sound/timer/{dev,uevent}` (`116:33`)
-- `/sys/dev/char/116:{0,16,33}` symlinks pointing to the corresponding `/sys/class/sound/*` nodes
+- `/sys/dev/char/116:{0,16,24,33}` symlinks pointing to the corresponding `/sys/class/sound/*` nodes
 
 ---
 
@@ -174,7 +183,7 @@ Supports enumeration, software mixer controls, dB TLV metadata, channel maps, an
   - `SNDRV_CTL_IOCTL_PVERSION` (`0x00020009`, ALSA control protocol 2.0.9)
   - `SNDRV_CTL_IOCTL_CARD_INFO` (card `0`, id `"Appine"`, driver `"Appine"`, name `"Appine Virtual Audio"`, longname `"Appine Virtual Audio"`, mixername `"Appine Mixer"`)
   - `SNDRV_CTL_IOCTL_PCM_NEXT_DEVICE` (returns `0`, then `-1`)
-  - `SNDRV_CTL_IOCTL_PCM_INFO` (playback device `0`, `subdevices_count = 16`, live `subdevices_avail`, `SNDRV_PCM_STREAM_PLAYBACK`; returns `ENOENT` for capture stream until implemented)
+  - `SNDRV_CTL_IOCTL_PCM_INFO` (device `0`, `SNDRV_PCM_STREAM_PLAYBACK` or `SNDRV_PCM_STREAM_CAPTURE`, `subdevices_count = 16` each, live per-direction `subdevices_avail`; `ENOENT` for any other device, stream, or subdevice)
   - `SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE` (records per-fd preferred subdevice, `-1` for auto)
   - `SNDRV_CTL_IOCTL_ELEM_LIST`, `ELEM_INFO`, `ELEM_READ`, `ELEM_WRITE`, `TLV_READ`
   - `SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS`
@@ -225,6 +234,20 @@ Each `open("/dev/snd/pcmC0D0p", ...)` allocates a free substream slot (`0..16`).
   - **Drain**: `DRAIN` sets `state = DRAINING` (starting the stream first if `PREPARED` with buffered frames) and waits (releasing the BKL while blocked, interruptible by signals unless non-blocking) until `hw_ptr >= appl_ptr`, then stops the stream and enters `SETUP`.
   - **Pause**: `PAUSE(1)` pauses the AAudio stream and preserves `hw_ptr`/`appl_ptr`; `PAUSE(0)` resumes playback.
 
+#### B2. PCM Capture Device (`/dev/snd/pcmC0D0c`)
+
+The capture node shares the substream type, hardware/software parameter space, `mmap` and `SYNC_PTR` handling, `STATUS`, `PAUSE`, `DROP`, `RESET`, and `HW_FREE` with playback; the host advances `hw_ptr` as it stores microphone frames and the guest advances `appl_ptr` as it reads. The rules below follow Linux 6.12 (`sound/core/pcm_lib.c`, `pcm_native.c`).
+
+- **Open**: `open` first asks `AudioBackend::capture_access()` (off the BKL), then takes one of 16 capture slots (`EAGAIN` / `EBUSY` when all are busy). Without the user's microphone permission the open fails with `EACCES` and no slot is taken.
+- **Host stream**: `AudioBackend::open_capture` runs lazily on `PREPARE` (or the first start), off the BKL, like `open_playback`.
+- **Transfer**: `SNDRV_PCM_IOCTL_READI_FRAMES` and `read(2)` copy whole frames out of the ring; `WRITEI_FRAMES` / `write(2)` on a capture fd and `READI_FRAMES` / `read(2)` on a playback fd return `EINVAL`. `avail = hw_ptr - appl_ptr` (modulo `boundary`); `delay = avail + delay_frames` while running.
+- **Start**: a read starts a `PREPARED` stream when the request covers `start_threshold` frames (`arecord` sets it to 1); `START` starts it explicitly. `SYNC_PTR` and `FORWARD` never start capture. A blocking read below `start_threshold` waits for another thread's `START`, as on Linux.
+- **Overrun and freewheeling**: the input callback stores frames while the ring has room. When the ring is full (or `avail >= stop_threshold`) it enters `XRUN`, wakes the reader, and stops; the next read returns `EPIPE`. With `stop_threshold >= boundary` (PulseAudio, PipeWire) it never enters `XRUN`: it keeps the newest frames and advances `hw_ptr` past the ones the guest did not read.
+- **Pause**: `PAUSE(1)` stops the AAudio input stream (`AAudioStream_requestStop`, since AAudio input does not implement `requestPause`) and `PAUSE(0)` restarts it; frames already in the ring stay readable.
+- **Drain**: `DRAIN` on capture never waits: it stops the host stream at once and enters `DRAINING` while frames remain (reads return them, the read that empties the ring moves the stream to `SETUP`) or `SETUP` when the ring is empty. `HWSYNC`, `DELAY`, and `REWIND` return `EBADFD` while draining.
+- **Rewind / Forward**: `REWIND` moves `appl_ptr` back over frames already read (up to `buffer_size - avail`); `FORWARD` skips up to `avail` unread frames.
+- **Not exposed**: capture mixer controls (`Capture Volume` / `Capture Switch`) and a `Capture Channel Map`; channel order of a stereo capture is AAudio's interleaved left/right.
+
 #### C. Poll and Epoll Integration (`core/kernel/src/syscall/poll.rs`)
 
 - Each PCM substream holds a non-blocking host `eventfd` (`EFD_NONBLOCK | EFD_CLOEXEC`).
@@ -232,6 +255,10 @@ Each `open("/dev/snd/pcmC0D0p", ...)` allocates a free substream slot (`0..16`).
   - `PREPARED` / `RUNNING`: `POLLOUT | POLLWRNORM` when `avail >= avail_min`
   - `XRUN` / `DISCONNECTED` / `OPEN` / `SETUP`: `POLLOUT | POLLWRNORM | POLLERR`
   - `PAUSED` / `DRAINING`: `0` (not writable until resumed/drained)
+- Capture substreams report `POLLIN | POLLRDNORM` instead (Linux `snd_pcm_poll`):
+  - `PREPARED` / `RUNNING` / `PAUSED`: when `avail >= avail_min`
+  - `DRAINING`: always, plus `POLLERR` once the ring is empty
+  - `XRUN` / `DISCONNECTED` / `OPEN` / `SETUP`: `POLLIN | POLLRDNORM | POLLERR`
 - Because `eventfd` reports host `POLLIN` while ALSA playback wants guest `POLLOUT`, `poll.rs` registers the `eventfd` for wakeup in `Epoll::host_epoll` (or `ppoll` host wait) and re-evaluates ALSA `readiness()` upon wakeup (draining the `eventfd` counter when re-arming). This keeps `ppoll`, `pselect6`, and level/edge-triggered `epoll` accurate without ever translating host `POLLIN` into guest `POLLIN`.
 
 #### D. Timer Device (`/dev/snd/timer`)
@@ -267,6 +294,21 @@ When `open_playback` runs (outside the BKL, lazily on `PREPARE` / `START`):
   - `AAUDIO_PERFORMANCE_MODE_NONE` otherwise
 - No `AudioManager.requestAudioFocus()` call: Appine mixes into Android media output without pausing other audio apps.
 
+When `open_capture` runs (same lazy, off-BKL path), the builder differs only in:
+
+- `direction`: `AAUDIO_DIRECTION_INPUT`
+- `inputPreset`: `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` (no `usage` / `contentType`)
+- `format`, `sampleRate`, `channelCount`, `performanceMode`, `sharingMode`: as for playback, so mono or stereo at any guest rate (48 kHz is the main case) is resampled and up/down-mixed by AAudio.
+
+#### Microphone Permission (`RECORD_AUDIO`)
+
+- `android/app/src/main/AndroidManifest.xml` declares `android.permission.RECORD_AUDIO` and `<uses-feature android:name="android.hardware.microphone" android:required="false" />` (devices without a microphone can still install Appine).
+- The app never shows the runtime permission dialog for the guest in v1: the guest's `open` runs on a kernel thread, which has no activity to ask from. `AudioBackend::capture_access` calls `MicrophonePermission.granted()` through JNI (`Context.checkSelfPermission(RECORD_AUDIO)`) on every capture open across all supported API levels (API 30+); without the grant the open fails with `EACCES` and logcat gets one line naming the permission. The user grants it in Settings → Apps → Appine → Permissions → Microphone, or with `adb shell pm grant <package> android.permission.RECORD_AUDIO`; the next open succeeds without restarting the guest.
+
+#### Lock-Free Real-Time Input Callback
+
+The input data callback follows the same real-time invariants as the output callback. It stores the burst AAudio hands it into the ring at `hw_ptr` (converting `f32` or `i16` to the guest format), updates `hw_ptr`, `delay_frames` (frames written by the device minus frames read by the app), the timestamp and `avail_max`, signals `wake_fd` when `avail >= avail_min` or a period boundary is crossed, and applies the overrun rules of the capture device. It returns `AAUDIO_CALLBACK_RESULT_STOP` when the substream is no longer `RUNNING`. The software `Master` gain applies to playback only.
+
 #### Lock-Free Real-Time Data Callback
 
 The AAudio data callback executes on Android's high-priority audio thread and obeys strict real-time invariants:
@@ -297,6 +339,7 @@ When Bluetooth headphones connect/disconnect or wired audio routing changes, And
 - **Shutdown / Stop / Restart**: `Machine::shutdown`, `Machine::stop`, and `Machine::drop` call `AudioBackend::shutdown()`, which closes every open `AAudioStream` (outside the BKL) and terminates any pending reconnect worker before releasing shared ring mappings.
 - **Background, lock screen, and Privacy Mode**:
   - Active playback continues in the background and while the screen is off.
+  - Capture is a foreground feature in v1. `TerminalService` keeps its `specialUse` foreground-service type; Android only gives the microphone to an app in the background through a foreground service of type `microphone` started while the app is visible, so a recording that continues after the user leaves Appine is expected to receive silence (Android's while-in-use rule) rather than fail.
   - Wake locks continue to follow `Settings.runPolicy` (`SLEEP` / `BUSY` / `ALWAYS`) unchanged; under `BUSY`, active audio decoding/playback registers guest CPU time and keeps the wake lock alive until 30 s after playback stops.
   - Privacy Mode locking (`Privacy.locked`) shields UI, clipboard, notifications, and file access without muting or interrupting guest audio streams.
 
@@ -304,10 +347,10 @@ When Bluetooth headphones connect/disconnect or wired audio routing changes, And
 
 ## Key Invariants and Edge Cases
 
-1. **BKL isolation**: `AudioBackend::open_playback`, `AudioStream::start/stop/pause/close`, and `DRAIN` waits all run **outside** the Big Kernel Lock. Calling AAudio Binder IPC under the BKL would trigger the 2 s BKL watchdog during audio routing changes or audioserver stalls.
-2. **Shared mapping lifetime**: A guest process can `mmap` `/dev/snd/pcmC0D0p`, `fork`, `close` the fd, or call `HW_FREE` while the VMA stays mapped. `SharedRing` owns its backing host allocation behind an `Arc`; `HW_FREE` detaches the stream from the card while existing VMAs stay backed until `munmap` or `Mm::release`.
+1. **BKL isolation**: `AudioBackend::open_playback`, `capture_access`, `open_capture`, `AudioStream::start/stop/pause/close`, and `DRAIN` waits all run **outside** the Big Kernel Lock. Calling AAudio Binder IPC under the BKL would trigger the 2 s BKL watchdog during audio routing changes or audioserver stalls.
+2. **Shared mapping lifetime**: A guest process can `mmap` `/dev/snd/pcmC0D0p` (or `pcmC0D0c`), `fork`, `close` the fd, or call `HW_FREE` while the VMA stays mapped. `SharedRing` owns its backing host allocation behind an `Arc`; `HW_FREE` detaches the stream from the card while existing VMAs stay backed until `munmap` or `Mm::release`.
 3. **16 KiB host page alignment**: On 16 KiB-page Android devices, `SharedRing`'s backing allocation rounds up to the host page size (`hal::page_size()`) so `mmap` satisfies host and guest page-alignment invariants without partial-page exposure.
-4. **Non-blocking and signal interruption**: Blocking `WRITEI_FRAMES` / `write` / `DRAIN` sleeps use Appine's standard interruptible wait loop (`EINTR` / `ERESTARTSYS` handling) and re-check `state` on wakeup so `Ctrl-C` stops `aplay` or `mpv` without delay.
+4. **Non-blocking and signal interruption**: Blocking `WRITEI_FRAMES` / `write` / `READI_FRAMES` / `read` / `DRAIN` sleeps use Appine's standard interruptible wait loop (`EINTR` / `ERESTARTSYS` handling) and re-check `state` on wakeup so `Ctrl-C` stops `aplay` or `mpv` without delay.
 5. **Substream cleanup on process kill**: When a guest process dies (`SIGKILL` or OOM kill), closing its fd table drops `FileKind::AlsaPcm`, stops its AAudio stream, and frees its substream slot without leaking audio threads or hardware sessions.
 
 ---
@@ -318,9 +361,10 @@ When Bluetooth headphones connect/disconnect or wired audio routing changes, And
 
 Implement a deterministic `MockAudioBackend` in `core/kernel` tests that captures rendered PCM samples in memory and steps `hw_ptr` on demand:
 
-- **Device & discovery**: `/dev/snd/{controlC0,pcmC0D0p,timer}`, `/proc/asound/*`, and `/sys/class/sound/*` appear only when an `AudioBackend` is attached; absent in default `Machine::start`.
+- **Device & discovery**: `/dev/snd/{controlC0,pcmC0D0p,pcmC0D0c,timer}`, `/proc/asound/*` (including `pcm0c`), and `/sys/class/sound/*` appear only when an `AudioBackend` is attached; absent in default `Machine::start`.
 - **Control & mixer**: `CARD_INFO`, `PCM_INFO`, `ELEM_LIST`/`INFO`/`READ`/`WRITE`, `TLV_READ` dB bounds, `Playback Channel Map`, `SUBSCRIBE_EVENTS` + `poll`/`read` delivery across two control fds, and Master volume/mute scaling verified directly against captured samples.
 - **PCM RW and MMAP**: `HW_REFINE`/`HW_PARAMS` constraint convergence, `S16_LE`/`S32_LE`/`FLOAT_LE`/`U8`/`S24_LE`/`S24_3LE` sine-wave round-trip fidelity, `MMAP_INTERLEAVED` + `SYNC_PTR` (`ENXIO` on status/control mmap), `POLLOUT` readiness, `DRAIN`, `DROP`, `PAUSE`/`RESUME`, `XRUN` (`EPIPE` recovery), freewheeling (`stop_threshold == boundary`) + `REWIND`/`FORWARD`, and 16 concurrent substreams + 17th `EBUSY`.
+- **Capture** (the mock stream produces microphone frames through `SharedRing::capture_f32` / `capture_i16`): `EACCES` from `capture_access`, 16 capture slots independent of playback, `PCM_INFO` for both streams (`stream` field and counts), `READI_FRAMES` / `read` of all six formats with `hw_ptr` / `avail` / `delay`, auto-start by `start_threshold`, wrong-direction `EINVAL`, `XRUN` on a full ring (`EPIPE`), freewheeling (`stop_threshold == boundary`) + `REWIND` / `FORWARD`, `PAUSE`, `DRAIN` (`DRAINING` then `SETUP`), `DROP`, `MMAP_INTERLEAVED` + `SYNC_PTR` reads, and `POLLIN` through `poll` and `epoll`.
 - **Lifecycle**: `SIGKILL` mid-playback, `fork` with mmapped ring buffer, and `Machine::shutdown` close all mock streams with zero leaks.
 - **Timer**: `/dev/snd/timer` system timer `START`/`STOP`/`poll`/`read` ticks.
 
@@ -335,6 +379,8 @@ Test on physical ARM64 hardware (including Bluetooth/headset route changes and b
 | `amixer`, `alsamixer` | `alsa-utils` | Master volume dB curve, mute toggle, live control event updates, system volume untouched |
 | Concurrent playback (`aplay` + `speaker-test` together) | `alsa-utils` | Multi-substream AudioFlinger mixing without `EBUSY` |
 | `mpv --ao=alsa`, `ffmpeg -f alsa default`, `sox` | `mpv`, `ffmpeg`, `sox` | Real decoders, arbitrary sample rates, seeking (`DROP`/`PREPARE`), `PAUSE`, `DELAY` |
+| `arecord -l`, `arecord -D hw:0,0 -f S16_LE -r 48000 -c 1 -d 5 mic.wav`, `arecord -M` | `alsa-utils` | Capture discovery, `RECORD_AUDIO` (`EACCES` before the grant), RW and `MMAP_INTERLEAVED` reads, close mid-stream (`-d` timeout, `Ctrl-C`) |
+| Guest PulseAudio / PipeWire source | `pulseaudio` / `pipewire` + `wireplumber` | `alsa_input` source on the card, freewheeling capture (`stop_threshold >= boundary`), `REWIND` / `FORWARD` |
 | Guest PulseAudio / PipeWire sink | `pulseaudio` / `pipewire` + `wireplumber` | Daemon ALSA discovery, `stop_threshold >= boundary`, `REWIND`, monotonic timestamps, `/dev/snd/timer`, control events |
 | Route switch & lifecycle | Physical Bluetooth/USB-C headset | Seamless playback across route disconnect/reconnect, background/lockscreen playback, clean stream release on `Exit all` and restart |
 
@@ -342,7 +388,7 @@ Test on physical ARM64 hardware (including Bluetooth/headset route changes and b
 
 ## Out of Scope / Future Work
 
-- **Microphone capture (`/dev/snd/pcmC0D0c`, minor `24`)**: Extends `AudioBackend` with `open_capture`, adds `RECORD_AUDIO` runtime permission and Android 14+ microphone foreground-service handling, and exposes capture mixer controls on `controlC0`.
+- **Microphone follow-ups**: a runtime permission dialog when the guest first opens `pcmC0D0c` with Appine in the foreground; recording in the background (foreground-service type `microphone` on `TerminalService`, started while the app is visible, plus the `FOREGROUND_SERVICE_MICROPHONE` permission); capture mixer controls (`Capture Volume` / `Capture Switch`) and a `Capture Channel Map` on `controlC0`.
 - **Linux CLI (`appine-run`) audio**: Adding an opt-in `--audio` flag backed by host ALSA or PipeWire/PulseAudio.
 - **Terminal bell (`\x07`)**: Stays on existing foreground haptics and background notifications.
 - **MIDI (`/dev/snd/seq`, `/dev/snd/midi*`)**: Not planned in this design.

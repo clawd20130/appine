@@ -1,4 +1,8 @@
-//! Virtual ALSA PCM playback device (`/dev/snd/pcmC0D0p`).
+//! Virtual ALSA PCM devices: playback `/dev/snd/pcmC0D0p` and capture `/dev/snd/pcmC0D0c`.
+//!
+//! Both directions share one substream type with Linux's state machine, `mmap` and `SYNC_PTR`;
+//! they differ in who advances which pointer (the guest writes and the host consumes for playback,
+//! the host produces and the guest reads for capture), in poll events, start and drain rules.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -8,7 +12,9 @@ use std::sync::atomic::Ordering;
 use super::control::fill_pcm_info;
 use super::hw_params::HwParams;
 use super::*;
-use crate::audio::{AudioCard, AudioStream, SharedRing, add_ptr, pcm_state, sub_ptr, tstamp_type};
+use crate::audio::{
+    AudioCard, AudioStream, Direction, SharedRing, add_ptr, pcm_state, sub_ptr, tstamp_type,
+};
 use crate::cell::RefCell;
 use crate::errno::Errno;
 use crate::kernel::{Cx, request_wake_object, wake};
@@ -31,6 +37,7 @@ struct PcmInner {
 
 pub(crate) struct AlsaPcmFile {
     card: Arc<AudioCard>,
+    direction: Direction,
     substream: usize,
     inner: RefCell<PcmInner>,
 }
@@ -47,7 +54,7 @@ impl Drop for AlsaPcmFile {
             }
             inner.stream.take()
         };
-        self.card.release_substream(self.substream);
+        self.card.release_substream(self.direction, self.substream);
         if let Some(stream) = stream {
             // Defer host AudioStream::close until the BKL is released so AAudio Binder IPC never
             // runs under the BKL.
@@ -56,12 +63,22 @@ impl Drop for AlsaPcmFile {
     }
 }
 
-pub(in crate::syscall) fn open_pcm_playback(
-    cx: &Cx<'_>,
+/// Opens a substream of `/dev/snd/pcmC0D0p` or `/dev/snd/pcmC0D0c`.
+///
+/// Capture first asks the host whether the guest may record ([`crate::audio::AudioBackend::
+/// capture_access`], Binder IPC on Android, so off the BKL): `EACCES` without the user's
+/// permission.
+pub(in crate::syscall) fn open_pcm(
+    cx: &mut Cx<'_>,
+    direction: Direction,
     nonblock: bool,
 ) -> Result<Rc<AlsaPcmFile>, Errno> {
     let card = cx.kr().audio.clone().ok_or(Errno::ENXIO)?;
-    let Some(substream) = card.alloc_substream(None, cx.task.tgid) else {
+    if direction == Direction::Capture {
+        let backend = card.backend().clone();
+        cx.unlocked(move || backend.capture_access())?;
+    }
+    let Some(substream) = card.alloc_substream(direction, None, cx.task.tgid) else {
         return Err(if nonblock {
             Errno::EAGAIN
         } else {
@@ -70,6 +87,7 @@ pub(in crate::syscall) fn open_pcm_playback(
     };
     Ok(Rc::new(AlsaPcmFile {
         card,
+        direction,
         substream,
         inner: RefCell::new(PcmInner {
             access: SNDRV_PCM_ACCESS_RW_INTERLEAVED,
@@ -104,13 +122,19 @@ impl AlsaPcmFile {
         }
     }
 
-    pub(crate) fn wake_gen(&self) -> u64 {
+    /// Per-direction arrival generations (`[read, write]`) for `EPOLLET`, nested epoll, and
+    /// `FASYNC`: capture wakes arrive on the read side, playback wakes on the write side.
+    pub(crate) fn arrivals(&self) -> [u64; 2] {
         let inner = self.inner.borrow();
         let ring_gen = inner
             .ring
             .as_ref()
             .map_or(0, |r| r.state().wake_gen.load(Ordering::Acquire));
-        inner.wake_gen.wrapping_add(ring_gen)
+        let generation = inner.wake_gen.wrapping_add(ring_gen);
+        match self.direction {
+            Direction::Playback => [0, generation],
+            Direction::Capture => [generation, 0],
+        }
     }
 
     fn note_guest_change(&self) {
@@ -120,24 +144,36 @@ impl AlsaPcmFile {
         request_wake_object(self.wake_object());
     }
 
-    /// Computes ALSA playback poll readiness without blocking.
+    /// Computes ALSA poll readiness without blocking: `POLLOUT` when a playback substream can take
+    /// `avail_min` frames, `POLLIN` when a capture substream holds `avail_min` frames to read
+    /// (Linux `snd_pcm_poll`).
     pub(crate) fn readiness(&self) -> i16 {
+        let ok = match self.direction {
+            Direction::Playback => POLLOUT | POLLWRNORM,
+            Direction::Capture => POLLIN | POLLRDNORM,
+        };
         let inner = self.inner.borrow();
         let Some(ring) = &inner.ring else {
-            return POLLOUT | POLLWRNORM | POLLERR;
+            return ok | POLLERR;
         };
         let state = ring.state().state.load(Ordering::Acquire);
-        match state {
-            pcm_state::PREPARED | pcm_state::RUNNING => {
-                let avail_min = ring.state().avail_min.load(Ordering::Relaxed).max(1);
-                if ring.playback_avail() >= avail_min {
-                    POLLOUT | POLLWRNORM
+        let enough = || {
+            let avail_min = ring.state().avail_min.load(Ordering::Relaxed).max(1);
+            if ring.avail() >= avail_min { ok } else { 0 }
+        };
+        match (self.direction, state) {
+            (_, pcm_state::PREPARED | pcm_state::RUNNING) => enough(),
+            (Direction::Playback, pcm_state::PAUSED | pcm_state::DRAINING) => 0,
+            (Direction::Capture, pcm_state::PAUSED) => enough(),
+            // A drained capture stream still has frames to read; once empty it reports an error.
+            (Direction::Capture, pcm_state::DRAINING) => {
+                if ring.capture_avail() == 0 {
+                    ok | POLLERR
                 } else {
-                    0
+                    ok
                 }
             }
-            pcm_state::PAUSED | pcm_state::DRAINING => 0,
-            _ => POLLOUT | POLLWRNORM | POLLERR,
+            _ => ok | POLLERR,
         }
     }
 
@@ -166,6 +202,7 @@ impl AlsaPcmFile {
     fn sync_card_slot(&self) {
         let inner = self.inner.borrow();
         self.card.update_substream(
+            self.direction,
             self.substream,
             inner.access,
             inner.ring.clone(),
@@ -181,7 +218,59 @@ impl AlsaPcmFile {
         Ok((ring, inner.stream.clone()))
     }
 
+    /// Validates that this substream matches `expected` direction and has a configured ring,
+    /// returning the ring and its non-zero frame byte size.
+    fn ring_for_direction(&self, expected: Direction) -> Result<(Arc<SharedRing>, usize), Errno> {
+        if self.direction != expected {
+            return Err(Errno::EINVAL);
+        }
+        let ring = self.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
+        let fb = ring.frame_bytes();
+        if fb == 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok((ring, fb))
+    }
+
+    /// Transitions `from` -> `to` via `AudioStream::pause(pause)` off the BKL, rolling back
+    /// `state` if the host backend fails. Returns `Ok(false)` if the stream was not in `from`.
+    fn transition_pause(
+        &self,
+        cx: &mut Cx<'_>,
+        from: u32,
+        to: u32,
+        pause: bool,
+    ) -> Result<bool, Errno> {
+        let (ring, stream) = self.ring_and_stream()?;
+        let st = ring.state();
+        if st
+            .state
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if let Some(s) = stream
+            && let Err(e) = cx.unlocked(|| s.pause(pause))
+        {
+            let _ = st
+                .state
+                .compare_exchange(to, from, Ordering::AcqRel, Ordering::Relaxed);
+            return Err(e);
+        }
+        st.record_trigger_tstamp();
+        st.update_tstamp();
+        self.note_guest_change();
+        Ok(true)
+    }
+
+    /// Starts a prepared playback stream once `start_threshold` frames are buffered. Capture
+    /// starts only on `START` or a large enough read (as on Linux, appl_ptr updates never start
+    /// it).
     fn maybe_auto_start(&self, cx: &mut Cx<'_>, ring: &Arc<SharedRing>) -> Result<(), Errno> {
+        if self.direction == Direction::Capture {
+            return Ok(());
+        }
         let start_threshold = self.inner.borrow().start_threshold;
         if ring.state().state.load(Ordering::Acquire) == pcm_state::PREPARED
             && start_threshold > 0
@@ -210,10 +299,7 @@ impl AlsaPcmFile {
         let stream = match existing_stream {
             Some(s) => s,
             None => {
-                let backend = self.card.backend().clone();
-                let params = *ring.params();
-                let ring_clone = ring.clone();
-                let opened = cx.unlocked(move || backend.open_playback(&params, ring_clone))?;
+                let opened = self.open_host(cx, &ring)?;
                 let mut inner = self.inner.borrow_mut();
                 if inner.ring.as_ref().is_none_or(|r| !Arc::ptr_eq(r, &ring)) {
                     drop(inner);
@@ -241,6 +327,23 @@ impl AlsaPcmFile {
         }
         self.note_guest_change();
         Ok(())
+    }
+
+    /// Opens the host stream for `ring` in this substream's direction, off the BKL.
+    fn open_host(&self, cx: &mut Cx<'_>, ring: &Arc<SharedRing>) -> Result<StreamHandle, Errno> {
+        let backend = self.card.backend().clone();
+        let params = *ring.params();
+        let ring = ring.clone();
+        let direction = self.direction;
+        cx.unlocked(move || match direction {
+            Direction::Playback => backend.open_playback(&params, ring),
+            Direction::Capture => backend.open_capture(&params, ring),
+        })
+    }
+
+    /// Checks the state for `HWSYNC`/`DELAY`/`REWIND`: Linux refuses a draining capture stream.
+    fn check_hwsync_state(&self, state: u32) -> Result<(), Errno> {
+        check_pcm_active_state(state, self.direction == Direction::Playback)
     }
 }
 
@@ -332,13 +435,9 @@ fn pcm_write_frames(
     user_buf: u64,
     frames: u64,
 ) -> Result<u64, Errno> {
-    let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
+    let (ring, fb) = pcm.ring_for_direction(Direction::Playback)?;
     if frames == 0 {
         return Ok(0);
-    }
-    let fb = ring.frame_bytes();
-    if fb == 0 {
-        return Err(Errno::EINVAL);
     }
     let max_chunk_frames = (65_536usize / fb).max(1) as u64;
     let mut scratch = Vec::new();
@@ -367,9 +466,9 @@ pub(in crate::syscall) fn pcm_write_slice(
     nonblock: bool,
     data: &[u8],
 ) -> Result<usize, Errno> {
-    let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
-    let fb = ring.frame_bytes();
-    if fb == 0 || data.len() < fb {
+    // A capture device has no write(2) (Linux: no `write` file operation).
+    let (ring, fb) = pcm.ring_for_direction(Direction::Playback)?;
+    if data.len() < fb {
         return Err(Errno::EINVAL);
     }
     let frames = (data.len() / fb) as u64;
@@ -390,6 +489,152 @@ pub(in crate::syscall) fn pcm_write_slice(
     Ok((written as usize) * fb)
 }
 
+/// Shared capture read loop used by both `SNDRV_PCM_IOCTL_READI_FRAMES` and `read(2)`, following
+/// Linux `__snd_pcm_lib_xfer`: a prepared stream starts when the request covers
+/// `start_threshold`; a draining stream returns what is left and then goes to `SETUP`.
+fn pcm_read_loop(
+    cx: &mut Cx<'_>,
+    pcm: &AlsaPcmFile,
+    nonblock: bool,
+    ring: &Arc<SharedRing>,
+    frames: u64,
+    max_chunk_frames: u64,
+    mut read_chunk: impl FnMut(&mut Cx<'_>, u64, u64, u64) -> Result<(), Errno>,
+) -> Result<u64, Errno> {
+    let buf_frames = ring.buffer_frames() as u64;
+    let boundary = ring.state().boundary.load(Ordering::Relaxed);
+    if ring.state().state.load(Ordering::Acquire) == pcm_state::PREPARED
+        && frames >= pcm.inner.borrow().start_threshold
+    {
+        pcm.ensure_started(cx)?;
+    }
+    let mut read = 0u64;
+
+    while read < frames {
+        let state = ring.state().state.load(Ordering::Acquire);
+        if let Err(e) = check_pcm_active_state(state, true) {
+            return if read > 0 { Ok(read) } else { Err(e) };
+        }
+
+        // Frames captured before a pause stay readable, as on Linux.
+        let avail = ring.capture_avail().min(buf_frames);
+        if avail > 0 {
+            let chunk = (frames - read).min(avail).min(max_chunk_frames);
+            let appl = ring.state().appl_ptr.load(Ordering::Acquire);
+            if let Err(e) = read_chunk(cx, appl, read, chunk) {
+                return if read > 0 { Ok(read) } else { Err(e) };
+            }
+            ring.state()
+                .appl_ptr
+                .store(add_ptr(appl, chunk, boundary), Ordering::Release);
+            read += chunk;
+            continue;
+        }
+
+        if state == pcm_state::DRAINING {
+            let _ = ring.state().state.compare_exchange(
+                pcm_state::DRAINING,
+                pcm_state::SETUP,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            pcm.note_guest_change();
+            return Ok(read);
+        }
+        if nonblock {
+            return if read > 0 {
+                Ok(read)
+            } else {
+                Err(Errno::EAGAIN)
+            };
+        }
+        if cx.interrupted() {
+            return if read > 0 {
+                Ok(read)
+            } else {
+                Err(Errno::ERESTARTSYS)
+            };
+        }
+
+        // Drain wakeup eventfd, then re-check before parking so no callback wakeup is lost. A
+        // prepared stream below start_threshold waits for another thread's START, as on Linux.
+        ring.state().drain_wake();
+        let st_now = ring.state().state.load(Ordering::Acquire);
+        if st_now != pcm_state::PAUSED
+            && st_now != pcm_state::PREPARED
+            && (st_now != pcm_state::RUNNING || ring.capture_avail() > 0)
+        {
+            continue;
+        }
+        let mut pfd = [(ring.state().wake_raw_fd(), POLLIN, 0)];
+        cx.wait_objects(None, &mut pfd, wake::FILE, &[pcm.wake_object()])?;
+    }
+
+    Ok(read)
+}
+
+/// Transfers up to `frames` captured frames from `pcm`'s ring into guest memory `user_buf`.
+fn pcm_read_frames(
+    cx: &mut Cx<'_>,
+    pcm: &AlsaPcmFile,
+    nonblock: bool,
+    user_buf: u64,
+    frames: u64,
+) -> Result<u64, Errno> {
+    let (ring, fb) = pcm.ring_for_direction(Direction::Capture)?;
+    if frames == 0 {
+        return Ok(0);
+    }
+    let max_chunk_frames = (65_536usize / fb).max(1) as u64;
+    let mut scratch = Vec::new();
+    pcm_read_loop(
+        cx,
+        pcm,
+        nonblock,
+        &ring,
+        frames,
+        max_chunk_frames,
+        |cx, appl, read, chunk| {
+            let byte_len = (chunk as usize).checked_mul(fb).ok_or(Errno::EINVAL)?;
+            let byte_off = (read as usize).checked_mul(fb).ok_or(Errno::EFAULT)?;
+            let dst_addr = user_buf.checked_add(byte_off as u64).ok_or(Errno::EFAULT)?;
+            scratch.resize(byte_len, 0);
+            ring.read_frames(appl, &mut scratch);
+            cx.write_user(UserSlice::new(dst_addr, byte_len), &scratch)
+        },
+    )
+}
+
+/// `read(2)` on a capture substream: whole frames into `buf`.
+pub(in crate::syscall) fn pcm_read_slice(
+    cx: &mut Cx<'_>,
+    pcm: &AlsaPcmFile,
+    nonblock: bool,
+    buf: &mut [u8],
+) -> Result<usize, Errno> {
+    // A playback device has no read(2) (Linux: no `read` file operation).
+    let (ring, fb) = pcm.ring_for_direction(Direction::Capture)?;
+    if buf.len() < fb {
+        return Err(Errno::EINVAL);
+    }
+    let frames = (buf.len() / fb) as u64;
+    let read = pcm_read_loop(
+        cx,
+        pcm,
+        nonblock,
+        &ring,
+        frames,
+        frames,
+        |_cx, appl, read, chunk| {
+            let byte_off = (read as usize) * fb;
+            let byte_len = (chunk as usize) * fb;
+            ring.read_frames(appl, &mut buf[byte_off..byte_off + byte_len]);
+            Ok(())
+        },
+    )?;
+    Ok((read as usize) * fb)
+}
+
 fn encode_pcm_status(pcm: &AlsaPcmFile) -> [u8; 152] {
     let mut out = [0u8; 152];
     let inner = pcm.inner.borrow();
@@ -405,8 +650,8 @@ fn encode_pcm_status(pcm: &AlsaPcmFile) -> [u8; 152] {
     let ts_ns = st.tstamp_nsec.load(Ordering::Acquire);
     let appl = st.appl_ptr.load(Ordering::Acquire);
     let hw = st.hw_ptr.load(Ordering::Acquire);
-    let delay = ring.playback_delay();
-    let avail = ring.playback_avail();
+    let delay = ring.delay();
+    let avail = ring.avail();
     let avail_max = st.avail_max.load(Ordering::Relaxed);
 
     w_u32(&mut out, 0, state);
@@ -446,8 +691,9 @@ pub(in crate::syscall) fn pcm_ioctl(
             let mut info = [0u8; 288];
             fill_pcm_info(
                 &mut info,
+                pcm.direction,
                 pcm.substream as u32,
-                pcm.card.available_substreams(),
+                pcm.card.available_substreams(pcm.direction),
             );
             put(cx, arg, info)?;
             Ok(0)
@@ -488,7 +734,7 @@ pub(in crate::syscall) fn pcm_ioctl(
             cx.read_user(UserSlice::new(arg, raw.len()), &mut raw)?;
             let orig = HwParams::from_bytes(&raw);
             let mut hp = HwParams::from_bytes(&raw);
-            let (access, params) = hp.choose()?;
+            let (access, params) = hp.choose(pcm.direction)?;
             hp.write_to(&mut raw, &orig);
 
             let prev_stream = {
@@ -605,11 +851,7 @@ pub(in crate::syscall) fn pcm_ioctl(
             // Lazily open the host stream if none is open yet (or after a disconnect).
             let need_open = prev_stream.is_none();
             if need_open {
-                let backend = pcm.card.backend().clone();
-                let params = *ring.params();
-                let ring_clone = ring.clone();
-                let opened = cx.unlocked(move || backend.open_playback(&params, ring_clone));
-                match opened {
+                match pcm.open_host(cx, &ring) {
                     Ok(stream) => {
                         let mut inner = pcm.inner.borrow_mut();
                         if inner.ring.as_ref().is_some_and(|r| Arc::ptr_eq(r, &ring)) {
@@ -655,6 +897,34 @@ pub(in crate::syscall) fn pcm_ioctl(
                 cx.unlocked(|| s.stop());
             }
             pcm.note_guest_change();
+            Ok(0)
+        }
+        SNDRV_PCM_IOCTL_DRAIN if pcm.direction == Direction::Capture => {
+            // Linux `snd_pcm_do_drain_init` for capture: stop the stream at once; frames still in
+            // the ring stay readable (DRAINING) until a read empties it, else SETUP. Never waits.
+            let (ring, stream) = pcm.ring_and_stream()?;
+            let st = ring.state();
+            match st.state.load(Ordering::Acquire) {
+                pcm_state::RUNNING | pcm_state::PAUSED => {
+                    let next = if ring.capture_avail() > 0 {
+                        pcm_state::DRAINING
+                    } else {
+                        pcm_state::SETUP
+                    };
+                    st.state.store(next, Ordering::Release);
+                    st.record_trigger_tstamp();
+                    st.update_tstamp();
+                    st.signal_wake();
+                    if let Some(s) = stream {
+                        cx.unlocked(|| s.stop());
+                    }
+                    pcm.note_guest_change();
+                }
+                pcm_state::DISCONNECTED => return Err(Errno::ENODEV),
+                pcm_state::SUSPENDED => return Err(Errno::ESTRPIPE),
+                pcm_state::OPEN => return Err(Errno::EBADFD),
+                _ => {}
+            }
             Ok(0)
         }
         SNDRV_PCM_IOCTL_DRAIN => {
@@ -752,49 +1022,21 @@ pub(in crate::syscall) fn pcm_ioctl(
         SNDRV_PCM_IOCTL_PAUSE => {
             // Linux ALSA passes pause enable (0/1) directly by value in `arg`.
             let enable = arg != 0;
-            let (ring, stream) = pcm.ring_and_stream()?;
-            let st = ring.state().state.load(Ordering::Acquire);
-            if enable {
-                if st != pcm_state::RUNNING {
-                    return Err(Errno::EBADFD);
-                }
-                ring.state()
-                    .state
-                    .store(pcm_state::PAUSED, Ordering::Release);
-                ring.state().record_trigger_tstamp();
-                ring.state().update_tstamp();
-                if let Some(s) = stream {
-                    cx.unlocked(|| s.pause(true))?;
-                }
+            let (from, to) = if enable {
+                (pcm_state::RUNNING, pcm_state::PAUSED)
             } else {
-                if st != pcm_state::PAUSED {
-                    return Err(Errno::EBADFD);
-                }
-                ring.state()
-                    .state
-                    .store(pcm_state::RUNNING, Ordering::Release);
-                ring.state().record_trigger_tstamp();
-                ring.state().update_tstamp();
-                if let Some(s) = stream {
-                    cx.unlocked(|| s.pause(false))?;
-                }
+                (pcm_state::PAUSED, pcm_state::RUNNING)
+            };
+            if !pcm.transition_pause(cx, from, to, enable)? {
+                return Err(Errno::EBADFD);
             }
-            pcm.note_guest_change();
             Ok(0)
         }
         SNDRV_PCM_IOCTL_RESUME => {
-            let (ring, stream) = pcm.ring_and_stream()?;
-            let st = ring.state().state.load(Ordering::Acquire);
-            if st == pcm_state::SUSPENDED || st == pcm_state::PAUSED {
-                ring.state()
-                    .state
-                    .store(pcm_state::RUNNING, Ordering::Release);
-                ring.state().record_trigger_tstamp();
-                ring.state().update_tstamp();
-                if let Some(s) = stream {
-                    cx.unlocked(|| s.pause(false))?;
-                }
-                pcm.note_guest_change();
+            let (ring, _) = pcm.ring_and_stream()?;
+            let cur = ring.state().state.load(Ordering::Acquire);
+            if matches!(cur, pcm_state::SUSPENDED | pcm_state::PAUSED) {
+                let _ = pcm.transition_pause(cx, cur, pcm_state::RUNNING, false)?;
             }
             Ok(0)
         }
@@ -821,14 +1063,14 @@ pub(in crate::syscall) fn pcm_ioctl(
         }
         SNDRV_PCM_IOCTL_HWSYNC => {
             let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
-            check_pcm_active_state(ring.state().state.load(Ordering::Acquire), true)?;
+            pcm.check_hwsync_state(ring.state().state.load(Ordering::Acquire))?;
             ring.state().update_tstamp();
             Ok(0)
         }
         SNDRV_PCM_IOCTL_DELAY => {
             let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
-            check_pcm_active_state(ring.state().state.load(Ordering::Acquire), true)?;
-            let delay = ring.playback_delay();
+            pcm.check_hwsync_state(ring.state().state.load(Ordering::Acquire))?;
+            let delay = ring.delay();
             put(cx, arg, delay.to_le_bytes())?;
             Ok(0)
         }
@@ -901,10 +1143,9 @@ pub(in crate::syscall) fn pcm_ioctl(
             let req = u64::from_le_bytes(get(cx, arg)?);
             let ring = pcm.inner.borrow().ring.clone().ok_or(Errno::EBADFD)?;
             let st = ring.state();
-            check_pcm_active_state(st.state.load(Ordering::Acquire), true)?;
+            pcm.check_hwsync_state(st.state.load(Ordering::Acquire))?;
             let boundary = st.boundary.load(Ordering::Relaxed);
-            let buffered = ring.playback_buffered();
-            let actual = req.min(buffered);
+            let actual = req.min(ring.rewindable());
             let appl = st.appl_ptr.load(Ordering::Acquire);
             st.appl_ptr
                 .store(sub_ptr(appl, actual, boundary), Ordering::Release);
@@ -918,8 +1159,7 @@ pub(in crate::syscall) fn pcm_ioctl(
             let st = ring.state();
             check_pcm_active_state(st.state.load(Ordering::Acquire), false)?;
             let boundary = st.boundary.load(Ordering::Relaxed);
-            let avail = ring.playback_avail();
-            let actual = req.min(avail);
+            let actual = req.min(ring.forwardable());
             let appl = st.appl_ptr.load(Ordering::Acquire);
             st.appl_ptr
                 .store(add_ptr(appl, actual, boundary), Ordering::Release);
@@ -935,7 +1175,14 @@ pub(in crate::syscall) fn pcm_ioctl(
             put(cx, arg, (written as i64).to_le_bytes())?;
             Ok(0)
         }
-        SNDRV_PCM_IOCTL_READI_FRAMES => Err(Errno::EINVAL),
+        SNDRV_PCM_IOCTL_READI_FRAMES => {
+            let xfer: [u8; 24] = get(cx, arg)?;
+            let buf = r_u64(&xfer, 8);
+            let frames = r_u64(&xfer, 16);
+            let read = pcm_read_frames(cx, pcm, nonblock, buf, frames)?;
+            put(cx, arg, (read as i64).to_le_bytes())?;
+            Ok(0)
+        }
         SNDRV_PCM_IOCTL_UNLINK => Ok(0),
         _ => {
             crate::stub::ioctl(cx, cmd, "alsa_pcm");

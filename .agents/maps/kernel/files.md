@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 12 claims independently verified; 7 confirmed, 3 partial + 2 refuted counts/rules patched, 1 open question)
 >
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: `openat` and `openat2` record read-only non-pseudo `FileKind::Regular` opens in `Task::last_ro_regular_fd` for glibc canonical library placement)
+> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: ALSA capture `pcmC0D0c` (116:24) with `Direction`-keyed slot tables, `READI_FRAMES`/`read`, capture poll/drain rules and `AudioBackend::{capture_access, open_capture}`)
 
 ## Responsibilities
 
@@ -17,13 +17,13 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 - `FastInetFd` / `FastTtyFd` (`fd.rs`) — per-thread fast snapshots `< FAST_PIPE_MAX_FD` (1024): `SyncWeak<FastInet>` and writable PTY slave `(SyncWeak<TtyOutput>, watch_bit, born)`.
 - `OpenFile` / `FileRef` / `FileKind` (28 variants: `Host`, `HostOwned`, `Regular`, `Directory`, `Path`, `Pipe`, `Device`, `Render`, `GpuFence`, `AlsaControl`/`Pcm`/`Timer`, `Pty`, `Socket`, `Epoll`, `EventFd`, `TimerFd`, `SignalFd`, `Inotify`, `Pidfd`, `MessageQueue`, `SeccompNotify`, `FsContext`, `Bpf`, `Fuse`, `FuseSnapshot`, `FuseDev`, `Proc`) + `StoreDirEntries`, `ProcEvent`, `Pidfd`/`PidfdState`, `FuseSnapshot`, `StoreOpen`, `CreatedNode`.
 - `Renderer` / `Context` / `Mapping` / `RenderFile` (`gpu.rs`, `syscall/gpu.rs`) — Venus render-node traits and per-open context/GEM table.
-- `AudioBackend` / `AudioStream` / `SharedRing` / `AudioCard` (`audio.rs`) & `AlsaControlFile` / `AlsaPcmFile` / `AlsaTimerFile` / `HwParams` (`syscall/audio/*.rs`) — virtual card 0 (`/dev/snd/{controlC0,pcmC0D0p,timer}`), 16 playback substreams, lock-free atomic `SharedRing` (`gpu::Mapping`).
+- `AudioBackend` / `AudioStream` / `SharedRing` / `AudioCard` (`audio.rs`) & `AlsaControlFile` / `AlsaPcmFile` / `AlsaTimerFile` / `HwParams` (`syscall/audio/*.rs`) — virtual card 0 (`/dev/snd/{controlC0,pcmC0D0p,pcmC0D0c,timer}`), 16 playback + 16 capture substreams in per-`Direction` slot tables, lock-free atomic `SharedRing` (`gpu::Mapping`; host `capture_f32`/`capture_i16` produce capture frames).
 
 ## Public entry points
 
 - Syscalls: `openat` (56), `openat2` (437), `name_to_handle_at` (264), `open_by_handle_at` (265), `close` (57), `close_range` (436), `dup`/`dup3` (23/24), `fcntl` (25), `ioctl` (29), `memfd_create` (279).
 - Internal: `create_exclusive`, `unlink_path`, `close_replaced`, `open_mask`/`device_access`, `open_char_device`, `executing`/`open_for_write`, `FdTable::{with_host_stdio, reserve, fill, unreserve, fast_ttys, fast_inets}`, `OpenFile::sync_fast_flags`.
-- Render & ALSA: `gpu::{open, ioctl}`, `RenderFile::mapping`, `audio::{open_control, control_*, open_pcm_playback, pcm_*, open_timer, timer_*}`, `AlsaPcmFile::mapping`.
+- Render & ALSA: `gpu::{open, ioctl}`, `RenderFile::mapping`, `audio::{open_control, control_*, open_pcm, pcm_*, open_timer, timer_*}`, `AlsaPcmFile::mapping`.
 
 ## Data flow / lifecycle
 
@@ -37,7 +37,7 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 
 - `openat2` rejects `O_CREAT|O_DIRECTORY` (`openat` skips `validate_create_flags` when `O_PATH` is set; `openat2` `>= 24` B zero-tail `open_how`, `RESOLVE_CACHED` rejects `O_CREAT|O_TRUNC|O_TMPFILE` -> `EAGAIN`). Both `openat` and `openat2` record read-only (`readable && !writable`) non-pseudo `FileKind::Regular` opens in `Task::last_ro_regular_fd` after `install_fd`. `open_path_with` uses single-walk `O_CREAT` fast path, checks `may_create_in_sticky` on existing targets, and defers `display_path` until success. `open_create_target` creates in mqueue/FUSE/store/overlay (`MAX_SYMLINKS = 40`). `open_tmpfile` supports store/tmpfs (`EOPNOTSUPP` on overlay/FUSE/pseudo post-perms). `memfd_create` enforces `PidNs::memfd_noexec_scope()`, `<= 249` B name (excl. NUL), `Store::create_memfd` (ephemeral inode, `Kernel::seals` cleaned on `evict_unlinked_tmpfs_for_released` / thread-exit/execve `evict_unlinked_tmpfs`).
 - `reopen` (`OpenFd`) / `reopen_exe` (`OpenExe`) reopen `MessageQueue`, `Regular` (`clone_or_reopen`), `Pipe`, `FuseSnapshot`, `Host`, `HostOwned` (`dup_owned`); `OpenFd` memfd reopens clear `pseudo = false`. `open_store_with` checks `ELOOP`/`EISDIR`/`EROFS`/`NODEV`/`open_permission`/`bpf::check_device`/`O_NOATIME`/`O_DIRECT`/`ETXTBSY`/`break_leases`/CoW and dispatches `S_IFCHR` to `open_char_device`. `name_to_handle_at`/`open_by_handle_at` use 8 B store handles (unique 64-bit mount ID optional; init `CAP_DAC_READ_SEARCH`).
-- `open_char_device` routes `5:0..2` (`ctty`/`ptmx`), `136:*` (`pts`), `226:128` (`Render`), `116:0/16/33` (`Alsa*`), `10:229` (`FuseDev`), `1:*` & `10:237` (`Device::from_rdev`). `RenderFile` runs Venus `open`/`create`/`submit` off-BKL via `cx.unlocked` and installs CLOEXEC `GpuFence` fds. `AlsaPcmFile` enforces `MAX_PLAYBACK_SUBSTREAMS = 16`, `HwParams` refine/solve (6 formats, 1–2 ch, 8–192 kHz, 2–16 periods), mmap offset 0, off-BKL `AudioBackend` ops, and `mm::defer_audio_close` on `Drop`. `executing` scans `mm.exe`; `open_for_write` checks FUSE writable opens + non-pseudo writable files.
+- `open_char_device` routes `5:0..2` (`ctty`/`ptmx`), `136:*` (`pts`), `226:128` (`Render`), `116:0/16/24/33` (`Alsa*`), `10:229` (`FuseDev`), `1:*` & `10:237` (`Device::from_rdev`). `RenderFile` runs Venus `open`/`create`/`submit` off-BKL via `cx.unlocked` and installs CLOEXEC `GpuFence` fds. `AlsaPcmFile` (playback or capture by `Direction`) enforces `MAX_PLAYBACK_SUBSTREAMS = MAX_CAPTURE_SUBSTREAMS = 16`, asks `AudioBackend::capture_access` off-BKL before taking a capture slot (`EACCES` on Android without `RECORD_AUDIO`), serves capture through `READI_FRAMES`/`read(2)` (wrong direction `EINVAL`), `HwParams` refine/solve (6 formats, 1–2 ch, 8–192 kHz, 2–16 periods), mmap offset 0, off-BKL `AudioBackend` ops, and `mm::defer_audio_close` on `Drop`. `executing` scans `mm.exe`; `open_for_write` checks FUSE writable opens + non-pseudo writable files.
 
 ## Dependencies (inbound / outbound)
 
@@ -57,5 +57,8 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 - `RenderFile` and `AlsaPcmFile` run all host backend calls off-BKL (`cx.unlocked` / `defer_audio_close`); `SharedRing` uses atomic byte ops for shared guest/RT access. `Kernel::seals` clears only when `evict_unlinked_tmpfs_for_released` (or thread-exit/execve `evict_unlinked_tmpfs`) reclaims closed unmapped memfd inodes.
 
 ## Open questions
+
+- Should `controlC0` expose capture controls (`Capture Volume` / `Capture Switch`, `Capture Channel Map`)? Capture currently has none; PulseAudio and PipeWire fall back to software volume (deferred with the first capture patch).
+- Playback `readiness()` reports `0` in `PAUSED`, while Linux `snd_pcm_poll` reports `POLLOUT` when `avail >= avail_min` in `PAUSED` (capture follows Linux). Left unchanged.
 
 - Should `O_TMPFILE` be supported on overlayfs and FUSE directories (`EOPNOTSUPP` after permission checks)?

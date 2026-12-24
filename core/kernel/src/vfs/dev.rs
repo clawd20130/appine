@@ -73,6 +73,8 @@ pub const ALSA_MAJOR: u32 = 116;
 pub const ALSA_CONTROL_RDEV: u64 = rdev(ALSA_MAJOR, 0);
 /// `/dev/snd/pcmC0D0p` (card 0 device 0 playback PCM).
 pub const ALSA_PCM_PLAYBACK_RDEV: u64 = rdev(ALSA_MAJOR, 16);
+/// `/dev/snd/pcmC0D0c` (card 0 device 0 capture PCM).
+pub const ALSA_PCM_CAPTURE_RDEV: u64 = rdev(ALSA_MAJOR, 24);
 /// `/dev/snd/timer` (ALSA global system timer).
 pub const ALSA_TIMER_RDEV: u64 = rdev(ALSA_MAJOR, 33);
 
@@ -217,6 +219,7 @@ pub(crate) fn populate_audio(store: &Store, dev: Ino) -> Result<(), Errno> {
         for (name, node) in [
             (&b"controlC0"[..], ALSA_CONTROL_RDEV),
             (&b"pcmC0D0p"[..], ALSA_PCM_PLAYBACK_RDEV),
+            (&b"pcmC0D0c"[..], ALSA_PCM_CAPTURE_RDEV),
             (&b"timer"[..], ALSA_TIMER_RDEV),
         ] {
             s.mknod(snd, name, mode::S_IFCHR | 0o666, node, 0, 0)?;

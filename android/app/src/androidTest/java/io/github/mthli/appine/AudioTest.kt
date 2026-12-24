@@ -105,9 +105,11 @@ class AudioTest {
                     set -eu
                     test -c /dev/snd/controlC0
                     test -c /dev/snd/pcmC0D0p
+                    test -c /dev/snd/pcmC0D0c
                     test -c /dev/snd/timer
                     test "$(stat -c '%a %u:%g' /dev/snd/controlC0)" = "666 0:0"
                     test "$(stat -c '%a %u:%g' /dev/snd/pcmC0D0p)" = "666 0:0"
+                    test "$(stat -c '%a %u:%g' /dev/snd/pcmC0D0c)" = "666 0:0"
                     test "$(stat -c '%a %u:%g' /dev/snd/timer)" = "666 0:0"
                     cat /proc/asound/version
                     cat /proc/asound/cards
@@ -117,13 +119,17 @@ class AudioTest {
                     test "$(readlink /proc/asound/Appine)" = "card0"
                     test "$(cat /proc/asound/card0/id)" = "Appine"
                     cat /proc/asound/card0/pcm0p/info
+                    cat /proc/asound/card0/pcm0c/info
                     test "$(cat /proc/asound/card0/pcm0p/sub0/status)" = "closed"
+                    test "$(cat /proc/asound/card0/pcm0c/sub0/status)" = "closed"
                     test "$(cat /sys/class/sound/card0/id)" = "Appine"
                     test "$(cat /sys/class/sound/controlC0/dev)" = "116:0"
                     test "$(cat /sys/class/sound/pcmC0D0p/dev)" = "116:16"
+                    test "$(cat /sys/class/sound/pcmC0D0c/dev)" = "116:24"
                     test "$(cat /sys/class/sound/timer/dev)" = "116:33"
                     test -L /sys/dev/char/116:0
                     test -L /sys/dev/char/116:16
+                    test -L /sys/dev/char/116:24
                     test -L /sys/dev/char/116:33
                     """.trimIndent(),
                     user = "nobody",
@@ -132,9 +138,32 @@ class AudioTest {
                     out,
                     "k6.12.0",
                     "Appine Virtual Audio",
-                    "00-00: Appine PCM : Appine PCM : playback 16",
+                    "24: [ 0- 0]: digital audio capture",
+                    "00-00: Appine PCM : Appine PCM : playback 16 : capture 16",
+                    "stream: CAPTURE",
                     "subdevices_avail: 16",
                 )
+                val captureOpenScript = if (MicrophonePermission.granted(context)) {
+                    """
+                    set -eu
+                    exec 3</dev/snd/pcmC0D0c
+                    exec 3<&-
+                    """.trimIndent()
+                } else {
+                    """
+                    set -eu
+                    if err=$(sh -c 'exec 3</dev/snd/pcmC0D0c' 2>&1); then
+                        echo "expected EACCES opening /dev/snd/pcmC0D0c" >&2
+                        exit 1
+                    fi
+                    case "${'$'}err" in
+                        *[Pp]ermission\ denied*) ;;
+                        *) echo "unexpected error: ${'$'}err" >&2; exit 1 ;;
+                    esac
+                    grep -q 'subdevices_avail: 16' /proc/asound/card0/pcm0c/info
+                    """.trimIndent()
+                }
+                run(machine, captureOpenScript, user = "nobody")
                 assertNull("Unexpected BKL stall", Native.bklStall(machine))
             } finally {
                 if (machine != 0L) Native.stop(machine)
@@ -172,6 +201,7 @@ class AudioTest {
                     id
                     aplay -l
                     aplay -L
+                    arecord -l
                     amixer scontrols
                     amixer sget Master
                     amixer sset Master 50%

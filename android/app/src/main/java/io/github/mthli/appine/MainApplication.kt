@@ -8,6 +8,7 @@ class MainApplication : Application() {
         super.onCreate()
         if (getProcessName() == "$packageName:venus") return
         GpuService.app = this
+        MicrophonePermission.install(this)
         Privacy.install(this)
         Diagnostics.install(this)
     }

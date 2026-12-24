@@ -10,12 +10,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use appine_kernel::audio::{AudioBackend, AudioStream, RenderStatus, SharedRing, StreamParams};
+use appine_kernel::audio::{
+    AudioBackend, AudioStream, Direction, RenderStatus, SharedRing, StreamParams,
+};
 use appine_kernel::errno::Errno;
 use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
 
@@ -107,6 +109,7 @@ fn pacer_loop(
 
         let mut last = Instant::now();
         let mut frac_frames = 0.0f64;
+        let mut phase_frame: u64 = 0;
 
         loop {
             let guard = lock_unpoisoned(lock);
@@ -130,7 +133,22 @@ fn pacer_loop(
             }
             let frames = raw_frames.min(max_tick_frames);
             let sample_count = frames * channels;
-            let status = ring.render_playback_f32(&mut render_buf[..sample_count], 0);
+            let status = match params.direction {
+                Direction::Playback => ring.render_playback_f32(&mut render_buf[..sample_count], 0),
+                Direction::Capture => {
+                    let rate = params.rate.max(1) as f64;
+                    for i in 0..frames {
+                        let angle =
+                            2.0 * std::f64::consts::PI * 440.0 * (phase_frame + i as u64) as f64
+                                / rate;
+                        let s = (0.5 * angle.sin()) as f32;
+                        let base = i * channels;
+                        render_buf[base..base + channels].fill(s);
+                    }
+                    phase_frame = phase_frame.wrapping_add(frames as u64);
+                    ring.capture_f32(&render_buf[..sample_count], 0)
+                }
+            };
 
             let mut peak = 0.0f32;
             let mut nonzero = 0u64;
@@ -225,6 +243,7 @@ struct PacedNullAudioBackend {
     stats: Mutex<Vec<Arc<Mutex<StreamStats>>>>,
     opened: AtomicUsize,
     closed: Arc<AtomicUsize>,
+    capture_denied: AtomicI32,
 }
 
 impl PacedNullAudioBackend {
@@ -234,7 +253,35 @@ impl PacedNullAudioBackend {
             stats: Mutex::new(Vec::new()),
             opened: AtomicUsize::new(0),
             closed: Arc::new(AtomicUsize::new(0)),
+            capture_denied: AtomicI32::new(0),
         })
+    }
+
+    fn deny_capture(&self, errno: Errno) {
+        self.capture_denied.store(errno.0, Ordering::Release);
+    }
+
+    fn open_paced(
+        &self,
+        params: &StreamParams,
+        ring: Arc<SharedRing>,
+    ) -> Result<Arc<dyn AudioStream>, Errno> {
+        let stats_slot = Arc::new(Mutex::new(StreamStats {
+            params: *params,
+            rendered_frames: 0,
+            nonzero_samples: 0,
+            peak_abs: 0.0,
+        }));
+        let stream = PacedNullStream::spawn(
+            *params,
+            ring,
+            Arc::clone(&stats_slot),
+            Arc::clone(&self.closed),
+        )?;
+        self.opened.fetch_add(1, Ordering::AcqRel);
+        lock_unpoisoned(&self.stats).push(stats_slot);
+        lock_unpoisoned(&self.streams).push(Arc::clone(&stream));
+        Ok(stream)
     }
 
     fn opened_count(&self) -> usize {
@@ -259,22 +306,24 @@ impl AudioBackend for PacedNullAudioBackend {
         params: &StreamParams,
         ring: Arc<SharedRing>,
     ) -> Result<Arc<dyn AudioStream>, Errno> {
-        let stats_slot = Arc::new(Mutex::new(StreamStats {
-            params: *params,
-            rendered_frames: 0,
-            nonzero_samples: 0,
-            peak_abs: 0.0,
-        }));
-        let stream = PacedNullStream::spawn(
-            *params,
-            ring,
-            Arc::clone(&stats_slot),
-            Arc::clone(&self.closed),
-        )?;
-        self.opened.fetch_add(1, Ordering::AcqRel);
-        lock_unpoisoned(&self.stats).push(stats_slot);
-        lock_unpoisoned(&self.streams).push(Arc::clone(&stream));
-        Ok(stream)
+        assert_eq!(params.direction, Direction::Playback);
+        self.open_paced(params, ring)
+    }
+
+    fn capture_access(&self) -> Result<(), Errno> {
+        match self.capture_denied.load(Ordering::Acquire) {
+            0 => Ok(()),
+            e => Err(Errno(e)),
+        }
+    }
+
+    fn open_capture(
+        &self,
+        params: &StreamParams,
+        ring: Arc<SharedRing>,
+    ) -> Result<Arc<dyn AudioStream>, Errno> {
+        assert_eq!(params.direction, Direction::Capture);
+        self.open_paced(params, ring)
     }
 
     fn shutdown(&self) {
@@ -553,6 +602,22 @@ fn audio_waveform_gain_and_mute_scaling() {
     }
 }
 
+#[test]
+fn audio_capture_permission_denied() {
+    let Some(bytes) = audio_guest_bytes() else {
+        return;
+    };
+    for tier in TIERS {
+        let backend = PacedNullAudioBackend::new();
+        backend.deny_capture(Errno::EACCES);
+        let (status, text) =
+            run_audio_guest(bytes, "capture_denied", tier, Some(Arc::clone(&backend)));
+        assert_guest_ok(tier, status, &text);
+        assert_eq!(backend.opened_count(), 0, "tier {tier:?}");
+        assert_eq!(backend.closed_count(), 0, "tier {tier:?}");
+    }
+}
+
 // ---- Optional networked Alpine alsa-utils + libasound integration test ----
 
 #[test]
@@ -601,6 +666,7 @@ apk add alsa-utils alsa-lib-dev gcc musl-dev
 
 aplay -l | grep -q "Appine"
 aplay -L | grep -q "default"
+arecord -l | grep -q "Appine"
 amixer scontrols | grep -q "Master"
 amixer sset Master 50%
 amixer sset Master mute
@@ -674,7 +740,22 @@ int main(void) {
     CHECK(snd_pcm_drain(pcm) == 0);
     snd_pcm_close(pcm);
 
-    /* 4. ALSA system timer through libasound */
+    /* 4. PCM RW capture via libasound snd_pcm_readi */
+    CHECK(snd_pcm_open(&pcm, "hw:0,0", SND_PCM_STREAM_CAPTURE, 0) == 0);
+    CHECK(snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
+                             2, 48000, 0, 40000) == 0);
+    short captured[480 * 2];
+    memset(captured, 0, sizeof(captured));
+    CHECK(snd_pcm_readi(pcm, captured, 480) == 480);
+    int cap_nonzero = 0;
+    for (int i = 0; i < 480 * 2; i++) {
+        if (captured[i] != 0) cap_nonzero++;
+    }
+    CHECK(cap_nonzero > 0);
+    CHECK(snd_pcm_drain(pcm) == 0);
+    snd_pcm_close(pcm);
+
+    /* 5. ALSA system timer through libasound */
     snd_timer_t *timer = NULL;
     CHECK(snd_timer_open(&timer, "hw:CLASS=1,SCLASS=0,CARD=0,DEV=0,SUBDEV=0",
                          SND_TIMER_OPEN_NONBLOCK) == 0);

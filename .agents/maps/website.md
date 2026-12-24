@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (three source-research concerns and nine independently checked claims; static checks passed, external release and visual checks remain below)
 >
-> Maintained: 2026-11-18 (targeted verification only since the full mapping; latest change: documented the Settings About policy link and removed the missing-entry debt)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: updated `dist/privacy.html` for `RECORD_AUDIO` and `ACCESS_LOCAL_NETWORK` and cleared the lagging-policy debt)
 
 ## Responsibilities
 

@@ -1135,7 +1135,9 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             None
         };
         let has_gpu = renderer.is_some();
-        let audio = Some(audio::AndroidAudioBackend::new() as Arc<dyn appine_kernel::audio::AudioBackend>);
+        let audio = Some(
+            audio::AndroidAudioBackend::new(&mut env) as Arc<dyn appine_kernel::audio::AudioBackend>,
+        );
         let display_host = if gui != 0 {
             Some(display::AndroidDisplay::new(&env))
         } else {

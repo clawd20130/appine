@@ -50,7 +50,7 @@
     <main>
       <header>
         <h1>Privacy Policy</h1>
-        <p class="meta">Effective <time datetime="2026-11-17">November 17, 2026</time></p>
+        <p class="meta">Effective <time datetime="2026-12-24">December 24, 2026</time></p>
         <p>Matthew Lee ("I", "me", or "the developer") develops Appine, an Android app
           for running a Linux command-line environment on your device. This policy explains
           how Appine handles information, uses Android permissions, and lets you control your data.</p>
@@ -89,6 +89,11 @@
             request, Appine reads the text to show a confirmation and passes it to the program
             only if you allow it. Copy operations and terminal programs can also place text
             on the system clipboard while Appine permits clipboard access.</li>
+          <li><strong>Audio and microphone.</strong> Appine provides a virtual audio device for
+            Linux programs. Playback runs locally through Android audio output. If you allow the
+            microphone permission in Android settings, a foreground Linux program can read live
+            audio input from your device's microphone; Appine does not record or store audio on
+            its own, and what happens to captured audio depends on the program you run.</li>
           <li><strong>Network configuration.</strong> Appine reads network status and routing
             information to support networking for the Linux environment.</li>
         </ul>
@@ -149,6 +154,18 @@
             programs' network connections, system-image downloads, mirror speed checks,
             and network configuration. Android grants these without a runtime dialog.
             Without connectivity, network-dependent operations will not work.</li>
+          <li><strong>Local network access</strong> (<code>ACCESS_LOCAL_NETWORK</code>): allow
+            Linux programs to connect to devices and services on your local network (such as
+            SSH hosts, file shares, or a LAN package mirror) on Android 17 and later. Appine
+            requests this permission only when you choose to enable it, and you can decline or
+            revoke it in Android settings; internet connections and local terminal use continue
+            without it.</li>
+          <li><strong>Microphone</strong> (<code>RECORD_AUDIO</code>): allow Linux programs to
+            capture audio from the device microphone through the virtual audio device
+            (<code>/dev/snd/pcmC0D0c</code>) while Appine is in the foreground. Appine does not
+            prompt for this permission automatically; microphone access stays denied until you
+            allow it in Android settings, and you can revoke it there at any time. Audio playback
+            and all other features work without it.</li>
           <li><strong>Foreground service</strong>
             (<code>FOREGROUND_SERVICE</code>, <code>FOREGROUND_SERVICE_SPECIAL_USE</code>):
             keep user-started terminal sessions and Linux programs running while you use
@@ -175,7 +192,7 @@
         </ul>
         <p>Appine uses Android's file picker for imports and exports rather than requesting
           broad access to shared storage. It does not request Android permissions for your
-          contacts, location, camera, microphone, SMS, or call logs.</p>
+          contacts, location, camera, SMS, or call logs.</p>
         <p><strong>Allow other apps to access files</strong> is an Appine setting, off by default. Enabling
           it exposes the Linux environment through Android's system file picker. Other apps
           can access files or folders you grant them; access outside the Linux home directory
@@ -234,10 +251,10 @@
 
       <section aria-labelledby="choices">
         <h2 id="choices">8. Your choices and requests</h2>
-        <p>You can manage notifications and battery access in Android settings, change
-          Appine's file access and Privacy mode settings, choose which files to import or
-          share, and stop programs that use the network. You do not have to send diagnostics
-          or contact support to use Appine.</p>
+        <p>You can manage notifications, local network access, microphone access, and battery
+          access in Android settings, change Appine's file access and Privacy mode settings,
+          choose which files to import or share, and stop programs that use the network. You do
+          not have to send diagnostics or contact support to use Appine.</p>
         <p>For personal information you have sent to me, you can request access, correction,
           or deletion by email. I may ask for the minimum information needed to verify that
           the request concerns your correspondence. There is no online Appine account to
