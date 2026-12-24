@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 12 claims independently verified; 7 confirmed, 3 partial + 2 refuted counts/rules patched, 1 open question)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: separate DmaBuf write/read fences, dma_buf_poll readiness, fd reservation and EFAULT-safe PRIME import, and RenderFile/DmaBuf boundary fixes)
+> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: render-node ioctl lookup by type and number with caller `_IOC_SIZE`/direction via `COMMANDS`/`Arg`, alongside dma-buf PRIME/sync-file support)
 
 ## Responsibilities
 
@@ -62,6 +62,7 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 - `open_path_with` must perform no irreversible mutation before a fallible VFS walk that may return `FUSE_RETRY`.
 - `OpenFile` pins overlay `Hold`s and lower/retired `File`s until `Drop`; `FdTable::pipe_epoch` bumps on every fast-fd install/replace/close; `sync_fast_flags` tracks `O_NONBLOCK`/`O_ASYNC`.
 - `StoreOpen::Reopened` re-checks full open permissions; `/proc/<pid>/fd` memfd reopens clear `pseudo = false`.
+- `gpu::ioctl` finds a command by type and number in `COMMANDS` and copies its argument by the caller's `_IOC_SIZE` and direction, as `drm_ioctl` does (`Arg`: zero past a shorter struct, bytes past a longer one untouched). Handlers read and write their struct only through `Arg::{get, put}`, not `get`/`put` at its address, and a new command must be listed in `COMMANDS`.
 - `RenderFile` and `AlsaPcmFile` run all host backend calls off-BKL (`cx.unlocked` / `defer_audio_close`); `SharedRing` uses atomic byte ops for shared guest/RT access. `Kernel::seals` clears only when `evict_unlinked_tmpfs_for_released` (or thread-exit/execve `evict_unlinked_tmpfs`) reclaims closed unmapped memfd inodes.
 
 ## Open questions

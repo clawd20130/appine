@@ -33,6 +33,8 @@ const VIRTGPU_CONTEXT_INIT: u32 = 0xc010644b;
 const VIRTGPU_RESOURCE_CREATE_BLOB: u32 = 0xc030644a;
 const VIRTGPU_MAP: u32 = 0xc0106441;
 const VIRTGPU_RESOURCE_INFO: u32 = 0xc0106445;
+/// DRM_IOCTL_VIRTGPU_WAIT, which the render node does not implement.
+const VIRTGPU_WAIT: u32 = 0xc0086448;
 const VIRTGPU_EXECBUFFER: u32 = 0xc0406442;
 const DMA_BUF_IOCTL_SYNC: u32 = 0x40086200;
 const DMA_BUF_SET_NAME_B: u32 = 0x40086201;
@@ -56,11 +58,22 @@ const EPOLL_CTL_ADD: u32 = 1;
 const EPOLL_CTL_MOD: u32 = 3;
 const EPOLLET: u32 = 1 << 31;
 
+/// What the fake host was asked to do, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum Call {
+    /// Resource id, blob id, size.
+    Create(u32, u64, u64),
+    /// Ring, command, whether a fence was asked for, number of buffers.
+    Submit(u32, Vec<u8>, bool, usize),
+}
+
 /// What the fake host was asked to do, and what it still holds.
 #[derive(Default)]
 struct Log {
     /// The flags of each create.
     created: Mutex<Vec<u32>>,
+    /// Create and submit calls in the order they reached the host.
+    calls: Mutex<Vec<Call>>,
     imports: AtomicUsize,
     live_resources: AtomicUsize,
     live_buffers: AtomicUsize,
@@ -181,8 +194,13 @@ impl FakeContext {
 }
 
 impl Context for FakeContext {
-    fn create(&self, id: u32, _blob: u64, size: u64, flags: u32) -> Result<Blob, Errno> {
+    fn create(&self, id: u32, blob: u64, size: u64, flags: u32) -> Result<Blob, Errno> {
         self.log.created.lock().unwrap().push(flags);
+        self.log
+            .calls
+            .lock()
+            .unwrap()
+            .push(Call::Create(id, blob, size));
         let map_len = (size as usize).max(self.log.min_mapping_size.load(Ordering::SeqCst));
         let memory = (flags & BLOB_MAPPABLE != 0).then(|| Memory::new(map_len));
         let share = flags & BLOB_SHAREABLE != 0 && !self.log.no_share.load(Ordering::SeqCst);
@@ -210,11 +228,17 @@ impl Context for FakeContext {
 
     fn submit(
         &self,
-        _ring: u32,
-        _command: &[u8],
+        ring: u32,
+        command: &[u8],
         fence: bool,
         buffers: Vec<Arc<dyn Resource>>,
     ) -> Result<Option<OwnedFd>, Errno> {
+        self.log.calls.lock().unwrap().push(Call::Submit(
+            ring,
+            command.to_vec(),
+            fence,
+            buffers.len(),
+        ));
         let (read, write) = appine_hal::pipe_nonblock().map_err(Errno)?;
         self.in_flight.lock().unwrap().push((buffers, write));
         Ok(fence.then_some(read))
@@ -1315,5 +1339,155 @@ fn dma_buf_and_render_boundary_checks() {
         assert_eq!(fs::write(cx, rw, io, 16), Err(Errno::EINVAL));
         assert_eq!(fs::read(cx, ro, io, 16), Err(Errno::EINVAL));
         assert_eq!(fs::write(cx, ro, io, 16), Err(Errno::EBADF));
+    });
+}
+
+fn u32_in(bytes: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
+}
+
+/// `cmd` with another `_IOC_SIZE`.
+fn sized(cmd: u32, size: u32) -> u32 {
+    (cmd & !0x3fff_0000) | (size << 16)
+}
+
+/// The 48 bytes of a drm_virtgpu_resource_create_blob for a mappable host-3D blob of one page
+/// with blob id 7.
+fn blob() -> [u8; 48] {
+    let mut req = [0u8; 48];
+    req[..4].copy_from_slice(&2u32.to_le_bytes());
+    req[4..8].copy_from_slice(&BLOB_MAPPABLE.to_le_bytes());
+    req[16..24].copy_from_slice(&PAGE.to_le_bytes());
+    req[40..48].copy_from_slice(&7u64.to_le_bytes());
+    req
+}
+
+/// Mesa 26.2's RESOURCE_CREATE_BLOB has the 56-byte struct of Linux 7.2's uapi, which appended
+/// blob_hints and pad2. The kernel finds the command by its number and reads the 48 bytes it
+/// knows, as a kernel before 7.2 does: the blob and the handles are the same as with the 48-byte
+/// command, and the 8 bytes past them are left as they were.
+#[test]
+fn create_blob_takes_a_larger_struct_like_a_kernel_without_its_new_fields() {
+    let mut out = Vec::new();
+    for size in [48, 56] {
+        with_guest(false, |cx, io, guests| {
+            let render = open_render(cx, io);
+            let mut req = [0xa5; 56];
+            req[..48].copy_from_slice(&blob());
+            write(cx, io, &req);
+            let cmd = sized(VIRTGPU_RESOURCE_CREATE_BLOB, size);
+            assert_eq!(fs::ioctl(cx, render, cmd, io), Ok(0), "{size} bytes");
+            out.push(guest_bytes(cx, io, 56));
+            assert_eq!(
+                *guests.log().calls.lock().unwrap(),
+                [Call::Create(1, 7, PAGE)],
+                "{size} bytes"
+            );
+        });
+    }
+    assert_eq!(out[1], out[0]);
+    assert_eq!((u32_in(&out[1], 8), u32_in(&out[1], 12)), (1, 1));
+    assert_eq!(out[1][48..], [0xa5; 8]);
+}
+
+/// A struct shorter than the kernel's reads as zero past its end, and nothing is written past it
+/// (drm_ioctl copies the caller's size into a zeroed struct and back out): a 40-byte
+/// RESOURCE_CREATE_BLOB, which stops before blob_id, creates blob 0 though the guest memory after
+/// it holds 7, and an EXECBUFFER of the 40-byte layout from before syncobjs does not see the
+/// nonzero bytes after it. Without `_IOC_READ` in the caller's command nothing is copied back.
+#[test]
+fn shorter_structs_read_as_zero_past_their_end() {
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        write(cx, io, &blob());
+        let cmd = sized(VIRTGPU_RESOURCE_CREATE_BLOB, 40);
+        assert_eq!(fs::ioctl(cx, render, cmd, io), Ok(0));
+        let out = guest_bytes(cx, io, 48);
+        assert_eq!((u32_in(&out, 8), u32_in(&out, 12)), (1, 1));
+        assert_eq!(out[40..], 7u64.to_le_bytes());
+
+        // _IOW: the kernel reads the struct but does not copy it back.
+        write(cx, io, &blob());
+        let write_only = VIRTGPU_RESOURCE_CREATE_BLOB & !0x8000_0000;
+        assert_eq!(fs::ioctl(cx, render, write_only, io), Ok(0));
+        assert_eq!(guest_bytes(cx, io, 48), blob());
+
+        let mut req = [0xff; 64];
+        req[..40].fill(0);
+        req[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+        write(cx, io, &req);
+        let cmd = sized(VIRTGPU_EXECBUFFER, 40);
+        assert_eq!(fs::ioctl(cx, render, cmd, io), Ok(0));
+        assert_eq!(guest_bytes(cx, io + 40, 24), [0xff; 24]);
+
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [
+                Call::Create(1, 0, PAGE),
+                Call::Create(2, 7, PAGE),
+                Call::Submit(0, Vec::new(), false, 0),
+            ]
+        );
+    });
+}
+
+/// Only the type and number select a command: another type, or a number the render node does
+/// not implement, is ENOTTY whatever the size, and touches nothing. PRIME ioctls follow the same
+/// size lookup when dma-buf is on and stay ENOTTY regardless of size when it is off.
+#[test]
+fn unknown_types_and_numbers_stay_enotty() {
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+        write(cx, io, &blob());
+        for cmd in [
+            // Type 'e' with RESOURCE_CREATE_BLOB's number, at both sizes.
+            0xc030654a,
+            0xc038654a,
+            VIRTGPU_WAIT,
+            sized(VIRTGPU_WAIT, 48),
+            // No virtio-gpu command has number 0x4c.
+            0xc030644c,
+            // PRIME is disabled when the dma-buf switch is off, at any size.
+            sized(DRM_PRIME_HANDLE_TO_FD, 16),
+            sized(DRM_PRIME_FD_TO_HANDLE, 16),
+        ] {
+            assert_eq!(
+                fs::ioctl(cx, render, cmd, io),
+                Err(Errno::ENOTTY),
+                "{cmd:#x}"
+            );
+        }
+        assert_eq!(guest_bytes(cx, io, 48), blob());
+        assert!(guests.log().calls.lock().unwrap().is_empty());
+    });
+
+    with_guest(true, |cx, io, _guests| {
+        let render = open_render(cx, io);
+        let handle = create(cx, io, render, BLOB_SHAREABLE, PAGE).unwrap();
+        let mut req = [0xa5; 16];
+        req[..4].copy_from_slice(&handle.to_le_bytes());
+        req[4..8].copy_from_slice(&DRM_CLOEXEC.to_le_bytes());
+        req[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        write(cx, io, &req);
+        assert_eq!(
+            fs::ioctl(cx, render, sized(DRM_PRIME_HANDLE_TO_FD, 16), io),
+            Ok(0)
+        );
+        let exported = guest_bytes(cx, io, 16);
+        let dmabuf_fd = u32_in(&exported, 8) as i32;
+        assert!(dmabuf_fd >= 0);
+        assert_eq!(exported[12..], [0xa5; 4]);
+
+        let mut import_req = [0x5a; 16];
+        import_req[..8].fill(0);
+        import_req[8..12].copy_from_slice(&dmabuf_fd.to_le_bytes());
+        write(cx, io, &import_req);
+        assert_eq!(
+            fs::ioctl(cx, render, sized(DRM_PRIME_FD_TO_HANDLE, 16), io),
+            Ok(0)
+        );
+        let imported = guest_bytes(cx, io, 16);
+        assert_eq!(u32_in(&imported, 0), handle);
+        assert_eq!(imported[12..], [0x5a; 4]);
     });
 }

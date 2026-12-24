@@ -28,7 +28,32 @@ const VIRTGPU_RESOURCE_CREATE_BLOB: u32 = 0xc030644a;
 const VIRTGPU_MAP: u32 = 0xc0106441;
 const VIRTGPU_RESOURCE_INFO: u32 = 0xc0106445;
 const VIRTGPU_EXECBUFFER: u32 = 0xc0406442;
-const VIRTGPU_EXECBUFFER_V1: u32 = 0xc0286442;
+
+/// The commands above. As in Linux's `drm_ioctl`, a command is found by its type and number
+/// alone, and its argument is copied by the caller's size ([`Arg`]). uapi structs grow at the
+/// end, so a guest built with newer headers passes a larger struct (Mesa 26.2's
+/// RESOURCE_CREATE_BLOB has the blob_hints and pad2 of Linux 7.2), and an older one a smaller
+/// struct (EXECBUFFER before Linux 6.6's syncobjs).
+const COMMANDS: [u32; 12] = [
+    DRM_VERSION,
+    DRM_GET_CAP,
+    DRM_GEM_CLOSE,
+    DRM_PRIME_HANDLE_TO_FD,
+    DRM_PRIME_FD_TO_HANDLE,
+    VIRTGPU_GETPARAM,
+    VIRTGPU_GET_CAPS,
+    VIRTGPU_CONTEXT_INIT,
+    VIRTGPU_RESOURCE_CREATE_BLOB,
+    VIRTGPU_MAP,
+    VIRTGPU_RESOURCE_INFO,
+    VIRTGPU_EXECBUFFER,
+];
+/// `_IOC_DIR` and `_IOC_SIZE`; the rest of a command is its type and number.
+const IOC_DIR_SIZE_MASK: u32 = 0xc000_0000 | 0x3fff_0000;
+/// `_IOC_WRITE`: the argument is copied in.
+const IOC_IN: u32 = 1 << 30;
+/// `_IOC_READ`: the argument is copied back out.
+const IOC_OUT: u32 = 2 << 30;
 
 /// DRM_CAP_PRIME's DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT.
 const PRIME_IMPORT_EXPORT: u64 = 3;
@@ -143,8 +168,48 @@ fn install_fd(
     Ok(())
 }
 
-fn version(cx: &Cx<'_>, arg: u64) -> SysResult {
-    let mut v: [u8; 64] = get(cx, arg)?;
+/// A command's argument as `drm_ioctl` hands it to the driver: the caller's struct up to the size
+/// in the caller's command, zero past that, and written back only up to that size. Nothing is
+/// copied in, or out, unless both the caller's command and this kernel's have that direction.
+/// The caller's bytes past this kernel's struct are not touched, where `drm_ioctl` copies them in
+/// and back out unchanged (and fails if it cannot).
+struct Arg {
+    addr: u64,
+    copy_in: usize,
+    copy_out: usize,
+}
+
+impl Arg {
+    fn new(addr: u64, request: u32, cmd: u32) -> Self {
+        let size = (request >> 16 & 0x3fff) as usize;
+        let copied = |dir: u32| if request & cmd & dir != 0 { size } else { 0 };
+        Arg {
+            addr,
+            copy_in: copied(IOC_IN),
+            copy_out: copied(IOC_OUT),
+        }
+    }
+
+    fn get<const N: usize>(&self, cx: &Cx<'_>) -> Result<[u8; N], Errno> {
+        let mut b = [0u8; N];
+        let n = N.min(self.copy_in);
+        cx.read_user(UserSlice::new(self.addr, n), &mut b[..n])?;
+        Ok(b)
+    }
+
+    /// Writes `bytes` at `offset` in the struct, cut at the end of the caller's.
+    fn put<const N: usize>(&self, cx: &Cx<'_>, offset: usize, bytes: [u8; N]) -> Result<(), Errno> {
+        let n = N.min(self.copy_out.saturating_sub(offset));
+        if n == 0 {
+            return Ok(());
+        }
+        let addr = self.addr.checked_add(offset as u64).ok_or(Errno::EFAULT)?;
+        cx.write_user(UserSlice::new(addr, n), &bytes[..n])
+    }
+}
+
+fn version(cx: &Cx<'_>, arg: &Arg) -> SysResult {
+    let mut v: [u8; 64] = arg.get(cx)?;
     v[..12].fill(0);
     v[4..8].copy_from_slice(&1u32.to_le_bytes());
     for (i, text) in [(16, &b"virtio_gpu"[..]), (32, b"0"), (48, b"Virtio GPU")] {
@@ -155,15 +220,15 @@ fn version(cx: &Cx<'_>, arg: u64) -> SysResult {
         }
         v[i..i + 8].copy_from_slice(&(text.len() as u64).to_le_bytes());
     }
-    put(cx, arg, v)?;
+    arg.put(cx, 0, v)?;
     Ok(0)
 }
 
-fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
+fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     if file.initializing.get() || file.context.borrow().is_some() {
         return Err(Errno::EBUSY);
     }
-    let req: [u8; 16] = get(cx, arg)?;
+    let req: [u8; 16] = arg.get(cx)?;
     let count = u32_at(&req, 0);
     if count > 3 || u32_at(&req, 4) != 0 {
         return Err(Errno::EINVAL);
@@ -200,8 +265,8 @@ fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     Ok(0)
 }
 
-fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
-    let mut req: [u8; 48] = get(cx, arg)?;
+fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
+    let mut req: [u8; 48] = arg.get(cx)?;
     let flags = u32_at(&req, 4);
     let size = u64_at(&req, 16);
     let blob = u64_at(&req, 40);
@@ -238,7 +303,7 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     };
     req[8..12].copy_from_slice(&id.to_le_bytes());
     req[12..16].copy_from_slice(&id.to_le_bytes());
-    super::copy_result(cx, |cx| put(cx, arg, req))?;
+    super::copy_result(cx, |cx| arg.put(cx, 0, req))?;
     if let Some(d) = &dmabuf {
         file.handles.borrow_mut().insert(d.ino(), id);
     }
@@ -252,9 +317,8 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     Ok(0)
 }
 
-fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: u64, size: usize) -> SysResult {
-    let mut req = [0u8; 64];
-    cx.read_user(UserSlice::new(arg, size), &mut req[..size])?;
+fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
+    let req: [u8; 64] = arg.get(cx)?;
     let flags = u32_at(&req, 0);
     let len = u32_at(&req, 4) as usize;
     let handles = u32_at(&req, 24) as usize;
@@ -289,21 +353,20 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: u64, size: usize) -> SysResul
     let ctx = file.context()?;
     let fence = cx.unlocked(|| ctx.submit(ring, &command, flags & 2 != 0, buffers))?;
     if let Some(fence) = fence {
-        let out_addr = arg.checked_add(28).ok_or(Errno::EFAULT)?;
         install_fd(
             cx,
             FileKind::GpuFence(fence),
             oflags::O_RDONLY,
             true,
-            |cx, fd| put(cx, out_addr, fd.to_le_bytes()),
+            |cx, fd| arg.put(cx, 28, fd.to_le_bytes()),
         )?;
     }
     Ok(0)
 }
 
 /// DRM_IOCTL_PRIME_HANDLE_TO_FD: a new open file description of the handle's dma-buf.
-fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
-    let mut req: [u8; 12] = get(cx, arg)?;
+fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
+    let mut req: [u8; 12] = arg.get(cx)?;
     let flags = u32_at(&req, 4);
     if flags & !(oflags::O_CLOEXEC | oflags::O_RDWR) != 0 {
         return Err(Errno::EINVAL);
@@ -320,7 +383,7 @@ fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
         flags & oflags::O_CLOEXEC != 0,
         |cx, fd| {
             req[8..12].copy_from_slice(&fd.to_le_bytes());
-            put(cx, arg, req)
+            arg.put(cx, 0, req)
         },
     )?;
     Ok(0)
@@ -328,11 +391,11 @@ fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
 
 /// DRM_IOCTL_PRIME_FD_TO_HANDLE: the file's handle for a dma-buf, imported into its context
 /// the first time.
-fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
-    let mut req: [u8; 12] = get(cx, arg)?;
+fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
+    let mut req: [u8; 12] = arg.get(cx)?;
     let write_handle = |cx: &mut Cx<'_>, req: &mut [u8; 12], handle: u32| {
         req[..4].copy_from_slice(&handle.to_le_bytes());
-        super::copy_result(cx, |cx| put(cx, arg, *req))
+        super::copy_result(cx, |cx| arg.put(cx, 0, *req))
     };
     let dmabuf = {
         let f = cx.fds().get(i32_at(&req, 8))?;
@@ -376,22 +439,27 @@ fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: u64) -> SysResult {
     }
 }
 
-pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> SysResult {
+pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, request: u32, arg: u64) -> SysResult {
+    let cmd = COMMANDS
+        .into_iter()
+        .find(|c| c & !IOC_DIR_SIZE_MASK == request & !IOC_DIR_SIZE_MASK)
+        .unwrap_or(request);
+    let arg = Arg::new(arg, request, cmd);
     match cmd {
-        DRM_VERSION => version(cx, arg),
+        DRM_VERSION => version(cx, &arg),
         // DRM_IOCTL_GET_CAP: PRIME only with the dma-buf switch; kernel syncobjs never.
         DRM_GET_CAP => {
-            let req: [u8; 16] = get(cx, arg)?;
+            let req: [u8; 16] = arg.get(cx)?;
             let value = match u64_at(&req, 0) {
                 5 if file.dmabuf => PRIME_IMPORT_EXPORT,
                 5 | 0x13 | 0x14 => 0,
                 _ => return Err(Errno::EINVAL),
             };
-            put(cx, arg + 8, value.to_le_bytes())?;
+            arg.put(cx, 8, value.to_le_bytes())?;
             Ok(0)
         }
         VIRTGPU_GETPARAM => {
-            let req: [u8; 16] = get(cx, arg)?;
+            let req: [u8; 16] = arg.get(cx)?;
             let value: u32 = match u64_at(&req, 0) {
                 1..=4 | 6 => 1,
                 5 | 8 | 9 => 0,
@@ -402,7 +470,7 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> S
             Ok(0)
         }
         VIRTGPU_GET_CAPS => {
-            let req: [u8; 24] = get(cx, arg)?;
+            let req: [u8; 24] = arg.get(cx)?;
             if u32_at(&req, 0) != VENUS || u32_at(&req, 4) != 0 {
                 return Err(Errno::EINVAL);
             }
@@ -411,10 +479,10 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> S
             cx.write_user(UserSlice::new(u64_at(&req, 8), len), &caps[..len])?;
             Ok(0)
         }
-        VIRTGPU_CONTEXT_INIT => init(cx, file, arg),
-        VIRTGPU_RESOURCE_CREATE_BLOB => create(cx, file, arg),
+        VIRTGPU_CONTEXT_INIT => init(cx, file, &arg),
+        VIRTGPU_RESOURCE_CREATE_BLOB => create(cx, file, &arg),
         VIRTGPU_MAP | VIRTGPU_RESOURCE_INFO => {
-            let mut req: [u8; 16] = get(cx, arg)?;
+            let mut req: [u8; 16] = arg.get(cx)?;
             let id = u32_at(&req, if cmd == VIRTGPU_MAP { 8 } else { 0 });
             let (size, mappable) = {
                 let gems = file.gems.borrow();
@@ -431,16 +499,14 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> S
                 req[8..12].copy_from_slice(&(size as u32).to_le_bytes());
                 req[12..].copy_from_slice(&2u32.to_le_bytes());
             }
-            put(cx, arg, req)?;
+            arg.put(cx, 0, req)?;
             Ok(0)
         }
-        VIRTGPU_EXECBUFFER | VIRTGPU_EXECBUFFER_V1 => {
-            submit(cx, file, arg, ((cmd >> 16) & 0xff) as usize)
-        }
+        VIRTGPU_EXECBUFFER => submit(cx, file, &arg),
         // The resource is released once no EXECBUFFER in flight or mmap holds it; a dma-buf
         // keeps the host buffer.
         DRM_GEM_CLOSE => {
-            let req: [u8; 8] = get(cx, arg)?;
+            let req: [u8; 8] = arg.get(cx)?;
             let id = u32_at(&req, 0);
             let gem = file.gems.borrow_mut().remove(&id).ok_or(Errno::ENOENT)?;
             if let Some(d) = &gem.dmabuf {
@@ -448,10 +514,10 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &RenderFile, cmd: u32, arg: u64) -> S
             }
             Ok(0)
         }
-        DRM_PRIME_HANDLE_TO_FD if file.dmabuf => export(cx, file, arg),
-        DRM_PRIME_FD_TO_HANDLE if file.dmabuf => import(cx, file, arg),
+        DRM_PRIME_HANDLE_TO_FD if file.dmabuf => export(cx, file, &arg),
+        DRM_PRIME_FD_TO_HANDLE if file.dmabuf => import(cx, file, &arg),
         _ => {
-            crate::stub::ioctl(cx, cmd, "virtio_gpu");
+            crate::stub::ioctl(cx, request, "virtio_gpu");
             Err(Errno::ENOTTY)
         }
     }
