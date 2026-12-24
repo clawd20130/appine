@@ -82,7 +82,7 @@ const STACK_EXPAND: u64 = 128 << 10;
 const ARG_MAX: u64 = 32 * PAGE_SIZE;
 /// Load base of a position-independent main program: 2/3 of the 47-bit default map window
 /// (`STACK_TOP`).
-const ET_DYN_BASE: u64 = 0x5555_5555_0000;
+pub(crate) const ET_DYN_BASE: u64 = 0x5555_5555_0000;
 /// The maximum length of the interpreter path (`PATH_MAX`).
 const MAX_INTERP_PATH: u64 = 4096;
 /// The end of the user address space (arm64's `TASK_SIZE` with 48-bit addresses).
@@ -565,7 +565,7 @@ impl<'a> Elf<'a> {
         let (_, hi) = self.span();
         if bias
             .checked_add(hi)
-            .is_none_or(|end| end > STACK_TOP - STACK_SIZE)
+            .is_none_or(|end| end > mm.stack_top() - STACK_SIZE)
         {
             return Err(LoadError::Unsupported("segment overlaps the stack"));
         }
@@ -728,6 +728,12 @@ pub fn load_prepared(
     args: &Args<'_>,
 ) -> Result<Image, LoadError> {
     let exe = &prepared.exe;
+    if crate::direct_arena::enabled_for_envp(args.envp)
+        && (exe.e_type == ET_DYN
+            || exe.span().1 <= crate::direct_arena::STACK_TOP_DIRECT - STACK_SIZE)
+    {
+        mm.enable_direct_arena_layout();
+    }
     mm.set_layout(args.stack_limit);
     mm.memops.clear();
     let Some((main, interp_base, interp_range, entry)) = map_programs(mm, prepared, args.execfn)
@@ -814,8 +820,9 @@ fn map_programs(mm: &mut Mm, prepared: &Prepared<'_>, execfn: &[u8]) -> Option<M
     }
     // A position-independent program goes at ET_DYN_BASE, or where it asks when that is above
     let (lo, _) = exe.span();
+    let et_dyn_base = mm.et_dyn_base();
     let bias = match exe.e_type {
-        ET_DYN if lo <= ET_DYN_BASE => ET_DYN_BASE - lo,
+        ET_DYN if lo <= et_dyn_base => et_dyn_base - lo,
         _ => 0,
     };
     let main = exe.map(mm, bias).ok()?;
@@ -917,9 +924,10 @@ fn build_stack(
         return Err(LoadError::ArgumentsTooLong);
     }
 
-    let strings_start = (STACK_TOP - 16 - strings as u64) & !15;
+    let stack_top = mm.stack_top();
+    let strings_start = (stack_top - 16 - strings as u64) & !15;
     let sp = (strings_start - words as u64 * 8) & !15;
-    let used = STACK_TOP - (sp & !(PAGE_SIZE - 1));
+    let used = stack_top - (sp & !(PAGE_SIZE - 1));
     let limit = args.stack_limit & !(PAGE_SIZE - 1);
     let len = (used + STACK_EXPAND).min(limit).max(used);
     mm.map_stack(len, limit.min(STACK_SIZE))

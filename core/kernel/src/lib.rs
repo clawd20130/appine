@@ -14,6 +14,7 @@ mod coredump;
 mod cred;
 mod dbt_cache;
 mod debug;
+mod direct_arena;
 pub mod display;
 pub mod dmabuf;
 pub mod errno;

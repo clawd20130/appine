@@ -844,6 +844,74 @@ pub fn memfd(name: &std::ffi::CStr) -> Result<std::fs::File, i32> {
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+/// Resizes `fd` to `len` bytes and maps it `PROT_READ | PROT_WRITE`, `MAP_SHARED` for Direct Arena
+/// dual-view backing (shared physical pages between `HostRegion::base` and `[H_BASE + gva, ...)`).
+pub fn map_memfd(fd: i32, len: usize) -> Result<NonNull<u8>, i32> {
+    let off = libc::off_t::try_from(len).map_err(|_| libc::ENOMEM)?;
+    if unsafe { libc::ftruncate(fd, off) } != 0 {
+        return Err(last_errno());
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(last_errno());
+    }
+    Ok(NonNull::new(ptr.cast()).expect("mmap returned NULL"))
+}
+
+/// Punches a zeroed hole in `fd` at `[offset, offset + len)` without changing its size.
+pub fn punch_hole(fd: i32, offset: u64, len: u64) -> Result<(), i32> {
+    let off = libc::off_t::try_from(offset).map_err(|_| libc::EINVAL)?;
+    let size = libc::off_t::try_from(len).map_err(|_| libc::EINVAL)?;
+    if unsafe {
+        libc::fallocate(
+            fd,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            off,
+            size,
+        )
+    } != 0
+    {
+        return Err(last_errno());
+    }
+    Ok(())
+}
+
+/// Returns per-4 KiB-page residency in the underlying shmem page cache for a `MAP_SHARED` `memfd`
+/// mapping via `mincore(2)` (sees pages dirtied through either `HostRegion::base` or a Direct
+/// Arena mirror).
+pub fn memfd_resident_pages(ptr: *const u8, len: usize) -> Option<Vec<bool>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let page = page_size();
+    let start = (ptr as usize) & !(page - 1);
+    let end = (ptr as usize).checked_add(len)?.next_multiple_of(page);
+    let host_pages = (end - start) / page;
+    let mut vec = vec![0u8; host_pages];
+    let rc = unsafe { libc::mincore(start as *mut libc::c_void, end - start, vec.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len / 4096);
+    let mut at = ptr as usize;
+    let stop = at + len;
+    while at < stop {
+        let idx = (at - start) / page;
+        out.push((vec[idx] & 1) != 0);
+        at += 4096;
+    }
+    Some(out)
+}
+
 /// The capacity of a host filesystem (statvfs).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsStats {
