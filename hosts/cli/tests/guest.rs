@@ -48,6 +48,32 @@ fn options_without_a_value_refuse_one() {
     }
     assert_eq!(appine_run(&["--tier=7", "/nonexistent"]), Some(2));
     assert_eq!(appine_run(&["--tier=0", "/nonexistent"]), Some(127));
+    // `--native-guest` is only accepted with `--tier 3` (in either order)
+    assert_eq!(
+        appine_run(&["--native-guest=/nonexistent", "/nonexistent"]),
+        Some(2)
+    );
+    assert_eq!(
+        appine_run(&["--tier=1", "--native-guest=/nonexistent", "/nonexistent"]),
+        Some(2)
+    );
+    assert_eq!(
+        appine_run(&["--tier=2", "--native-guest=/nonexistent", "/nonexistent"]),
+        Some(2)
+    );
+    assert_eq!(
+        appine_run(&["--tier=3", "--native-guest=", "/nonexistent"]),
+        Some(2)
+    );
+    // `--tier 3` with an unreadable/missing helper fails with TierUnavailable (126)
+    assert_eq!(
+        appine_run(&["--tier=3", "--native-guest=/nonexistent", "/nonexistent"]),
+        Some(126)
+    );
+    assert_eq!(
+        appine_run(&["--native-guest=/nonexistent", "--tier=3", "/nonexistent"]),
+        Some(126)
+    );
 }
 
 #[test]
@@ -297,6 +323,7 @@ fn host_calls_survive_kernel_bugs() {
     for tier in [Tier::Interpreter, Tier::Dbt] {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: None,
             memory_limit: None,
             low_port_offset: None,
@@ -1126,6 +1153,7 @@ fn sig_ptrace_tty_console_write_after_end() {
     for tier in [Tier::Interpreter, Tier::Dbt] {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: None,
             memory_limit: None,
             low_port_offset: None,

@@ -744,7 +744,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
         Tier::Interpreter => (None, None),
-        Tier::Dbt | Tier::DirectArena => {
+        Tier::Dbt | Tier::DirectArena | Tier::Native => {
             let state = task.state.borrow();
             let mut mm = state.mm.borrow_mut();
             let mut arenas = tier
@@ -771,7 +771,11 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             d.map(|d| (d, s))
         })
     };
-    let space = space_of(&k);
+    let space = if task.native_exec.get() {
+        (None, None)
+    } else {
+        space_of(&k)
+    };
     let mut fast = Fast::new(shared, &task, &task.state.borrow());
     let load = |g: &Generations| {
         (

@@ -70,6 +70,7 @@ pub use direct_arena::is_supported as direct_arena_supported;
 pub use inittab::Power;
 pub use loader::LoadError;
 pub use machine::{HostPoll, Machine, MachineOptions, SHUTDOWN_TIMEOUT, Stdio, run};
+pub use native::is_supported as native_supported;
 pub use portmap::ListenEvent;
 pub use process::{ExitStatus, RunError, RunOptions, RunReport, Signal, Tier};
 pub use terminal::{ConsoleForeground, ConsoleForegroundKey, ConsoleRead, Terminal};

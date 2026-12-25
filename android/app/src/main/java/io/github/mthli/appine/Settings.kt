@@ -62,13 +62,15 @@ internal object Settings {
     internal fun normalizeTier(value: Int, tier2Supported: Boolean): Int = when (value) {
         0 -> 0
         2 -> if (tier2Supported) 2 else 1
+        3 -> 3
         else -> 1
     }
 
     /**
      * The execution tier (see the engine map): 1 is Tier 1 (the default), 2 is experimental
-     * Tier 2 (Direct Arena on 4 KiB-page hosts, normalizing to 1 on other page sizes), and 0 is
-     * the interpreter. Both debug and release builds use the saved choice, effective at the next
+     * Tier 2 (Direct Arena on 4 KiB-page hosts, normalizing to 1 on other page sizes), 3 is
+     * experimental Tier 3 (ARM64 native execution with Tier 1 DBT fallback), and 0 is the
+     * interpreter. Both debug and release builds use the saved choice, effective at the next
      * kernel start.
      */
     fun tier(context: Context): Int = tier(prefs(context), isTier2Supported())

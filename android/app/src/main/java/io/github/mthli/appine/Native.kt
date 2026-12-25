@@ -233,8 +233,9 @@ internal object Native {
     external fun browseWritten(store: String, top: String, path: String)
 
     /**
-     * Starts the kernel; [tier] 0 is the interpreter, 1 is the Tier 1 DBT, and 2 is Tier 2
-     * (Direct Arena DBT on 4 KiB-page hosts, falling back to Tier 1 otherwise); [gpu] probes the
+     * Starts the kernel; [tier] 0 is the interpreter, 1 is the Tier 1 DBT, 2 is Tier 2
+     * (Direct Arena DBT on 4 KiB-page hosts, falling back to Tier 1 otherwise), and 3 is Tier 3
+     * (ARM64 native execution with Tier 1 DBT fallback); [gpu] probes the
      * Venus renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`;
      * [dmabuf] enables experimental dma-buf emulation and presentation when [gpu] is also on.
      */

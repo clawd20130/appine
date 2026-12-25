@@ -464,6 +464,7 @@ fn run_display_guest(
 
     let options = MachineOptions {
         tier,
+        native_guest: None,
         rootfs: Some(store.path().to_path_buf()),
         memory_limit: None,
         low_port_offset: None,

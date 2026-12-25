@@ -725,6 +725,7 @@ struct Loaded {
 }
 
 /// The callback that opens the interpreter file by guest path.
+#[cfg(test)]
 pub type ReadInterp<'a> = dyn FnMut(&[u8]) -> Result<Executable, Errno> + 'a;
 
 /// Loads ELF file `file` into `mm` and builds the initial stack by Linux's conventions.
@@ -745,6 +746,7 @@ pub fn load(
 /// arena.
 ///
 /// When the program has `PT_INTERP`, `read_interp` reads the interpreter file by guest path.
+#[cfg(test)]
 pub fn load_with_arena(
     mm: &mut Mm,
     file: &Executable,

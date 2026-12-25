@@ -1017,7 +1017,13 @@ fn exec(
     let prepared = prepared.map_err(load_error)?;
     let interp_open = interp_overlay.map(|overlay| (opens.take_last(), overlay));
     let exe_open = opens.take_last();
-    let native_reservation = crate::native::reserve_for_exec(&envp, &exe, cx.task);
+    let native_reservation = crate::native::reserve_for_exec(
+        cx.kr().tier,
+        cx.kr().native_guest.as_ref(),
+        &envp,
+        &exe,
+        Some(cx.task),
+    );
     let guest_tgid = cx.tgid();
     let native_ids = {
         let g = cx.t.group.borrow();
@@ -1041,7 +1047,7 @@ fn exec(
     // which has its own lock) are touched
     let direct_arena = cx.kr().tier.uses_direct_arena();
     let built = cx.unlocked(|| {
-        if let Some(reservation) = native_reservation {
+        if let Some((reservation, helper)) = native_reservation {
             match crate::native::spawn_and_load(
                 &prepared,
                 &args,
@@ -1049,6 +1055,7 @@ fn exec(
                 native_ids,
                 fast_svc,
                 reservation,
+                &helper,
             ) {
                 Ok(spawned) => {
                     let mut mm = Mm::new();

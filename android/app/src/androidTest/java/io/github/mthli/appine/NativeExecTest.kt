@@ -63,8 +63,23 @@ class NativeExecTest {
         store.deleteRecursively()
         try {
             Rootfs.prepare(context, Rootfs.Distro.ALPINE, store = store)
-            val machine = Native.start(store.path, 1, false)
+            val machine = Native.start(store.path, 3, false)
             try {
+                // 0. Direct Machine::spawn (no execve wrapper) enters native mode on Tier 3
+                val directConsole = Native.openConsole(machine, 24, 120)
+                val directPid = Native.spawn(
+                    machine,
+                    directConsole,
+                    "/bin/busybox",
+                    arrayOf("busybox", "cat", "/proc/self/maps"),
+                    ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1",
+                )
+                val directMaps = readAll(machine, directConsole)
+                val directStatus = Native.waitFor(machine, directPid)
+                Native.closeConsole(machine, directConsole)
+                assertEquals("direct Machine::spawn failed:\n$directMaps", 0, directStatus)
+                assertTrue("expected native 16 GiB ET_DYN base from Machine::spawn:\n$directMaps", directMaps.contains("400000000-"))
+
                 // 1. Explicit APPINE_NATIVE_EXEC=1 (Fast-SVC enabled by default)
                 val fastMaps = checkedShell(
                     machine,
@@ -140,6 +155,20 @@ class NativeExecTest {
                 assertEquals("awk heap/mmap stress output", "600030000\n", cliOut)
             } finally {
                 Native.stop(machine)
+            }
+
+            // 6. Tier 1 (DBT) must stay in pure DBT even if APPINE_NATIVE_EXEC=1 is set
+            val tier1Machine = Native.start(store.path, 1, false)
+            try {
+                val tier1Forced = checkedShell(
+                    tier1Machine,
+                    "APPINE_NATIVE_EXEC=1 /bin/busybox cat /proc/self/maps",
+                )
+                assertFalse("Tier 1 must not enter native execution:\n$tier1Forced", tier1Forced.contains("400000000-"))
+                val tier1Auto = checkedShell(tier1Machine, "/tmp/tac /proc/self/maps")
+                assertFalse("Tier 1 must keep non-lightweight binary in DBT:\n$tier1Auto", tier1Auto.contains("400000000-"))
+            } finally {
+                Native.stop(tier1Machine)
             }
         } finally {
             store.deleteRecursively()

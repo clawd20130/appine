@@ -267,13 +267,16 @@
     <string name="settings_tier">Execution mode</string>
     <string name="tier_1">Tier 1: translated (default)</string>
     <string name="tier_2">Tier 2: direct arena (experimental, faster)</string>
+    <string name="tier_3">Tier 3: native execution (experimental, fastest)</string>
     <string name="tier_0">Tier 0: interpreted (slower, for troubleshooting)</string>
     <string name="tier_1_summary">Translated · Tier 1</string>
     <string name="tier_2_summary">Direct arena · Tier 2 (experimental)</string>
+    <string name="tier_3_summary">Native execution · Tier 3 (experimental)</string>
     <string name="tier_0_summary">Interpreted · Tier 0 (slower)</string>
     <string name="restart_title">Restart?</string>
     <string name="restart_message">All sessions end and the system restarts with the new execution mode.</string>
     <string name="tier_2_enable_message">All sessions end and the system restarts with experimental Tier 2 enabled. Compatibility varies by device and may cause errors.</string>
+    <string name="tier_3_enable_message">All sessions end and the system restarts with experimental Tier 3 enabled. Compatibility varies by device and may cause errors.</string>
     <string name="restart">Restart</string>
 
     <string name="settings_gpu" translatable="false">Vulkan GPU</string>

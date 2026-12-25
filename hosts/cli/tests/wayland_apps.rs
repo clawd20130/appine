@@ -258,6 +258,7 @@ fn find_alpine_tarball() -> Option<PathBuf> {
 fn machine_options(store: &Path, tier: Tier) -> MachineOptions {
     MachineOptions {
         tier,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: None,
         low_port_offset: None,

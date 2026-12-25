@@ -964,22 +964,27 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         )
 
         internal fun tierOptions(tier2Supported: Boolean): IntArray =
-            if (tier2Supported) intArrayOf(1, 2, 0) else intArrayOf(1, 0)
+            if (tier2Supported) intArrayOf(1, 2, 3, 0) else intArrayOf(1, 3, 0)
 
         internal fun tierLabelRes(tier: Int): Int = when (tier) {
             0 -> R.string.tier_0
             2 -> R.string.tier_2
+            3 -> R.string.tier_3
             else -> R.string.tier_1
         }
 
         internal fun tierSummaryRes(tier: Int): Int = when (tier) {
             0 -> R.string.tier_0_summary
             2 -> R.string.tier_2_summary
+            3 -> R.string.tier_3_summary
             else -> R.string.tier_1_summary
         }
 
-        internal fun tierRestartMessageRes(tier: Int): Int =
-            if (tier == 2) R.string.tier_2_enable_message else R.string.restart_message
+        internal fun tierRestartMessageRes(tier: Int): Int = when (tier) {
+            2 -> R.string.tier_2_enable_message
+            3 -> R.string.tier_3_enable_message
+            else -> R.string.restart_message
+        }
 
         internal fun gpuDmabufEnabled(
             running: Boolean,

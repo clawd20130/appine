@@ -9,18 +9,18 @@
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use appine_engine::{Cpu, CpuState, PAGE_SIZE};
 
 use crate::errno::Errno;
 use crate::kernel::{Cx, Doing, Entry, Shared};
 use crate::loader::{self, Args, LoadError, NativeElfPlan, Prepared};
-use crate::process::Signal;
+use crate::process::{Signal, Tier};
 use crate::signal::{self, SigInfo, code};
 use crate::syscall::{self, Flow};
 use crate::task::Task;
@@ -674,42 +674,49 @@ fn resolve_helper_spec(spec: &str) -> Option<HelperLaunch> {
 }
 
 /// Resolves the launch target for `libappine_native_guest.so`.
-/// Checks `APPINE_NATIVE_HELPER` env var first, then `dladdr` on `libappine.so` (supporting both
-/// uncompressed `<apk>!/lib/<abi>/libappine_native_guest.so` via `/system/bin/linker64` and
-/// extracted filesystem paths).
-pub(crate) fn helper_launch() -> Option<&'static HelperLaunch> {
-    static LAUNCH: OnceLock<Option<HelperLaunch>> = OnceLock::new();
-    LAUNCH
-        .get_or_init(|| {
-            if let Ok(p) = std::env::var("APPINE_NATIVE_HELPER")
-                && let Some(launch) = resolve_helper_spec(&p)
-            {
-                return Some(launch);
-            }
-            // Discover the APK or nativeLibraryDir containing this loaded library.
-            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-            if unsafe { libc::dladdr(helper_path_anchor as *const libc::c_void, &mut info) } != 0
-                && !info.dli_fname.is_null()
-                && let Ok(so_path) = unsafe { CStr::from_ptr(info.dli_fname) }.to_str()
-                && let Some(spec) = sibling_helper_spec(so_path)
-            {
-                return resolve_helper_spec(&spec);
-            }
-            None
-        })
-        .as_ref()
+/// When `override_path` is provided (via `--native-guest` / `MachineOptions::native_guest`),
+/// only that path or `<apk>!/<entry>` spec is validated (no fallback to auto-discovery).
+/// Otherwise discovers the sibling `libappine_native_guest.so` beside the loaded host library
+/// via `dladdr` (supporting both uncompressed `<apk>!/lib/<abi>/libappine_native_guest.so` via
+/// `/system/bin/linker64` and extracted filesystem paths).
+pub(crate) fn resolve_helper_launch(override_path: Option<&Path>) -> Option<HelperLaunch> {
+    if let Some(p) = override_path {
+        return p.to_str().and_then(resolve_helper_spec);
+    }
+    // Discover the APK or nativeLibraryDir containing this loaded library.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(helper_path_anchor as *const libc::c_void, &mut info) } != 0
+        && !info.dli_fname.is_null()
+        && let Ok(so_path) = unsafe { CStr::from_ptr(info.dli_fname) }.to_str()
+        && let Some(spec) = sibling_helper_spec(so_path)
+    {
+        return resolve_helper_spec(&spec);
+    }
+    None
 }
 
-/// Checks whether a given `execve` should launch under the Native Execution Backend and atomically
-/// reserves a slot in the bounded helper pool (returning `None` for seamless DBT fallback).
+/// Whether this host supports Tier 3 (`Tier::Native`) with the auto-discovered helper beside the
+/// host library (for example `libappine_native_guest.so` packaged alongside `libappine.so`).
+pub fn is_supported() -> bool {
+    cfg!(target_arch = "aarch64")
+        && appine_engine::Dbt::is_supported()
+        && resolve_helper_launch(None).is_some()
+}
+
+/// Checks whether a given `execve` or `Machine::spawn` should launch under Tier 3
+/// (`Tier::Native`) and atomically reserves a slot in the bounded helper pool (returning `None`
+/// for seamless Tier 1 DBT fallback).
 pub(crate) fn reserve_for_exec(
+    tier: Tier,
+    helper: Option<&Arc<HelperLaunch>>,
     envp: &[Vec<u8>],
     exe_path: &[u8],
-    task: &Task,
-) -> Option<ProcReservation> {
-    if !cfg!(target_arch = "aarch64") && std::env::var_os("APPINE_NATIVE_HELPER").is_none() {
+    task: Option<&Task>,
+) -> Option<(ProcReservation, Arc<HelperLaunch>)> {
+    if !tier.uses_native() {
         return None;
     }
+    let helper = helper?.clone();
     match mode_for_envp(envp) {
         NativeMode::Disabled => return None,
         NativeMode::Always => {}
@@ -719,10 +726,11 @@ pub(crate) fn reserve_for_exec(
             }
         }
     }
-    if crate::ptrace::traced(task) || task.seccomp_on.load(Ordering::Relaxed) {
+    if let Some(task) = task
+        && (crate::ptrace::traced(task) || task.seccomp_on.load(Ordering::Relaxed))
+    {
         return None;
     }
-    helper_launch()?;
     let cap = max_native_procs(envp);
     let Some(reservation) = ProcReservation::try_acquire(cap) else {
         crate::debug::log(format_args!(
@@ -730,7 +738,7 @@ pub(crate) fn reserve_for_exec(
         ));
         return None;
     };
-    Some(reservation)
+    Some((reservation, helper))
 }
 
 /// Sends `SIGUSR2` to a native helper thread to interrupt user code or host futex/sleep.
@@ -1478,10 +1486,10 @@ pub(crate) fn spawn_and_load(
     initial_ids: [u32; 6],
     fast_svc: bool,
     reservation: ProcReservation,
+    helper: &HelperLaunch,
 ) -> Result<SpawnedNative, LoadError> {
     let host_page = host_page_size();
     let plan: NativeElfPlan = prepared.plan_native_with_page_size(host_page)?;
-    let helper = helper_launch().ok_or(LoadError::Memory(Errno::ENOENT))?;
 
     let shm = ShmMapping::create().map_err(LoadError::Memory)?;
     let mut pair = [-1i32; 2];
@@ -2652,5 +2660,48 @@ mod tests {
                 exe: CString::new(direct_spec).unwrap(),
             })
         );
+
+        // Explicit missing override must return None rather than falling back to dladdr
+        assert_eq!(
+            resolve_helper_launch(Some(Path::new("/nonexistent/appine_native_guest_missing.so"))),
+            None
+        );
+    }
+
+    #[test]
+    fn reserve_for_exec_only_activates_on_tier_3() {
+        let helper = Arc::new(HelperLaunch::Direct {
+            exe: CString::new("/tmp/libappine_native_guest.so").unwrap(),
+        });
+        let force_env = [b"APPINE_NATIVE_EXEC=1".to_vec()];
+        for non_native in [Tier::Interpreter, Tier::Dbt, Tier::DirectArena] {
+            assert!(
+                reserve_for_exec(non_native, Some(&helper), &force_env, b"/usr/bin/python3", None)
+                    .is_none(),
+                "{non_native:?} must never enter native execution"
+            );
+        }
+        assert!(
+            reserve_for_exec(Tier::Native, None, &force_env, b"/usr/bin/python3", None).is_none(),
+            "Tier::Native without resolved helper must stay in DBT"
+        );
+        let reserved = reserve_for_exec(
+            Tier::Native,
+            Some(&helper),
+            &force_env,
+            b"/bin/busybox",
+            None,
+        );
+        assert!(reserved.is_some(), "Tier::Native with APPINE_NATIVE_EXEC=1 should reserve");
+        drop(reserved);
+
+        // Tier::Native in default auto mode still filters lightweight commands to Tier 1 DBT
+        assert!(
+            reserve_for_exec(Tier::Native, Some(&helper), &[], b"/bin/busybox", None).is_none()
+        );
+        let auto_reserved =
+            reserve_for_exec(Tier::Native, Some(&helper), &[], b"/usr/bin/python3", None);
+        assert!(auto_reserved.is_some());
+        drop(auto_reserved);
     }
 }
