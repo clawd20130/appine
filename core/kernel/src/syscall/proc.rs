@@ -1,8 +1,9 @@
 //! Processes and threads (the kernel/process map): clone, exit, wait4, process groups and
 //! sessions; execve (the kernel/exec map) and unshare (the kernel/ns map).
 
-use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use appine_engine::Cpu;
 
@@ -485,7 +486,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     } else {
         cx.t.altstack
     };
-    let vfork_done = (flags & CLONE_VFORK != 0).then(|| Rc::new(Cell::new(false)));
+    let vfork_done = (flags & CLONE_VFORK != 0).then(|| Arc::new(AtomicBool::new(false)));
     let sem_undo = if flags & CLONE_SYSVSEM != 0 {
         cx.t.sem_undo.clone()
     } else {
@@ -682,7 +683,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         // freezing the thread stays counted until it stops on its way out (cgroup_leave_frozen)
         crate::cgroup::enter_frozen(cx);
         let waited = loop {
-            if done.get() || cx.task.killed.get() {
+            if done.load(Ordering::Acquire) || cx.task.killed.get() {
                 break Ok(());
             }
             if let Err(e) = cx.wait_alone(None) {

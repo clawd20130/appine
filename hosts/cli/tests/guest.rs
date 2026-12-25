@@ -442,26 +442,10 @@ fn threads_signals_and_fork() {
 #[test]
 fn thread_churn_keeps_the_host_heap_intact() {
     // 4 processes, each with 4 threads that keep creating and joining short-lived threads for 5
-    // seconds: an exiting thread dropping an Rc weak reference outside the BKL corrupts the host
-    // heap, and Appine exits with SIGABRT (tests/guest/churn.c)
-    let Some(program) = build_c_guest("churn") else {
-        return;
-    };
-    for tier in TIERS {
-        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
-            .args(["--tier", tier])
-            .arg(&program)
-            .arg("5")
-            .output()
-            .expect("failed to run appine-run");
-        assert!(
-            out.status.success() && stdout(&out).ends_with("all ok\n"),
-            "tier {tier}: {:?} {}{}",
-            out.status,
-            stdout(&out),
-            stderr(&out)
-        );
-    }
+    // seconds inside an empty rootfs: an exiting thread dropping any shared Rc (`CURRENT`, `Vfs`,
+    // etc.) outside the BKL corrupts the host heap, and Appine exits with SIGABRT
+    // (tests/guest/churn.c)
+    run_guest_in_empty_rootfs("churn");
 }
 
 #[test]

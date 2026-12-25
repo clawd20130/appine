@@ -6,7 +6,6 @@
 //! (`SECCOMP_RET_TRAP` for `pc < 0x40_0000_0000`), load-time Fast-SVC trampoline rewriting, and
 //! adaptive short-spin-then-futex shared-memory RPC.
 
-use std::cell::Cell;
 use std::ffi::{CStr, CString, OsStr};
 use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -1527,10 +1526,10 @@ pub(crate) fn abort_unstarted_clone_child(
     proc: &NativeProc,
     child_slot: usize,
     child_tid: Tid,
-    vfork_done: Option<Rc<Cell<bool>>>,
+    vfork_done: Option<Arc<AtomicBool>>,
 ) {
     if let Some(done) = vfork_done {
-        done.set(true);
+        done.store(true, Ordering::Release);
     }
     if let Some(child_task) = k.tasks.get(&child_tid) {
         child_task.killed.set(true);
@@ -1569,7 +1568,7 @@ enum PendingAction {
         child_vtid: i32,
         child_tid: Tid,
         child_sync: Arc<TaskSync>,
-        vfork_done: Option<Rc<Cell<bool>>>,
+        vfork_done: Option<Arc<AtomicBool>>,
     },
 }
 
@@ -1592,6 +1591,13 @@ pub(crate) struct NativeThread {
     in_rpc: bool,
     pending_action: Option<PendingAction>,
 }
+
+// `NativeThread` (and `PendingAction`) are dropped outside the BKL in `task::exit` and across
+// off-BKL RPC waits in `run_loop`, so they must never hold a BKL-bound `Rc` or `RefCell`.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<NativeThread>();
+};
 
 impl NativeThread {
     fn new(
@@ -1690,7 +1696,7 @@ impl NativeThread {
         child_vtid: i32,
         child_tid: Tid,
         child_sync: Arc<TaskSync>,
-        vfork_done: Option<Rc<Cell<bool>>>,
+        vfork_done: Option<Arc<AtomicBool>>,
     ) {
         self.pending_action = Some(PendingAction::CloneThread {
             child_slot,
@@ -2702,7 +2708,7 @@ fn handle_pending_clone_thread(
     child_vtid: i32,
     child_tid: Tid,
     child_sync: Arc<TaskSync>,
-    vfork_done: Option<Rc<Cell<bool>>>,
+    vfork_done: Option<Arc<AtomicBool>>,
 ) -> Result<bool, NativeExit> {
     let is_vfork = vfork_done.is_some();
     let slot = proc.shm.slot(slot_idx);
@@ -2785,7 +2791,7 @@ fn handle_pending_clone_thread(
         let mut cx = Cx::new(shared, k, task, &mut state);
         crate::cgroup::enter_frozen(&cx);
         let r = loop {
-            if done.get() || cx.task.killed.get() {
+            if done.load(Ordering::Acquire) || cx.task.killed.get() {
                 break Ok(());
             }
             if let Err(e) = cx.wait_alone(None) {
