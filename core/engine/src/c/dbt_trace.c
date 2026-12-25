@@ -1961,7 +1961,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
             x->nstubs + INSN_MAX_STUBS > MAX_STUBS ||
             x->nfixups + INSN_MAX_FIXUPS > MAX_FIXUPS ||
             x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
-            (d->direct_arena_base && x->nfaults + 4u > MAX_BLOCK_FAULTS);
+            (d->direct_arena_base && x->nfaults + INSN_MAX_FAULTS > MAX_BLOCK_FAULTS);
         if (budget_full) {
             x->trace = NULL;
             x->hoist = NULL;
@@ -2057,9 +2057,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     p->nrelocs = x->nrelocs;
     memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));
     p->nlinks = x->nlinks;
-    if (x->nfaults)
-        memcpy(p->faults, x->faults, x->nfaults * sizeof(x->faults[0]));
-    p->nfaults = x->nfaults;
+    dbt_prep_copy_faults(p, x);
     *loop_off_out = loop_off;
     return true;
 }
@@ -2111,8 +2109,7 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
 
     bool valid = atomic_load_explicit(&d->inval_seq, memory_order_relaxed) == inval_seq &&
                  d->shared == snap_shared &&
-                 (!tb->tag && !d->direct_arena_base ? find_memop(d, tb->head_pc) == APPINE_MEMOP_NONE
-                                                    : true) &&
+                 (!tb->tag ? find_memop(d, tb->head_pc) == APPINE_MEMOP_NONE : true) &&
                  atomic_load_explicit(&d->trace_live, memory_order_relaxed) < TRACE_MAX &&
                  segs_match_mmu(mmu, tb->segs, tb->nsegs, tb->words);
     size_t trace_cold = (size_t)p->nlinks * COLD_STUB_WORDS;
@@ -2252,7 +2249,7 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
     orig_target = live->code;
     if (live->trace || live->fast_loop || c->nwatch != 0 || c->ivau_page != 0 ||
         atomic_load_explicit(&d->trace_live, memory_order_relaxed) >= TRACE_MAX ||
-        (!tag && !d->direct_arena_base && find_memop(d, head_pc) != APPINE_MEMOP_NONE) ||
+        (!tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE) ||
         trace_is_rejected(d, tagged(head_pc, tag))) {
         disarm_tramp_locked(d, tramp, slot, orig_target, true);
         dbt_unlock(d);

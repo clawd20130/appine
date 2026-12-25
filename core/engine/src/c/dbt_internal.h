@@ -86,6 +86,7 @@ _Static_assert((VENEER_MAX_WORDS / VENEER_WORDS) * 3 < VENEER_MAP_SIZE * 2,
 #define INSN_MAX_WORDS 64
 #define INSN_MAX_STUBS 2
 #define INSN_MAX_FIXUPS 4
+#define INSN_MAX_FAULTS 4u
 /* The translation table starts at 2^12 entries, doubles when three quarters full, and has at most
  * 2^20 entries (TABLE_LIMIT = 786,432): the table is spread by hash, so if a short-lived process's
  * few hundred blocks were put in the largest table, every block would touch a new page of memory.
@@ -1614,7 +1615,7 @@ static inline void dbt_fwd_reset(struct xlate *x)
 
 /* Record a faulting native memory instruction at `x->n` for Direct Arena SIGSEGV recovery. */
 static inline void dbt_record_arena_fault(struct xlate *x, uint64_t guest_pc, bool is_write,
-                                          uint16_t borrow_mask, bool force_tier0)
+                                          uint16_t borrow_mask)
 {
     if (!x->d->direct_arena_base)
         return;
@@ -1623,8 +1624,7 @@ static inline void dbt_record_arena_fault(struct xlate *x, uint64_t guest_pc, bo
     x->faults[x->nfaults++] = (struct xlate_fault){
         .word_off = (uint16_t)x->n,
         .borrow_mask = borrow_mask,
-        .flags = (uint8_t)((is_write ? ARENA_FAULT_WRITE : 0u) |
-                           (force_tier0 ? ARENA_FAULT_FORCE_TIER0 : 0u)),
+        .flags = (uint8_t)(is_write ? ARENA_FAULT_WRITE : 0u),
         .guest_pc = guest_pc,
     };
 }
@@ -2946,6 +2946,13 @@ static inline void dbt_prep_ro_reset(struct prep *p)
     p->ro_folded = false;
     p->ro_cross_file = false;
     memset(p->ro_used_mask, 0, sizeof(p->ro_used_mask));
+}
+
+static inline void dbt_prep_copy_faults(struct prep *p, const struct xlate *x)
+{
+    if (x->nfaults)
+        memcpy(p->faults, x->faults, x->nfaults * sizeof(x->faults[0]));
+    p->nfaults = x->nfaults;
 }
 
 /* Append Direct Arena fault-recovery entries for `p` placed at `code` under `d->lock`.

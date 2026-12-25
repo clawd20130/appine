@@ -760,7 +760,7 @@ static inline bool xlate_budget_full(const struct xlate *x, unsigned pend)
            x->nfixups + pend + INSN_MAX_FIXUPS > MAX_FIXUPS ||
            x->nrelocs + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
            x->nlinks + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_LINKS ||
-           x->nfaults + 4u > MAX_BLOCK_FAULTS;
+           x->nfaults + INSN_MAX_FAULTS > MAX_BLOCK_FAULTS;
 }
 
 /*
@@ -806,7 +806,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
      * only shared (tag 0) mappings carry group-admitted memops. Direct Arena spaces skip STLB-only
      * memop stubs so libc memcpy/memset/strlen run directly on the hardware arena with fault
      * precision. */
-    uint32_t memop_kind = (p->tag || d->direct_arena_base) ? APPINE_MEMOP_NONE : find_memop(d, pc);
+    uint32_t memop_kind = p->tag ? APPINE_MEMOP_NONE : find_memop(d, pc);
     if (template_only && (memop_kind || d->direct_arena_base))
         return false;
     p->memop_kind = memop_kind;
@@ -1115,9 +1115,7 @@ retry_prepare:
     p->nrelocs = x->nrelocs;
     memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));
     p->nlinks = x->nlinks;
-    if (x->nfaults)
-        memcpy(p->faults, x->faults, x->nfaults * sizeof(x->faults[0]));
-    p->nfaults = x->nfaults;
+    dbt_prep_copy_faults(p, x);
     p->fast_loop = fl_nguest > 0;
     p->verified_immutable =
         !p->tag && text_source != NULL &&
@@ -1347,7 +1345,7 @@ static bool parse_arena_base_imm(uint64_t base, uint8_t *out_lsb, uint8_t *out_o
     if ((base & (APPINE_DIRECT_ARENA_SIZE - 1)) != 0)
         return false;
     unsigned lsb = (unsigned)__builtin_ctzll(base);
-    if (lsb < 35 || lsb >= 63)
+    if (lsb < APPINE_DIRECT_ARENA_BITS || lsb >= 63)
         return false;
     uint64_t shifted = base >> lsb;
     if ((shifted & (shifted + 1)) != 0)
@@ -1357,6 +1355,21 @@ static bool parse_arena_base_imm(uint64_t base, uint8_t *out_lsb, uint8_t *out_o
         return false;
     *out_lsb = (uint8_t)lsb;
     *out_ones = (uint8_t)ones;
+    return true;
+}
+
+/* Configure Direct Arena base/encoding on `d` and lazily allocate its fault table when needed. */
+static bool init_direct_arena(struct appine_dbt *d, uint64_t arena_base, uint8_t lsb, uint8_t ones)
+{
+    d->direct_arena_base = arena_base;
+    d->direct_arena_imm_lsb = lsb;
+    d->direct_arena_imm_ones = ones;
+    atomic_store_explicit(&d->arena_fault_count, 0, memory_order_relaxed);
+    if (arena_base && !d->arena_faults) {
+        d->arena_faults = dbt_zalloc(ARENA_FAULT_BYTES);
+        if (!d->arena_faults)
+            return false;
+    }
     return true;
 }
 
@@ -1380,18 +1393,10 @@ struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
     struct appine_dbt *d = best >= 0 ? pool_take((unsigned)best) : NULL;
     pthread_mutex_unlock(&pool.lock);
     if (d) {
-        if (d->direct_arena_base != arena_base) {
-            d->direct_arena_base = arena_base;
-            d->direct_arena_imm_lsb = imm_lsb;
-            d->direct_arena_imm_ones = imm_ones;
-            atomic_store_explicit(&d->arena_fault_count, 0, memory_order_relaxed);
-            if (arena_base && !d->arena_faults) {
-                d->arena_faults = dbt_zalloc(ARENA_FAULT_BYTES);
-                if (!d->arena_faults) {
-                    release(d);
-                    return NULL;
-                }
-            }
+        if (d->direct_arena_base != arena_base &&
+            !init_direct_arena(d, arena_base, imm_lsb, imm_ones)) {
+            release(d);
+            return NULL;
         }
         if (d->r != r) { /* an empty instance: regenerate the routines for this register set */
             d->r = r;
@@ -1410,15 +1415,9 @@ struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
     pthread_mutex_init(&d->lock, NULL);
     pthread_cond_init(&d->flushed, NULL);
     d->st = &d->spare_stats;
-    d->direct_arena_base = arena_base;
-    d->direct_arena_imm_lsb = imm_lsb;
-    d->direct_arena_imm_ones = imm_ones;
-    if (arena_base) {
-        d->arena_faults = dbt_zalloc(ARENA_FAULT_BYTES);
-        if (!d->arena_faults) {
-            release(d);
-            return NULL;
-        }
+    if (!init_direct_arena(d, arena_base, imm_lsb, imm_ones)) {
+        release(d);
+        return NULL;
     }
     d->cache = appine_map_code(CODE_CACHE_BYTES, &d->rw_delta);
     if (d->cache && d->rw_delta)
@@ -3964,8 +3963,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                 !(patch_shared && found)) {
                 uint32_t *link_target = target;
                 size_t tramp_before = d->used_words;
-                if (!patch_forward && !patch_no_prof &&
-                    (!publish_alone || !t->prep->fast_loop)) {
+                if (!patch_forward && !patch_no_prof && (!publish_alone || !t->prep->fast_loop)) {
                     uint32_t *tramp = dbt_trace_trampoline_locked(
                         d, t, c->pc, code, patch_site,
                         patch_retire_gen == d->retire_gen ? patch_branch_site : NULL, found,
@@ -4200,10 +4198,10 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
     }
     enum appine_exit r;
     for (;;) {
-        int arena_status = 0;
+        enum appine_arena_recover arena_status = APPINE_ARENA_RECOVER_NONE;
         r = appine_guard_run_arena(dbt_run, t, c, arena_ptr, &arena_status);
-        if (UNLIKELY(arena_status == 2)) {
-            /* Direct Arena guard-band underflow/overflow or forced Tier 0 recovery: step one
+        if (UNLIKELY(arena_status == APPINE_ARENA_RECOVER_STEP_TIER0)) {
+            /* Direct Arena guard-band underflow/overflow or SIGBUS recovery: step one
              * instruction via Tier 0 inside the host fault guard to produce the exact 64-bit
              * architectural fault or result without crashing on a repeated SIGBUS. */
             appine_sync_dit(c);

@@ -13680,6 +13680,83 @@ impl Drop for DirectArenaReservation {
 }
 
 #[cfg(target_os = "linux")]
+struct SharedMemfd {
+    fd: libc::c_int,
+    host: *mut u8,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SharedMemfd {
+    fn new(name: &std::ffi::CStr, pages: usize) -> Self {
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let len = pages * PAGE_SIZE as usize;
+        assert_eq!(unsafe { libc::ftruncate(fd, len as libc::off_t) }, 0);
+        let host = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(host, libc::MAP_FAILED);
+        Self {
+            fd,
+            host: host.cast(),
+            len,
+        }
+    }
+
+    fn page_ptr(&self, page_idx: usize) -> *mut u8 {
+        unsafe { self.host.add(page_idx * PAGE_SIZE as usize) }
+    }
+
+    fn page_non_null(&self, page_idx: usize) -> std::ptr::NonNull<u8> {
+        std::ptr::NonNull::new(self.page_ptr(page_idx)).unwrap()
+    }
+
+    fn mirror_pages(
+        &self,
+        arena: &DirectArenaReservation,
+        gva: u64,
+        page_idx: usize,
+        pages: usize,
+        prot_flags: libc::c_int,
+    ) {
+        let addr = (arena.base + gva) as *mut libc::c_void;
+        let ptr = unsafe {
+            libc::mmap(
+                addr,
+                pages * PAGE_SIZE as usize,
+                prot_flags,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                self.fd,
+                (page_idx as libc::off_t) * (PAGE_SIZE as libc::off_t),
+            )
+        };
+        assert_eq!(ptr, addr);
+    }
+
+    fn truncate(&self, len: libc::off_t) {
+        assert_eq!(unsafe { libc::ftruncate(self.fd, len) }, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SharedMemfd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.host.cast(), self.len);
+            libc::close(self.fd);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     if !Dbt::is_supported() {
@@ -13695,37 +13772,18 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     let arena = DirectArenaReservation::reserve();
     let arena_base = arena.base;
 
-    // Back 4 guest pages with a shared memfd mirrored into [arena_base + DATA, ...).
-    let memfd = unsafe { libc::memfd_create(c"direct-arena-test".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(memfd >= 0);
-    let data_len = 4 * PAGE_SIZE as usize;
-    assert_eq!(
-        unsafe { libc::ftruncate(memfd, data_len as libc::off_t) },
-        0
-    );
-    let host_data = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            data_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            memfd,
-            0,
-        )
-    };
-    assert_ne!(host_data, libc::MAP_FAILED);
+    // Back 4 guest pages with a shared memfd mirrored into [arena_base + DATA_GVA, ...).
+    const DATA_PAGES: usize = 4;
     const DATA_GVA: u64 = 0x10_0000;
-    let mirror = unsafe {
-        libc::mmap(
-            (arena_base + DATA_GVA) as *mut libc::c_void,
-            data_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED,
-            memfd,
-            0,
-        )
-    };
-    assert_eq!(mirror, (arena_base + DATA_GVA) as *mut libc::c_void);
+    let memfd = SharedMemfd::new(c"direct-arena-test", DATA_PAGES);
+    memfd.mirror_pages(
+        &arena,
+        DATA_GVA,
+        0,
+        DATA_PAGES,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
 
     for regs in [DbtRegs::Default, DbtRegs::Go] {
         let space =
@@ -13745,7 +13803,7 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             g.mmu
                 .map(
                     DATA_GVA,
-                    std::ptr::NonNull::new(host_data.cast()).unwrap(),
+                    memfd.page_non_null(0),
                     data_len as u64,
                     prot::READ | prot::WRITE,
                 )
@@ -13760,7 +13818,7 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             &[
                 0xf900_0001, // str x1, [x0, #0]
                 0xf940_0002, // ldr x2, [x0, #0]
-                0xa900_1403, // stp x3, x5, [x0, #0]  (actually offset 16 below)
+                0xa900_1403, // stp x3, x5, [x0, #0]
                 0xf900_0404, // str x4, [x0, #8]
                 // Unaligned 8-byte store & load crossing 4 KiB page boundary at x6 = DATA + 4094
                 0xf900_00c7, // str x7, [x6, #0]
@@ -13801,7 +13859,7 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             ],
         );
         unsafe {
-            let p = host_data.cast::<u64>();
+            let p = memfd.page_ptr(0).cast::<u64>();
             p.write_volatile(0x1234_5678_9abc_def0);
             p.add(1).write_volatile(0x0fed_cba9_8765_4321);
         }
@@ -13930,7 +13988,7 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
         g.cpu.state_mut().set_hw_debug(&[], &[]);
     }
 
-    // 4. Multi-threaded 8-thread concurrent LSE atomic LDADDAL on the same Direct Arena slot!
+    // 5. Multi-threaded 8-thread concurrent LSE atomic LDADDAL on the same Direct Arena slot!
     let space = unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, arena_base) }
         .expect("mt arena space");
     let mmu = Mmu::new();
@@ -13962,12 +14020,12 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
         .unwrap();
         mmu.map_shared(
             DATA_GVA,
-            std::ptr::NonNull::new(host_data.cast()).unwrap(),
+            memfd.page_non_null(0),
             data_len as u64,
             prot::READ | prot::WRITE,
         )
         .unwrap();
-        host_data.cast::<u64>().write_volatile(0);
+        memfd.page_ptr(0).cast::<u64>().write_volatile(0);
     }
     const THREADS: u64 = 8;
     const ITERS: u64 = 20_000;
@@ -13997,7 +14055,7 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             });
         }
     });
-    let final_sum = unsafe { host_data.cast::<u64>().read_volatile() };
+    let final_sum = unsafe { memfd.page_ptr(0).cast::<u64>().read_volatile() };
     assert_eq!(
         final_sum,
         THREADS * ITERS,
@@ -14006,8 +14064,6 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
 
     unsafe {
         libc::munmap(code_host, PAGE_SIZE as usize);
-        libc::munmap(host_data, data_len);
-        libc::close(memfd);
     }
 }
 
@@ -14022,25 +14078,8 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
     let arena = DirectArenaReservation::reserve();
     let arena_base = arena.base;
 
-    let memfd = unsafe { libc::memfd_create(c"direct-arena-edge".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(memfd >= 0);
     const NUM_PAGES: usize = 7;
-    let total_len = NUM_PAGES * PAGE_SIZE as usize;
-    assert_eq!(
-        unsafe { libc::ftruncate(memfd, total_len as libc::off_t) },
-        0
-    );
-    let host_base = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            total_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            memfd,
-            0,
-        )
-    };
-    assert_ne!(host_base, libc::MAP_FAILED);
+    let memfd = SharedMemfd::new(c"direct-arena-edge", NUM_PAGES);
 
     const LDP_A: u64 = 0x10_0000; // page 0 mapped RW; page 1 unmapped initially then mapped
     const LDP_B: u64 = 0x12_0000; // page 2 unmapped; page 3 mapped RW
@@ -14049,54 +14088,47 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
     const HIGH_GVA: u64 = 32u64 << 30; // page 5 mapped ONLY in soft-MMU (upper guard band)
     const UNMAPPED_GVA: u64 = 0x20_0000;
 
-    let map_arena_page = |gva: u64, page_idx: usize, prot_flags: libc::c_int| {
-        let addr = (arena_base + gva) as *mut libc::c_void;
-        let ptr = unsafe {
-            libc::mmap(
-                addr,
-                PAGE_SIZE as usize,
-                prot_flags,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                memfd,
-                (page_idx as libc::off_t) * (PAGE_SIZE as libc::off_t),
-            )
-        };
-        assert_eq!(ptr, addr);
-    };
-
-    let page_ptr = |page_idx: usize| -> *mut u8 {
-        unsafe { host_base.cast::<u8>().add(page_idx * PAGE_SIZE as usize) }
-    };
-
     // Populate sentinel values via the RW host view of the memfd.
     unsafe {
-        page_ptr(0)
+        memfd
+            .page_ptr(0)
             .add(PAGE_SIZE as usize - 8)
             .cast::<u64>()
             .write_volatile(0x1122_3344_5566_7788);
-        page_ptr(1)
+        memfd
+            .page_ptr(1)
             .cast::<u64>()
             .write_volatile(0x99aa_bbcc_ddee_ff00);
-        page_ptr(3)
+        memfd
+            .page_ptr(3)
             .cast::<u64>()
             .write_volatile(0xfeed_face_cafe_beef);
-        page_ptr(4)
+        memfd
+            .page_ptr(4)
             .cast::<u64>()
             .write_volatile(0x0102_0304_0506_0708);
-        page_ptr(4)
+        memfd
+            .page_ptr(4)
             .add(0x20)
             .cast::<u64>()
             .write_volatile(0xa5a5_5a5a_dead_beef);
-        page_ptr(5)
+        memfd
+            .page_ptr(5)
             .add(8)
             .cast::<u64>()
             .write_volatile(0x7777_8888_9999_aaaa);
     }
 
-    map_arena_page(LDP_A, 0, libc::PROT_READ | libc::PROT_WRITE);
-    map_arena_page(LDP_B + PAGE_SIZE, 3, libc::PROT_READ | libc::PROT_WRITE);
-    map_arena_page(RO_GVA, 4, libc::PROT_READ);
-    map_arena_page(EXCL_GVA, 6, libc::PROT_READ | libc::PROT_WRITE);
+    memfd.mirror_pages(&arena, LDP_A, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+    memfd.mirror_pages(
+        &arena,
+        LDP_B + PAGE_SIZE,
+        3,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    memfd.mirror_pages(&arena, RO_GVA, 4, 1, libc::PROT_READ);
+    memfd.mirror_pages(&arena, EXCL_GVA, 6, 1, libc::PROT_READ | libc::PROT_WRITE);
 
     for regs in [DbtRegs::Default, DbtRegs::Go] {
         // Restore LDP_A + PAGE_SIZE to PROT_NONE before each register-set iteration.
@@ -14111,7 +14143,7 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
             g.mmu
                 .map(
                     LDP_A,
-                    std::ptr::NonNull::new(page_ptr(0)).unwrap(),
+                    memfd.page_non_null(0),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -14119,23 +14151,18 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
             g.mmu
                 .map(
                     LDP_B + PAGE_SIZE,
-                    std::ptr::NonNull::new(page_ptr(3)).unwrap(),
+                    memfd.page_non_null(3),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
                 .unwrap();
             g.mmu
-                .map(
-                    RO_GVA,
-                    std::ptr::NonNull::new(page_ptr(4)).unwrap(),
-                    PAGE_SIZE,
-                    prot::READ,
-                )
+                .map(RO_GVA, memfd.page_non_null(4), PAGE_SIZE, prot::READ)
                 .unwrap();
             g.mmu
                 .map(
                     HIGH_GVA,
-                    std::ptr::NonNull::new(page_ptr(5)).unwrap(),
+                    memfd.page_non_null(5),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -14143,14 +14170,14 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
             g.mmu
                 .map(
                     EXCL_GVA,
-                    std::ptr::NonNull::new(page_ptr(6)).unwrap(),
+                    memfd.page_non_null(6),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
                 .unwrap();
         }
 
-        // 1. Guard-band underflow (`arena_status == 2` Tier 0 replay -> exact 64-bit fault addr).
+        // 1. Guard-band underflow (`APPINE_ARENA_RECOVER_STEP_TIER0` replay -> exact 64-bit addr).
         let underflow_pc = CODE;
         g.code(
             underflow_pc,
@@ -14179,7 +14206,7 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
         assert_eq!(g.cpu.state().pc, underflow_pc);
         assert_eq!(g.cpu.state().x[0], 0);
 
-        // 2. Guard-band overflow (`arena_status == 2` Tier 0 replay):
+        // 2. Guard-band overflow (`APPINE_ARENA_RECOVER_STEP_TIER0` replay):
         //    (a) unmapped at 32 GiB + 0x2008 -> exact Fault
         //    (b) mapped in soft-MMU at 32 GiB + 8 -> succeeds in Tier 0 and resumes to SVC!
         let overflow_pc = CODE + 0x100;
@@ -14292,12 +14319,18 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
         }
 
         // Now map LDP_A + PAGE_SIZE and verify restarting each LDP completes with exact values.
-        map_arena_page(LDP_A + PAGE_SIZE, 1, libc::PROT_READ | libc::PROT_WRITE);
+        memfd.mirror_pages(
+            &arena,
+            LDP_A + PAGE_SIZE,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
         unsafe {
             g.mmu
                 .map(
                     LDP_A + PAGE_SIZE,
-                    std::ptr::NonNull::new(page_ptr(1)).unwrap(),
+                    memfd.page_non_null(1),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -14411,7 +14444,8 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
         // 5. LDXR/STXR across guard-band replay (preserves excl_size) vs architectural fault
         //    (clears excl_size).
         unsafe {
-            page_ptr(6)
+            memfd
+                .page_ptr(6)
                 .cast::<u64>()
                 .write_volatile(0x1000_2000_3000_4000);
         }
@@ -14420,7 +14454,7 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
             excl_replay_pc,
             &[
                 0xc85f_7c02, // ldxr x2, [x0]
-                0xf940_0823, // ldr x3, [x1, #16] -> hits upper guard band (arena_status == 2)
+                0xf940_0823, // ldr x3, [x1, #16] -> hits upper guard band (STEP_TIER0)
                 0xc804_7c05, // stxr w4, x5, [x0] -> must succeed (w4 == 0)!
                 SVC,
             ],
@@ -14443,7 +14477,7 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
             "{regs:?} guard-band Tier 0 replay must preserve excl_size so STXR succeeds"
         );
         assert_eq!(
-            unsafe { page_ptr(6).cast::<u64>().read_volatile() },
+            unsafe { memfd.page_ptr(6).cast::<u64>().read_volatile() },
             0x5555_6666_7777_8888
         );
 
@@ -14482,7 +14516,7 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
             "{regs:?} STXR after architectural fault must fail (excl_size cleared)"
         );
         assert_eq!(
-            unsafe { page_ptr(6).cast::<u64>().read_volatile() },
+            unsafe { memfd.page_ptr(6).cast::<u64>().read_volatile() },
             0x5555_6666_7777_8888,
             "{regs:?} failed STXR must not overwrite memory"
         );
@@ -14517,15 +14551,10 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
         assert_eq!(g.cpu.state().pc, ro_pc + 4);
         assert_eq!(g.cpu.state().x[2], 0x0102_0304_0506_0708);
         assert_eq!(
-            unsafe { page_ptr(4).add(0x20).cast::<u64>().read_volatile() },
+            unsafe { memfd.page_ptr(4).add(0x20).cast::<u64>().read_volatile() },
             0xa5a5_5a5a_dead_beef,
             "{regs:?} PROT_READ data must remain untouched"
         );
-    }
-
-    unsafe {
-        libc::munmap(host_base, total_len);
-        libc::close(memfd);
     }
 }
 
@@ -14543,37 +14572,11 @@ fn direct_arena_sigbus_past_eof_returns_host_fault() {
     let arena = DirectArenaReservation::reserve();
     let arena_base = arena.base;
 
-    let memfd = unsafe { libc::memfd_create(c"direct-arena-sigbus".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(memfd >= 0);
-    assert_eq!(
-        unsafe { libc::ftruncate(memfd, PAGE_SIZE as libc::off_t) },
-        0
-    );
-    let host_page = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            PAGE_SIZE as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            memfd,
-            0,
-        )
-    };
-    assert_ne!(host_page, libc::MAP_FAILED);
     const BUS_GVA: u64 = 0x10_0000;
-    let mirror = unsafe {
-        libc::mmap(
-            (arena_base + BUS_GVA) as *mut libc::c_void,
-            PAGE_SIZE as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED,
-            memfd,
-            0,
-        )
-    };
-    assert_eq!(mirror, (arena_base + BUS_GVA) as *mut libc::c_void);
+    let memfd = SharedMemfd::new(c"direct-arena-sigbus", 1);
+    memfd.mirror_pages(&arena, BUS_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
     // Truncate to 0 so accessing either the arena mirror or the soft-MMU host page triggers SIGBUS.
-    assert_eq!(unsafe { libc::ftruncate(memfd, 0) }, 0);
+    memfd.truncate(0);
 
     let space = unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, arena_base) }
         .expect("direct arena sigbus space");
@@ -14583,7 +14586,7 @@ fn direct_arena_sigbus_past_eof_returns_host_fault() {
         g.mmu
             .map(
                 BUS_GVA,
-                std::ptr::NonNull::new(host_page.cast()).unwrap(),
+                memfd.page_non_null(0),
                 PAGE_SIZE,
                 prot::READ | prot::WRITE,
             )
@@ -14605,11 +14608,6 @@ fn direct_arena_sigbus_past_eof_returns_host_fault() {
     match dbt.run(&mut g.cpu) {
         Exit::HostFault { signal, .. } => assert_eq!(signal, libc::SIGBUS),
         other => panic!("expected HostFault(SIGBUS) on truncated memfd, got {other:?}"),
-    }
-
-    unsafe {
-        libc::munmap(host_page, PAGE_SIZE as usize);
-        libc::close(memfd);
     }
 }
 
