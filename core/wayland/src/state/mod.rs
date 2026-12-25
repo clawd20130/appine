@@ -812,10 +812,11 @@ pub(crate) struct CompositorState {
 
 impl CompositorState {
     pub(crate) fn new(
-        output: OutputConfig,
+        mut output: OutputConfig,
         guest_clipboard_gen: Arc<AtomicU64>,
         dmabuf: Option<Arc<dyn DmabufPlatform>>,
     ) -> Self {
+        output.refresh_mhz = output.refresh_mhz.min(i32::MAX as u32);
         Self {
             output,
             next_serial: 1,

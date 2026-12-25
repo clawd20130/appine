@@ -105,11 +105,7 @@ impl CompositorState {
 
     pub(crate) fn set_output(&mut self, mut output: OutputConfig) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
-        if output.refresh_mhz == 0 {
-            output.refresh_mhz = self.output.refresh_mhz;
-        } else {
-            output.refresh_mhz = output.refresh_mhz.min(i32::MAX as u32);
-        }
+        output.refresh_mhz = self.output.with_refresh_mhz(output.refresh_mhz).refresh_mhz;
         if output == self.output {
             return effects;
         }
@@ -163,14 +159,11 @@ impl CompositorState {
     }
 
     pub(crate) fn set_output_refresh_mhz(&mut self, refresh_mhz: u32) {
-        if refresh_mhz == 0 {
+        let next = self.output.with_refresh_mhz(refresh_mhz);
+        if next.refresh_mhz == self.output.refresh_mhz {
             return;
         }
-        let refresh_mhz = refresh_mhz.min(i32::MAX as u32);
-        if refresh_mhz == self.output.refresh_mhz {
-            return;
-        }
-        self.output.refresh_mhz = refresh_mhz;
+        self.output = next;
         for client in self.clients.values() {
             for &(oid, ver) in &client.outputs {
                 client.send_output_mode(oid, ver, self.output);

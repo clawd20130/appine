@@ -333,6 +333,18 @@ struct SurfaceMetrics {
     refresh_mhz: u32,
 }
 
+impl SurfaceMetrics {
+    fn output_config(self) -> OutputConfig {
+        compute_output_config(
+            self.width_px,
+            self.height_px,
+            self.density,
+            self.scale_override,
+        )
+        .with_refresh_mhz(self.refresh_mhz)
+    }
+}
+
 impl Default for SurfaceMetrics {
     fn default() -> Self {
         Self {
@@ -572,7 +584,7 @@ impl AndroidDisplay {
         };
         let w = width_px.max(1);
         let h = height_px.max(1);
-        let refresh_mhz = {
+        let cfg = {
             let mut m = lock_unpoisoned(&self.shared.metrics);
             m.width_px = w;
             m.height_px = h;
@@ -581,10 +593,8 @@ impl AndroidDisplay {
             if let Some(mhz) = normalize_refresh_mhz(refresh_mhz) {
                 m.refresh_mhz = mhz;
             }
-            m.refresh_mhz
+            m.output_config()
         };
-        let cfg =
-            compute_output_config(w, h, density, scale_override).with_refresh_mhz(refresh_mhz);
         self.compositor.set_output(cfg);
         self.compositor.set_presenting(true);
 
@@ -640,13 +650,11 @@ impl AndroidDisplay {
 
     /// Updates manual scale override (`<= 0.0` = Auto) and reconfigures output & toplevels.
     pub fn set_scale(&self, scale_override: f32) {
-        let m = {
-            let mut guard = lock_unpoisoned(&self.shared.metrics);
-            guard.scale_override = scale_override;
-            *guard
+        let cfg = {
+            let mut m = lock_unpoisoned(&self.shared.metrics);
+            m.scale_override = scale_override;
+            m.output_config()
         };
-        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override)
-            .with_refresh_mhz(m.refresh_mhz);
         self.compositor.set_output(cfg);
     }
 
@@ -673,8 +681,7 @@ impl AndroidDisplay {
     }
 
     fn px_to_logical(&self, x_px: f32, y_px: f32) -> (f64, f64) {
-        let m = *lock_unpoisoned(&self.shared.metrics);
-        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override);
+        let cfg = lock_unpoisoned(&self.shared.metrics).output_config();
         let sx = cfg.logical_width() as f64 / cfg.physical_width.max(1) as f64;
         let sy = cfg.logical_height() as f64 / cfg.physical_height.max(1) as f64;
         (f64::from(x_px) * sx, f64::from(y_px) * sy)

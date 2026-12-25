@@ -89,7 +89,6 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private var attachedMachine = 0L
-    private var lastRefreshMachine = 0L
     private var lastRefreshMhz = 0
     private var lastFrameRateSurface: Surface? = null
     private var lastSurfaceFrameRateHz = 0f
@@ -112,8 +111,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         override fun onDisplayChanged(displayId: Int) {
             if (isFinishing || isDestroyed || !resumed || Privacy.locked(this@DisplayActivity)) return
             if (display?.displayId != displayId) return
-            requestPreferredDisplayMode()
-            syncDisplayRefreshRate()
+            syncDisplayRefreshRate(requestPreferredDisplayMode())
         }
     }
 
@@ -162,11 +160,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             // Release ANativeWindow and EGLSurface synchronously before SurfaceFlinger reclaims them.
             detachSurface()
-            activeSurface = null
-            surfaceWidth = 0
-            surfaceHeight = 0
-            lastFrameRateSurface = null
-            lastSurfaceFrameRateHz = 0f
+            clearActiveSurface()
         }
     }
 
@@ -337,7 +331,6 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         super.onResume()
         resumed = true
         registerDisplayListener()
-        requestPreferredDisplayMode()
         syncSurfaceSecurity()
         registerClipboardListener()
         if (Privacy.locked(this)) {
@@ -392,10 +385,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         clearHostClipboardOffer()
         noticeToast?.cancel()
         noticeToast = null
-        lastFrameRateSurface = null
-        lastSurfaceFrameRateHz = 0f
         Privacy.removeListener(privacyListener)
         detachSurface()
+        clearActiveSurface()
         super.onDestroy()
     }
 
@@ -417,8 +409,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun resumeUnlockedSession(requestFocus: Boolean) {
         if (requestFocus) inputView.requestFocus()
-        requestPreferredDisplayMode()
-        attachSurfaceIfReady()
+        attachSurfaceIfReady(requestPreferredDisplayMode())
         scheduleVsync()
         syncHostClipboardToGuest()
     }
@@ -552,15 +543,19 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         )
     }
 
-    private fun recreateSurfaceView(secure: Boolean) {
-        detachSurface()
-        surfaceView.holder.removeCallback(surfaceCallback)
-        surfaceContainer.removeView(surfaceView)
+    private fun clearActiveSurface() {
         activeSurface = null
         surfaceWidth = 0
         surfaceHeight = 0
         lastFrameRateSurface = null
         lastSurfaceFrameRateHz = 0f
+    }
+
+    private fun recreateSurfaceView(secure: Boolean) {
+        detachSurface()
+        surfaceView.holder.removeCallback(surfaceCallback)
+        surfaceContainer.removeView(surfaceView)
+        clearActiveSurface()
         installSurfaceView(secure)
     }
 
@@ -578,12 +573,12 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun preferredDisplayMode(): Display.Mode? {
         val d = display ?: return null
-        val current = d.mode
         val supported = d.supportedModes
         if (supported.isEmpty()) return null
-        val candidates = supported.map { toModeCandidate(it) }
-        val bestId = selectPreferredDisplayModeId(toModeCandidate(current), candidates)
-            ?: return null
+        val bestId = selectPreferredDisplayModeId(
+            toModeCandidate(d.mode),
+            supported.map(::toModeCandidate),
+        ) ?: return null
         return supported.firstOrNull { it.modeId == bestId }
     }
 
@@ -599,18 +594,19 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         )
     }
 
-    private fun requestPreferredDisplayMode() {
-        val best = preferredDisplayMode() ?: return
+    private fun requestPreferredDisplayMode(): Display.Mode? {
+        val best = preferredDisplayMode() ?: return null
         val lp = window.attributes
         if (lp.preferredDisplayModeId != best.modeId) {
             lp.preferredDisplayModeId = best.modeId
             window.attributes = lp
         }
+        return best
     }
 
-    private fun applySurfaceFrameRate(surface: Surface) {
+    private fun applySurfaceFrameRate(surface: Surface, preferredMode: Display.Mode?) {
         if (!surface.isValid) return
-        val targetHz = preferredDisplayMode()?.refreshRate ?: display?.refreshRate ?: return
+        val targetHz = preferredMode?.refreshRate ?: display?.refreshRate ?: return
         if (!targetHz.isFinite() || targetHz <= 0f) return
         if (lastFrameRateSurface === surface && lastSurfaceFrameRateHz == targetHz) return
         lastFrameRateSurface = surface
@@ -626,20 +622,17 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         }
     }
 
-    private fun syncDisplayRefreshRate() {
-        activeSurface?.let { applySurfaceFrameRate(it) }
+    private fun syncDisplayRefreshRate(preferredMode: Display.Mode?) {
+        activeSurface?.let { applySurfaceFrameRate(it, preferredMode) }
         val machine = attachedMachine
         if (machine == 0L) return
         val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
-        if (mhz <= 0) return
-        if (mhz != lastRefreshMhz || lastRefreshMachine != machine) {
-            lastRefreshMhz = mhz
-            lastRefreshMachine = machine
-            Native.displaySetRefreshRate(machine, mhz)
-        }
+        if (mhz <= 0 || mhz == lastRefreshMhz) return
+        lastRefreshMhz = mhz
+        Native.displaySetRefreshRate(machine, mhz)
     }
 
-    private fun attachSurfaceIfReady() {
+    private fun attachSurfaceIfReady(preferredMode: Display.Mode? = null) {
         if (Privacy.locked(this)) return
         val m = activeMachine()
         val surface = activeSurface ?: return
@@ -649,19 +642,11 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         if (attachedMachine != 0L && attachedMachine != m) {
             Native.displayDetachSurface(attachedMachine)
             attachedMachine = 0L
-            lastRefreshMachine = 0L
-            lastRefreshMhz = 0
         }
         attachedMachine = m
-        applySurfaceFrameRate(surface)
+        applySurfaceFrameRate(surface, preferredMode ?: preferredDisplayMode())
         val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
-        if (mhz > 0) {
-            lastRefreshMhz = mhz
-            lastRefreshMachine = m
-        } else {
-            lastRefreshMhz = 0
-            lastRefreshMachine = 0L
-        }
+        lastRefreshMhz = mhz
         Native.displaySetCursorVisible(m, !directTouch)
         Native.displayAttachSurface(
             m,
@@ -677,7 +662,6 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun detachSurface() {
         cancelVsync()
-        lastRefreshMachine = 0L
         lastRefreshMhz = 0
         val m = attachedMachine
         if (m != 0L) {
@@ -1034,6 +1018,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         private const val TOOLBAR_IDLE_ALPHA = 0.4f
         private const val TOOLBAR_IDLE_MS = 3_000L
         private const val TOOLBAR_FADE_MS = 250L
+        private const val MIN_REFRESH_MHZ = 1_000
+        private const val MAX_REFRESH_MHZ = 1_000_000
 
         internal data class DisplayModeCandidate(
             val modeId: Int,
@@ -1068,7 +1054,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         /** Converts a display refresh rate in Hz to Wayland millihertz, or `0` if invalid. */
         internal fun refreshRateToMhz(refreshRateHz: Float): Int {
             if (!refreshRateHz.isFinite() || refreshRateHz <= 0f) return 0
-            return (refreshRateHz * 1000f).roundToInt().coerceIn(1_000, 1_000_000)
+            return (refreshRateHz * 1000f).roundToInt().coerceIn(MIN_REFRESH_MHZ, MAX_REFRESH_MHZ)
         }
 
         /** Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting code points. */

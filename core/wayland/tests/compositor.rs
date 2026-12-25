@@ -3833,25 +3833,60 @@ fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_syn
     comp.stop();
 }
 
+fn decode_output_modes(evs: &[Event], oid: u32) -> Vec<(u32, i32, i32, i32)> {
+    evs.iter()
+        .filter(|e| e.object_id == oid && e.opcode == wl_output::EVT_MODE)
+        .map(|e| {
+            let mut q = VecDeque::new();
+            let mut dec = WireDecoder::new(&e.payload, &mut q);
+            (
+                dec.u32().unwrap(),
+                dec.i32().unwrap(),
+                dec.i32().unwrap(),
+                dec.i32().unwrap(),
+            )
+        })
+        .collect()
+}
+
+impl TestClient {
+    fn bind_output(&mut self, max_version: u32) -> (u32, Vec<Event>) {
+        let reg = self.alloc_id();
+        let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
+        get_reg.u32(reg);
+        self.send(get_reg);
+        let reg_evs = self.roundtrip();
+        let (out_name, out_ver) = reg_evs
+            .iter()
+            .find_map(|ev| {
+                if ev.object_id == reg && ev.opcode == wl_registry::EVT_GLOBAL {
+                    let mut q = VecDeque::new();
+                    let mut dec = WireDecoder::new(&ev.payload, &mut q);
+                    let name = dec.u32().unwrap();
+                    let iface = dec.string().unwrap();
+                    let ver = dec.u32().unwrap();
+                    (iface == "wl_output").then_some((name, ver))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let out_id = self.alloc_id();
+        let mut bind = WireEncoder::new(reg, wl_registry::REQ_BIND);
+        bind.u32(out_name)
+            .string("wl_output")
+            .u32(out_ver.min(max_version))
+            .u32(out_id);
+        self.send(bind);
+        let evs = self.roundtrip();
+        (out_id, evs)
+    }
+}
+
 #[test]
 fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
     use wp_presentation_feedback::{EVT_PRESENTED, KIND_VSYNC};
-
-    let decode_mode = |evs: &[Event], oid: u32| -> Vec<(u32, i32, i32, i32)> {
-        evs.iter()
-            .filter(|e| e.object_id == oid && e.opcode == wl_output::EVT_MODE)
-            .map(|e| {
-                let mut q = VecDeque::new();
-                let mut dec = WireDecoder::new(&e.payload, &mut q);
-                (
-                    dec.u32().unwrap(),
-                    dec.i32().unwrap(),
-                    dec.i32().unwrap(),
-                    dec.i32().unwrap(),
-                )
-            })
-            .collect()
-    };
+    const MODE_FLAGS: u32 = wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED;
 
     let sink = MockSink::new();
     let comp = Compositor::new(OutputConfig::new(1264, 2650, 240), sink);
@@ -3875,7 +3910,7 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
     comp.set_output_refresh_mhz(0);
     comp.set_output_refresh_mhz(60_000);
     let noop_evs = c1.roundtrip();
-    assert!(decode_mode(&noop_evs, g1.output).is_empty());
+    assert!(decode_output_modes(&noop_evs, g1.output).is_empty());
     assert!(
         !noop_evs
             .iter()
@@ -3886,13 +3921,8 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
     comp.set_output_refresh_mhz(120_000);
     let evs1 = c1.roundtrip();
     assert_eq!(
-        decode_mode(&evs1, g1.output),
-        vec![(
-            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
-            1264,
-            2650,
-            120_000
-        )]
+        decode_output_modes(&evs1, g1.output),
+        vec![(MODE_FLAGS, 1264, 2650, 120_000)]
     );
     assert!(
         evs1.iter()
@@ -3906,42 +3936,10 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
 
     // Newly-bound wl_output clients immediately receive 120_000 mHz.
     let mut c2 = TestClient::connect(&comp);
-    let reg2 = c2.alloc_id();
-    let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
-    get_reg.u32(reg2);
-    c2.send(get_reg);
-    let reg_evs = c2.roundtrip();
-    let (out_name, out_ver) = reg_evs
-        .iter()
-        .find_map(|ev| {
-            if ev.object_id == reg2 && ev.opcode == wl_registry::EVT_GLOBAL {
-                let mut q = VecDeque::new();
-                let mut dec = WireDecoder::new(&ev.payload, &mut q);
-                let name = dec.u32().unwrap();
-                let iface = dec.string().unwrap();
-                let ver = dec.u32().unwrap();
-                (iface == "wl_output").then_some((name, ver))
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    let new_out = c2.alloc_id();
-    let mut bind = WireEncoder::new(reg2, wl_registry::REQ_BIND);
-    bind.u32(out_name)
-        .string("wl_output")
-        .u32(out_ver.min(4))
-        .u32(new_out);
-    c2.send(bind);
-    let new_out_evs = c2.roundtrip();
+    let (new_out, new_out_evs) = c2.bind_output(4);
     assert_eq!(
-        decode_mode(&new_out_evs, new_out),
-        vec![(
-            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
-            1264,
-            2650,
-            120_000
-        )]
+        decode_output_modes(&new_out_evs, new_out),
+        vec![(MODE_FLAGS, 1264, 2650, 120_000)]
     );
 
     // wp_presentation.presented reports 8_333_333 ns (1_000_000_000_000 / 120_000).
@@ -3970,21 +3968,7 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
 
 #[test]
 fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
-    let decode_mode = |evs: &[Event], oid: u32| -> Vec<(u32, i32, i32, i32)> {
-        evs.iter()
-            .filter(|e| e.object_id == oid && e.opcode == wl_output::EVT_MODE)
-            .map(|e| {
-                let mut q = VecDeque::new();
-                let mut dec = WireDecoder::new(&e.payload, &mut q);
-                (
-                    dec.u32().unwrap(),
-                    dec.i32().unwrap(),
-                    dec.i32().unwrap(),
-                    dec.i32().unwrap(),
-                )
-            })
-            .collect()
-    };
+    const MODE_FLAGS: u32 = wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED;
 
     assert_eq!(
         OutputConfig::new(1080, 1920, 240)
@@ -4013,44 +3997,15 @@ fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
 
     // v1 client binding wl_output at version 1 (must not receive wl_output.done).
     let mut c1 = TestClient::connect(&comp);
-    let reg1 = c1.alloc_id();
-    let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
-    get_reg.u32(reg1);
-    c1.send(get_reg);
-    let reg_evs = c1.roundtrip();
-    let out_name = reg_evs
-        .iter()
-        .find_map(|ev| {
-            if ev.object_id == reg1 && ev.opcode == wl_registry::EVT_GLOBAL {
-                let mut q = VecDeque::new();
-                let mut dec = WireDecoder::new(&ev.payload, &mut q);
-                let name = dec.u32().unwrap();
-                let iface = dec.string().unwrap();
-                let _ver = dec.u32().unwrap();
-                (iface == "wl_output").then_some(name)
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    let out_v1 = c1.alloc_id();
-    let mut bind = WireEncoder::new(reg1, wl_registry::REQ_BIND);
-    bind.u32(out_name).string("wl_output").u32(1).u32(out_v1);
-    c1.send(bind);
-    let _ = c1.roundtrip();
+    let (out_v1, _) = c1.bind_output(1);
 
     // Refresh-only set_output delegates to set_output_refresh_mhz without reconfiguring toplevels,
     // and omits wl_output.done for v1 clients.
     comp.set_output(OutputConfig::new(1264, 2650, 240).with_refresh_mhz(90_000));
     let evs4 = c4.roundtrip();
     assert_eq!(
-        decode_mode(&evs4, g4.output),
-        vec![(
-            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
-            1264,
-            2650,
-            90_000
-        )]
+        decode_output_modes(&evs4, g4.output),
+        vec![(MODE_FLAGS, 1264, 2650, 90_000)]
     );
     assert!(
         evs4.iter()
@@ -4069,13 +4024,8 @@ fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
 
     let evs1 = c1.roundtrip();
     assert_eq!(
-        decode_mode(&evs1, out_v1),
-        vec![(
-            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
-            1264,
-            2650,
-            90_000
-        )]
+        decode_output_modes(&evs1, out_v1),
+        vec![(MODE_FLAGS, 1264, 2650, 90_000)]
     );
     assert!(
         !evs1
@@ -4092,13 +4042,8 @@ fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
     });
     let resize_evs = c4.roundtrip();
     assert_eq!(
-        decode_mode(&resize_evs, g4.output),
-        vec![(
-            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
-            1080,
-            2400,
-            90_000
-        )]
+        decode_output_modes(&resize_evs, g4.output),
+        vec![(MODE_FLAGS, 1080, 2400, 90_000)]
     );
     assert!(
         resize_evs
@@ -4111,17 +4056,12 @@ fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
     comp.set_output_refresh_mhz(u32::MAX);
     let clamped_evs = c4.roundtrip();
     assert_eq!(
-        decode_mode(&clamped_evs, g4.output),
-        vec![(
-            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
-            1080,
-            2400,
-            i32::MAX
-        )]
+        decode_output_modes(&clamped_evs, g4.output),
+        vec![(MODE_FLAGS, 1080, 2400, i32::MAX)]
     );
     comp.set_output_refresh_mhz(u32::MAX);
     let repeat_evs = c4.roundtrip();
-    assert!(decode_mode(&repeat_evs, g4.output).is_empty());
+    assert!(decode_output_modes(&repeat_evs, g4.output).is_empty());
 
     comp.stop();
 }
