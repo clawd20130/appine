@@ -60,16 +60,26 @@ static bool member_insn(const struct memop *m, int64_t off, uint32_t *out)
     return false;
 }
 
+/* In Direct Arena mode, a page-crossing LDP whose non-stolen destination aliases Rn must stage
+ * through T0/T1 because the host base is renamed from Rn to `addr`. */
+static inline bool member_stage_reg(const struct xlate *x, const struct memop *m, unsigned reg)
+{
+    return x->d->direct_arena_base != 0 && m->pair && m->load && !m->simd && m->rn != 31 &&
+           !is_stolen(reg) && reg == m->rn;
+}
+
 /* The register borrowed for the host address when the immediate does not fit: a stolen Rt uses T1
- * (T0 and T1 for a pair) */
+ * (T0 and T1 for a pair), and Direct Arena LDP Rt == Rn also stages through T0. */
 static unsigned member_scratch(const struct xlate *x, const struct memop *m)
 {
-    return m->pair && !m->simd && is_stolen(m->rt) ? T1 : T0;
+    return m->pair && !m->simd && (is_stolen(m->rt) || member_stage_reg(x, m, m->rt)) ? T1 : T0;
 }
 
 bool dbt_member_fits(const struct xlate *x, const struct memop *m, int64_t off)
 {
-    if (LIKELY(!(m->pair && !m->simd && is_stolen(m->rt) && is_stolen(m->rt2))))
+    bool need_t0 = m->pair && !m->simd && (is_stolen(m->rt) || member_stage_reg(x, m, m->rt));
+    bool need_t1 = m->pair && !m->simd && (is_stolen(m->rt2) || member_stage_reg(x, m, m->rt2));
+    if (LIKELY(!(need_t0 && need_t1)))
         return true;
     uint32_t insn = 0;
     return member_insn(m, off, &insn);
@@ -1074,9 +1084,9 @@ static bool member_uses_t0_t1(const struct xlate *x, const struct memop *m, int6
     if (!member_insn(m, off, &insn))
         return true;
     if (!m->simd && !m->structure) {
-        if (is_stolen(m->rt))
+        if (is_stolen(m->rt) || member_stage_reg(x, m, m->rt))
             return true;
-        if (m->pair && is_stolen(m->rt2))
+        if (m->pair && (is_stolen(m->rt2) || member_stage_reg(x, m, m->rt2)))
             return true;
     }
     if (m->mode == M_PRE || m->mode == M_POST) {
@@ -1145,7 +1155,8 @@ unsigned dbt_grp_acquire(struct xlate *x, int slot, const struct memop *m, int64
 }
 
 /* A member's (including the leader's) access: host address = base_reg + off, then base writeback */
-void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg)
+void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg,
+                     uint64_t pc)
 {
     unsigned rn = m->rn == 31 ? REG_SP : m->rn, addr = base_reg;
     bool s1 = !m->simd && is_stolen(m->rt), s2 = m->pair && !m->simd && is_stolen(m->rt2);
@@ -1156,6 +1167,7 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
         member_insn(m, 0, &insn);
     }
     if (m->structure) {
+        dbt_record_arena_fault(x, pc, !m->load, 0);
         emit(x, insn | addr << 5);
     } else if (!m->pair) {
         unsigned rt = s1 ? T1 : m->rt;
@@ -1165,23 +1177,34 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
             else
                 emit_load_guest_cached(x, T1, m->rt);
         }
+        dbt_record_arena_fault(x, pc, !m->load, 0);
         emit(x, insn | addr << 5 | rt);
         if (s1 && m->load)
             emit_store_guest_cached(x, T1, m->rt);
     } else {
-        unsigned h1 = s1 ? T0 : m->rt, h2 = s2 ? T1 : m->rt2;
+        bool r1 = member_stage_reg(x, m, m->rt), r2 = member_stage_reg(x, m, m->rt2);
+        unsigned h1 = (s1 || r1) ? T0 : m->rt, h2 = (s2 || r2) ? T1 : m->rt2;
         if (!m->load) {
             if (s1)
                 emit_load_guest_cached(x, T0, m->rt);
             if (s2)
                 emit_load_guest_cached(x, T1, m->rt2);
         }
+        dbt_record_arena_fault(x, pc, !m->load, 0);
         emit(x, insn | h2 << 10 | addr << 5 | h1);
         if (m->load) {
-            if (s1)
+            if (s1) {
                 emit_store_guest_cached(x, T0, m->rt);
-            if (s2)
+            } else if (r1) {
+                emit(x, enc_mov(m->rt, T0));
+                dbt_tmp_kill(x, T0);
+            }
+            if (s2) {
                 emit_store_guest_cached(x, T1, m->rt2);
+            } else if (r2) {
+                emit(x, enc_mov(m->rt2, T1));
+                dbt_tmp_kill(x, T1);
+            }
         }
     }
     if (m->mode == M_PRE || m->mode == M_POST) {
@@ -1206,6 +1229,10 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
             emit_store_guest_cached(x, T0, rn);
         if (rn == REG_SP)
             dbt_sp_moved(x, m->wb_reg ? 1 : m->imm);
+        else if (m->wb_reg)
+            dbt_arena_kill_reg(x, m->rn);
+        else
+            dbt_arena_add_inplace(x, m->rn, m->imm);
     }
     x->st->insns_memory++;
 }
@@ -1286,7 +1313,7 @@ void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int 
     dbt_grp_set(x, 0, slot);
     x->active_groups |= (uint8_t)(1u << slot);
     g->next = 1;
-    dbt_emit_member(x, lead, g->off[0], T2);
+    dbt_emit_member(x, lead, g->off[0], T2, pc);
 }
 
 

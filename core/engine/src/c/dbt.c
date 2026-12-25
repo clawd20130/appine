@@ -391,6 +391,8 @@ static bool decode_cond_branch_disp(uint32_t insn, int64_t *disp)
 /* Leaf-inlining bloat budget: inline either tiny leaves or SIMD/FP compute kernels. */
 #define LEAF_INLINE_TINY_INSNS 8
 #define LEAF_INLINE_TINY_MEMOPS 1
+#define LEAF_INLINE_DA_TINY_INSNS 16
+#define LEAF_INLINE_DA_TINY_MEMOPS 4
 #define LEAF_INLINE_MIN_FP_INSNS 16
 
 /* Probe per-thread direct-mapped reject cache for immutable non-leaf/over-budget callees. Valid
@@ -497,8 +499,12 @@ static bool try_inline_leaf_bl(struct appine_dbt_thread *t, struct xlate *x, uin
             }
         }
     }
+    unsigned max_tiny_insns =
+        x->d->direct_arena_base ? LEAF_INLINE_DA_TINY_INSNS : LEAF_INLINE_TINY_INSNS;
+    unsigned max_tiny_memops =
+        x->d->direct_arena_base ? LEAF_INLINE_DA_TINY_MEMOPS : LEAF_INLINE_TINY_MEMOPS;
     if (!callee_len ||
-        !((callee_len <= LEAF_INLINE_TINY_INSNS && mem_cnt <= LEAF_INLINE_TINY_MEMOPS) ||
+        !((callee_len <= max_tiny_insns && mem_cnt <= max_tiny_memops) ||
           fp_cnt >= LEAF_INLINE_MIN_FP_INSNS))
         goto reject;
     uint64_t callee_bytes = 4ull * callee_len;
@@ -775,6 +781,19 @@ static inline bool xlate_budget_full(const struct xlate *x, unsigned pend)
            x->nfaults + INSN_MAX_FAULTS > MAX_BLOCK_FAULTS;
 }
 
+/* Emit the in-cache memop routine call (with embedded `.quad pc` for Direct Arena guard.c
+ * recovery). */
+static inline void emit_memop_call(struct xlate *x, uint8_t routine, uint64_t pc)
+{
+    bool da = x->d->direct_arena_base != 0;
+    emit(x, enc_adr(T0, da ? 16 : 8));
+    emit_to_routine(x, routine);
+    if (da) {
+        emit(x, (uint32_t)pc);
+        emit(x, (uint32_t)(pc >> 32));
+    }
+}
+
 /*
  * Without the lock: translate the block starting at pc into `scratch` (or copy a template of at
  * most `max_host` words), recording the result in `t->prep[index]`. When `template_only` is true,
@@ -815,9 +834,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
     uint64_t key = count && dbt_nogroup_bloom_hit(d, pc) ? dbt_nogroup_key(d, pc) : 0;
     /* Blocks at registered memop entry PCs emit a threshold check and bypass the process-global
      * template arena so they never pollute other address spaces or miss the check. In a code group,
-     * only shared (tag 0) mappings carry group-admitted memops. Direct Arena spaces skip STLB-only
-     * memop stubs so libc memcpy/memset/strlen run directly on the hardware arena with fault
-     * precision. */
+     * only shared (tag 0) mappings carry group-admitted memops. */
     uint32_t memop_kind = p->tag ? APPINE_MEMOP_NONE : find_memop(d, pc);
     if (template_only && (memop_kind || d->direct_arena_base))
         return false;
@@ -930,10 +947,12 @@ retry_prepare:
     }
 
     if (memop_kind) {
-        /* Try the in-cache 4 KiB TLB / 2 MiB STLB fast path first (avoiding exit/enter and V0-V31
+        /* Try the in-cache fast path first (4 KiB TLB / 2 MiB STLB in soft-MMU, or hardware-MMU
+         * bounds check + guard.c recovery in Direct Arena, avoiding exit/enter and V0-V31
          * spill/reload while preserving NZCV and all non-return guest registers); on miss, cap
-         * overflow, cross-superpage span, or watchpoints, fall back to R_INTERP (when n >= 128
-         * for bounded ops, or unconditionally for strlen/strcmp) or guest code. */
+         * overflow, or watchpoints, fall back to R_INTERP (exec_memop) or guest code. In Direct
+         * Arena mode, embed `.quad pc` immediately after the branch (`adr T0, +16`) so guard.c
+         * recovers exact guest entry PC on any demand-paging or CoW fault inside the helper. */
         switch (memop_kind) {
         case APPINE_MEMOP_MEMSET:
         case APPINE_MEMOP_MEMCPY:
@@ -941,8 +960,8 @@ retry_prepare:
             emit(x, enc_ubfx(T1, 2, 5, 59)); /* n >= 32 */
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(T1));
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_MEMSET ? TO_MEMOP_MEMSET : TO_MEMOP_MEMMOVE);
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_MEMSET ? TO_MEMOP_MEMSET : TO_MEMOP_MEMMOVE, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -952,8 +971,7 @@ retry_prepare:
             emit(x, enc_ubfx(T1, 2, 3, 61)); /* n >= 8 */
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(T1));
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, TO_MEMOP_MEMCMP);
+            emit_memop_call(x, TO_MEMOP_MEMCMP, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -963,8 +981,8 @@ retry_prepare:
         case APPINE_MEMOP_STRNCMP: {
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(2)); /* n == 0 stays in guest code */
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_MEMCHR ? TO_MEMOP_MEMCHR : TO_MEMOP_STRNCMP);
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_MEMCHR ? TO_MEMOP_MEMCHR : TO_MEMOP_STRNCMP, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -972,8 +990,8 @@ retry_prepare:
         }
         case APPINE_MEMOP_STRLEN:
         case APPINE_MEMOP_STRCMP:
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_STRLEN ? TO_MEMOP_STRLEN : TO_MEMOP_STRCMP);
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_STRLEN ? TO_MEMOP_STRLEN : TO_MEMOP_STRCMP, pc);
             emit_exit_stub(x, R_INTERP, pc);
             break;
         }
@@ -1166,7 +1184,7 @@ static bool valid_prep(const struct appine_dbt *d, const struct appine_mmu *mmu,
     if (atomic_load_explicit(&d->inval_seq, memory_order_relaxed) != p->inval_seq ||
         d->shared != p->shared ||
         (p->ro_folded && d->ro_immutable != p->ro_immutable) ||
-        (!p->tag && !d->direct_arena_base && find_memop_in(d->memops, p->pc) != p->memop_kind))
+        (!p->tag && find_memop_in(d->memops, p->pc) != p->memop_kind))
         return false;
     if (p->verified_immutable) {
         if (d->immutable != p->immutable)
@@ -1397,23 +1415,23 @@ static bool init_direct_arena(struct appine_dbt *d, uint64_t arena_base, uint8_t
 
 static void dbt_refresh_arena_ctx(struct appine_dbt *d)
 {
+    struct appine_arena_guard_ctx *a = &d->arena_ctx;
     if (!d->direct_arena_base) {
-        memset(&d->arena_ctx, 0, sizeof(d->arena_ctx));
+        memset(a, 0, sizeof(*a));
         return;
     }
-    d->arena_ctx = (struct appine_arena_guard_ctx){
-        .arena_base = d->direct_arena_base,
-        .arena_size = APPINE_DIRECT_ARENA_SIZE,
-        .guard_bytes = APPINE_DIRECT_ARENA_GUARD,
-        .cache_start = (uintptr_t)d->cache,
-        .cache_end = (uintptr_t)d->cache + CODE_CACHE_BYTES,
-        .faults = d->arena_faults,
-        .fault_count = &d->arena_fault_count,
-        .fast_fixups = d->arena_fast_fixups,
-        .fast_fixup_count = &d->arena_fast_fixup_count,
-        .stolen_mask = d->r->stolen_mask,
-        .sp_host_reg = (uint8_t)d->r->sp,
-    };
+    /* memop_ranges/min/max/nmemop_ranges are populated directly by dbt_emit_routines. */
+    a->arena_base = d->direct_arena_base;
+    a->arena_size = APPINE_DIRECT_ARENA_SIZE;
+    a->guard_bytes = APPINE_DIRECT_ARENA_GUARD;
+    a->cache_start = (uintptr_t)d->cache;
+    a->cache_end = (uintptr_t)d->cache + CODE_CACHE_BYTES;
+    a->faults = d->arena_faults;
+    a->fault_count = &d->arena_fault_count;
+    a->fast_fixups = d->arena_fast_fixups;
+    a->fast_fixup_count = &d->arena_fast_fixup_count;
+    a->stolen_mask = d->r->stolen_mask;
+    a->sp_host_reg = (uint8_t)d->r->sp;
 }
 
 struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
@@ -1436,12 +1454,15 @@ struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
     struct appine_dbt *d = best >= 0 ? pool_take((unsigned)best) : NULL;
     pthread_mutex_unlock(&pool.lock);
     if (d) {
-        if (d->direct_arena_base != arena_base &&
-            !init_direct_arena(d, arena_base, imm_lsb, imm_ones)) {
-            release(d);
-            return NULL;
+        bool need_routines = d->r != r;
+        if (d->direct_arena_base != arena_base) {
+            if (!init_direct_arena(d, arena_base, imm_lsb, imm_ones)) {
+                release(d);
+                return NULL;
+            }
+            need_routines = true;
         }
-        if (d->r != r) { /* an empty instance: regenerate the routines for this register set */
+        if (need_routines) { /* empty instance: regenerate routines for reg set / arena base */
             d->r = r;
             dbt_emit_routines(d);
         }
@@ -3119,6 +3140,8 @@ static void queue_relink(struct appine_dbt_thread *t, uint32_t *branch, const ui
  * (e.g. Firefox's libxul.so) do not fill the code cache with untaken cold branch targets. */
 #define PRETRANS_MAX_CACHE_WORDS ((size_t)(4u << 20) / 4)
 #define PRETRANS_MAX_BLOCKS 8192
+#define PRETRANS_DA_MAX_CACHE_WORDS ((size_t)(8u << 20) / 4)
+#define PRETRANS_DA_MAX_BLOCKS 16384
 
 /*
  * When post-publication conditional-branch relinking is disallowed (nthreads > 1 under CMODX),
@@ -3133,8 +3156,10 @@ static unsigned pretranslate_cond_targets(struct appine_dbt_thread *t, struct ap
     if (p->nhost > PRETRANS_MAX_HOST || p->nrelocs > PRETRANS_MAX_RELOCS ||
         p->nlinks > PRETRANS_MAX_LINKS)
         return 0;
-    if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) > PRETRANS_MAX_CACHE_WORDS ||
-        __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) > PRETRANS_MAX_BLOCKS)
+    size_t max_words = d->direct_arena_base ? PRETRANS_DA_MAX_CACHE_WORDS : PRETRANS_MAX_CACHE_WORDS;
+    size_t max_blocks = d->direct_arena_base ? PRETRANS_DA_MAX_BLOCKS : PRETRANS_MAX_BLOCKS;
+    if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) > max_words ||
+        __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) > max_blocks)
         return 0;
     uint64_t page = p->pc >> APPINE_PAGE_SHIFT;
     if (__atomic_load_n(&d->page_parked[page_bucket(page)], __ATOMIC_RELAXED))
@@ -4158,7 +4183,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             }
             /* fallthrough */
         case R_INTERP: {
-            if ((reason & REASON_MASK) == R_INTERP && !d->direct_arena_base && !t->private_only &&
+            if ((reason & REASON_MASK) == R_INTERP && !t->private_only &&
                 (!t->tag || in_shared(d, c->pc))) {
                 uint32_t kind = find_memop(d, c->pc);
                 if (kind && exec_memop(c, kind)) {

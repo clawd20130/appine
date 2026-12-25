@@ -1546,17 +1546,21 @@ static uint64_t trace_collect_hoist_cands(const struct appine_dbt *d, const stru
  * canonical Tier 1 ABI and zero-deopt side exits.
  */
 static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
-                             const struct trace_buf *tb, struct trace_hoist *hoist)
+                             const struct trace_buf *tb, struct trace_hoist *hoist,
+                             uint32_t *da_extra_ok_out)
 {
     hoist->ngroups = 0;
     hoist->slot_mask = 0;
     memset(hoist->step_slot, -1, tb->nsteps);
+    if (da_extra_ok_out)
+        *da_extra_ok_out = 0;
     if (!tb->is_loop || dbt_is_nogroup(d, tb->head_pc))
         return;
 
     struct hoist_cand cand[TRACE_MAX_INSNS];
     memset(cand, 0, tb->nsteps * sizeof(cand[0]));
     uint64_t inv_mask = trace_collect_hoist_cands(d, tb, cand);
+    bool is_da = d->direct_arena_base != 0;
 
     struct hoist_plan_group plans[TRACE_HOIST_PLAN_MAX];
     unsigned nplans = 0;
@@ -1670,6 +1674,8 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
             if (!trace_decode_step_memop(&tb->steps[j], &m))
                 continue;
             uint64_t addr = (uint64_t)cand[j].val;
+            if (is_da && addr > APPINE_DIRECT_ARENA_SIZE - cand[j].bytes)
+                continue;
             int joined = -1;
             int32_t joined_off = 0;
             for (unsigned p = 0; p < nplans; p++) {
@@ -1682,8 +1688,19 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
                 int64_t end = diff + (int64_t)cand[j].bytes;
                 int64_t nlo = diff < plans[p].lo ? diff : plans[p].lo;
                 int64_t nhi = end > plans[p].hi ? end : plans[p].hi;
-                if (nhi - nlo <= GROUP_SPAN && nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT &&
-                    diff > -GROUP_OFF_LIMIT && diff < GROUP_OFF_LIMIT &&
+                bool da_range_ok = true;
+                if (is_da) {
+                    if (nlo < 0 && (uint64_t)(-nlo) > base)
+                        da_range_ok = false;
+                    else {
+                        uint64_t lo_va = base + (uint64_t)nlo;
+                        uint64_t span = (uint64_t)(nhi - nlo);
+                        da_range_ok = base < APPINE_DIRECT_ARENA_SIZE &&
+                                      lo_va <= APPINE_DIRECT_ARENA_SIZE - span;
+                    }
+                }
+                if (da_range_ok && nhi - nlo <= GROUP_SPAN && nlo > -GROUP_OFF_LIMIT &&
+                    nlo < GROUP_OFF_LIMIT && diff > -GROUP_OFF_LIMIT && diff < GROUP_OFF_LIMIT &&
                     dbt_member_fits(x, &m, diff)) {
                     plans[p].lo = nlo;
                     plans[p].hi = nhi;
@@ -1715,48 +1732,155 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
         }
     }
 
-    if (!nplans)
+    if (!nplans && !da_extra_ok_out)
         return;
 
     /* Select up to TRACE_HOIST_MAX groups ranked by hoisted access count descending. */
     int8_t plan_to_slot[TRACE_HOIST_PLAN_MAX];
-    memset(plan_to_slot, -1, nplans);
-    for (unsigned slot = 0; slot < TRACE_HOIST_MAX && slot < nplans; slot++) {
-        int best = -1;
-        for (unsigned p = 0; p < nplans; p++) {
-            if (plan_to_slot[p] >= 0)
-                continue;
-            if (best < 0 || plans[p].count > plans[best].count ||
-                (plans[p].count == plans[best].count &&
-                 plans[p].kind != TRACE_HOIST_CONST && plans[best].kind == TRACE_HOIST_CONST))
-                best = (int)p;
+    if (nplans) {
+        memset(plan_to_slot, -1, nplans);
+        for (unsigned slot = 0; slot < TRACE_HOIST_MAX && slot < nplans; slot++) {
+            int best = -1;
+            for (unsigned p = 0; p < nplans; p++) {
+                if (plan_to_slot[p] >= 0)
+                    continue;
+                if (best < 0 || plans[p].count > plans[best].count ||
+                    (plans[p].count == plans[best].count &&
+                     plans[p].kind != TRACE_HOIST_CONST && plans[best].kind == TRACE_HOIST_CONST))
+                    best = (int)p;
+            }
+            if (best < 0)
+                break;
+            plan_to_slot[best] = (int8_t)slot;
+            hoist->groups[slot] = (struct trace_hoist_group){
+                .kind = plans[best].kind,
+                .rn = plans[best].rn,
+                .rm = plans[best].rm,
+                .option = plans[best].option,
+                .shift = plans[best].shift,
+                .slot = (uint8_t)slot,
+                .write = plans[best].write,
+                .lo = (int32_t)plans[best].lo,
+                .anchor = (int32_t)plans[best].anchor,
+                .bytes = (uint32_t)(plans[best].hi - plans[best].lo),
+                .kval = plans[best].kval,
+            };
+            hoist->slot_mask |= (uint8_t)(1u << slot);
+            hoist->ngroups++;
         }
-        if (best < 0)
-            break;
-        plan_to_slot[best] = (int8_t)slot;
-        hoist->groups[slot] = (struct trace_hoist_group){
-            .kind = plans[best].kind,
-            .rn = plans[best].rn,
-            .rm = plans[best].rm,
-            .option = plans[best].option,
-            .shift = plans[best].shift,
-            .slot = (uint8_t)slot,
-            .write = plans[best].write,
-            .lo = (int32_t)plans[best].lo,
-            .anchor = (int32_t)plans[best].anchor,
-            .bytes = (uint32_t)(plans[best].hi - plans[best].lo),
-            .kval = plans[best].kval,
-        };
-        hoist->slot_mask |= (uint8_t)(1u << slot);
-        hoist->ngroups++;
     }
 
     for (unsigned j = 0; j < tb->nsteps; j++) {
         if (cand_plan[j] >= 0 && plan_to_slot[cand_plan[j]] >= 0) {
             hoist->step_slot[j] = plan_to_slot[cand_plan[j]];
             hoist->step_off[j] = cand_off[j];
+        } else if (da_extra_ok_out && cand[j].kind == HOIST_CAND_REG && cand[j].base_reg < 32 &&
+                   ((inv_mask >> cand[j].base_reg) & 1u)) {
+            /* Direct Arena loop-invariant base not covered by a hoisted dbt_groups[] slot (e.g.,
+             * > TRACE_HOIST_MAX bases or > GROUP_SPAN offset spread): validate once in pre-header
+             * to seed x->arena_ok_mask across loop iterations. */
+            *da_extra_ok_out |= UINT32_C(1) << cand[j].base_reg;
         }
     }
+}
+
+static inline void emit_trace_hoist_sp_check(struct xlate *x, uint64_t head_pc, bool *sp_checked)
+{
+    if (*sp_checked)
+        return;
+    emit(x, enc_and_low(T1, SP_HOST, 4));
+    emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
+    *sp_checked = true;
+}
+
+/* Load a non-constant hoisted group's base address (TPIDR, SP, GPR, or M_REG) into a host register,
+ * checking 16 B SP alignment once if `g->rn == 31`. */
+static unsigned emit_trace_hoist_base(struct xlate *x, const struct trace_hoist_group *g,
+                                      uint64_t head_pc, bool *sp_checked)
+{
+    if (g->rn == 31)
+        emit_trace_hoist_sp_check(x, head_pc, sp_checked);
+    unsigned base;
+    if (g->rn == HOIST_BASE_TPIDR) {
+        emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, tpidr_el0)));
+        base = T0;
+    } else if (g->rn == 31) {
+        base = SP_HOST;
+    } else if (is_stolen(g->rn)) {
+        emit_load_guest(x, T0, g->rn);
+        base = T0;
+    } else {
+        base = g->rn;
+    }
+    if (g->kind == TRACE_HOIST_MREG) {
+        unsigned idx = g->rm;
+        if (idx != 31 && is_stolen(idx)) {
+            emit_load_guest(x, T1, idx);
+            idx = T1;
+        }
+        emit(x, enc_add_ext(T0, base, idx, g->option, g->shift));
+        base = T0;
+    }
+    return base;
+}
+
+/* Emit NZCV-free Direct Arena pre-header checks for hoisted groups and loop-invariant bases:
+ * validates `< 32 GiB` once per hoisted base, stores `base | H_BASE` into cpu->dbt_groups[slot],
+ * and seeds `arena_ok_mask` / `sp_aligned` for loop-entry iterations. On failure exits R_UNGROUP
+ * at head_pc before mutating any guest state. */
+static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
+                                                    const struct trace_hoist *hoist,
+                                                    uint32_t da_extra_ok, uint64_t head_pc,
+                                                    uint32_t *loop_arena_ok_out,
+                                                    bool *loop_sp_aligned_out)
+{
+    bool sp_checked = false;
+    uint32_t loop_arena_ok = 0;
+    uint64_t h_base = x->d->direct_arena_base;
+    unsigned imm_lsb = x->d->direct_arena_imm_lsb;
+    unsigned imm_ones = x->d->direct_arena_imm_ones;
+
+    for (unsigned h = 0; h < hoist->ngroups; h++) {
+        const struct trace_hoist_group *g = &hoist->groups[h];
+        if (g->kind == TRACE_HOIST_CONST) {
+            emit_mov_const(x, T2, g->kval | h_base);
+        } else {
+            unsigned base = emit_trace_hoist_base(x, g, head_pc, &sp_checked);
+            unsigned addr_reg = base;
+            if (g->lo != 0) {
+                emit_add_const(x, T0, base, g->lo);
+                addr_reg = T0;
+            }
+            emit(x, enc_lsr_imm(T1, addr_reg, APPINE_DIRECT_ARENA_BITS));
+            emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
+            emit(x, enc_orr_imm_run(T2, addr_reg, imm_lsb, imm_ones));
+            if (g->anchor != g->lo)
+                emit_add_const(x, T2, T2, (int64_t)g->anchor - (int64_t)g->lo);
+            if (g->kind == TRACE_HOIST_REG && g->rn < 32 && g->lo == 0)
+                loop_arena_ok |= UINT32_C(1) << g->rn;
+        }
+        emit(x, enc_str_x(T2, CTX, offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)g->slot));
+    }
+
+    for (uint32_t bits = da_extra_ok & ~loop_arena_ok; bits; bits &= bits - 1) {
+        unsigned r = (unsigned)__builtin_ctz(bits);
+        if (r == 31)
+            emit_trace_hoist_sp_check(x, head_pc, &sp_checked);
+        unsigned base = r == 31 ? SP_HOST : r;
+        if (r < 31 && is_stolen(r)) {
+            emit_load_guest(x, T0, r);
+            base = T0;
+        }
+        emit(x, enc_lsr_imm(T1, base, APPINE_DIRECT_ARENA_BITS));
+        emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
+        loop_arena_ok |= UINT32_C(1) << r;
+    }
+
+    dbt_grp_reset(x);
+    dbt_tmp_reset(x);
+    dbt_fwd_reset(x);
+    *loop_arena_ok_out = loop_arena_ok;
+    *loop_sp_aligned_out = sp_checked;
 }
 
 /* Emit NZCV-free pre-header Soft-TLB checks for all hoisted groups, storing host bases in
@@ -1777,36 +1901,11 @@ static void emit_trace_hoist_preheader(struct xlate *x, const struct trace_hoist
             emit(x, enc_add_lsl(T2, T2, T0, 0));
             emit_add_const(x, T2, T2, -(int64_t)g->lo);
         } else {
-            if (g->rn == 31 && !sp_checked) {
-                emit(x, enc_and_low(T1, SP_HOST, 4));
-                emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
-                sp_checked = true;
+            unsigned base = emit_trace_hoist_base(x, g, head_pc, &sp_checked);
+            if (sp_checked)
                 x->sp_aligned = true;
-            }
-            unsigned base;
-            if (g->rn == HOIST_BASE_TPIDR) {
-                emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, tpidr_el0)));
-                base = T0;
-            } else if (g->rn == 31) {
-                base = SP_HOST;
-            } else if (is_stolen(g->rn)) {
-                emit_load_guest(x, T0, g->rn);
-                base = T0;
-            } else {
-                base = g->rn;
-            }
-            bool in_granule = false;
-            if (g->kind == TRACE_HOIST_MREG) {
-                unsigned idx = g->rm;
-                if (idx != 31 && is_stolen(idx)) {
-                    emit_load_guest(x, T1, idx);
-                    idx = T1;
-                }
-                emit(x, enc_add_ext(T0, base, idx, g->option, g->shift));
-                base = T0;
-            } else {
-                in_granule = g->rn == 31 && (g->lo & 15) + g->bytes <= 16;
-            }
+            bool in_granule = g->kind != TRACE_HOIST_MREG && g->rn == 31 &&
+                              (g->lo & 15) + g->bytes <= 16;
             unsigned addr_reg = T0;
             bool last_ready =
                 dbt_emit_address_imm_reg(x, base, g->lo, g->bytes, in_granule, &addr_reg);
@@ -1901,13 +2000,9 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     dbt_tmp_reset(x);
     dbt_fwd_reset(x);
 
-    if (d->direct_arena_base) {
-        tb->hoist.ngroups = 0;
-        tb->hoist.slot_mask = 0;
-    } else {
-        trace_plan_hoist(d, x, tb, &tb->hoist);
-    }
-    if (!worthwhile && tb->hoist.ngroups == 0) {
+    uint32_t da_extra_ok = 0;
+    trace_plan_hoist(d, x, tb, &tb->hoist, d->direct_arena_base ? &da_extra_ok : NULL);
+    if (!worthwhile && tb->hoist.ngroups == 0 && da_extra_ok == 0) {
         x->trace = NULL;
         return false;
     }
@@ -1938,21 +2033,36 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
 
     uint32_t *loop_entry = x->buf;
     uint16_t loop_off = 0;
-    if (tb->hoist.ngroups > 0) {
-        emit_trace_hoist_preheader(x, &tb->hoist, tb->head_pc);
+    uint32_t da_loop_arena_ok = 0;
+    bool da_loop_sp_aligned = false;
+    bool need_preheader = tb->hoist.ngroups > 0 || da_extra_ok != 0 || (tb->is_loop && uses_fp);
+    if (need_preheader) {
+        if (tb->hoist.ngroups > 0 || da_extra_ok != 0) {
+            if (d->direct_arena_base)
+                emit_trace_hoist_preheader_direct_arena(x, &tb->hoist, da_extra_ok, tb->head_pc,
+                                                        &da_loop_arena_ok, &da_loop_sp_aligned);
+            else
+                emit_trace_hoist_preheader(x, &tb->hoist, tb->head_pc);
+        }
         if (x->n <= ENTRY_CHECK_WORDS || x->n >= MAX_BLOCK_WORDS) {
             x->trace = NULL;
             return false;
         }
         loop_entry = here(x);
         loop_off = (uint16_t)x->n;
-        /* Internal back-edge kick check: skips pre-header while keeping loop kickable and
-         * retirement-visible (dbt_retire_flush patches code[loop_off] alongside code[0]). */
+        /* Internal back-edge kick check: skips pre-header and dbt_fp_loaded check while keeping
+         * the loop kickable and retirement-visible (dbt_retire_flush patches code[loop_off]). */
         emit_trace_kick_check(x, tb->head_pc);
-        x->hoist = &tb->hoist;
-        for (unsigned j = 0; j < tb->nsteps; j++) {
-            if (tb->hoist.step_slot[j] >= 0)
-                x->grouped_bits[j >> 6] |= UINT64_C(1) << (j & 63);
+        if (d->direct_arena_base) {
+            x->arena_ok_mask = da_loop_arena_ok;
+            x->sp_aligned = da_loop_sp_aligned;
+        }
+        if (tb->hoist.ngroups > 0) {
+            x->hoist = &tb->hoist;
+            for (unsigned j = 0; j < tb->nsteps; j++) {
+                if (tb->hoist.step_slot[j] >= 0)
+                    x->grouped_bits[j >> 6] |= UINT64_C(1) << (j & 63);
+            }
         }
     }
 

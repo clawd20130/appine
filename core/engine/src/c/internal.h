@@ -405,6 +405,15 @@ struct appine_arena_fast_fixup {
     uint8_t pad[3];
 };
 
+#define ARENA_MEMOP_MAX_RANGES 8u
+
+struct appine_arena_memop_range {
+    uint32_t start_word;
+    uint32_t end_word;
+    uint16_t borrow_mask;
+    uint16_t pad;
+};
+
 struct appine_arena_guard_ctx {
     uint64_t arena_base;
     uint64_t arena_size;
@@ -415,8 +424,12 @@ struct appine_arena_guard_ctx {
     const _Atomic size_t *fault_count;
     const struct appine_arena_fast_fixup *fast_fixups;
     const _Atomic size_t *fast_fixup_count;
+    struct appine_arena_memop_range memop_ranges[ARENA_MEMOP_MAX_RANGES];
+    uint32_t memop_min_word;
+    uint32_t memop_max_word;
     uint32_t stolen_mask;
     uint8_t sp_host_reg;
+    uint8_t nmemop_ranges;
 };
 
 /*
