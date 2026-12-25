@@ -870,25 +870,14 @@ pub fn map_memfd(fd: i32, len: usize) -> Result<NonNull<u8>, i32> {
 /// Punches a zeroed hole in `fd` at `[offset, offset + len)` without changing its size.
 /// Retries automatically on `EINTR`.
 pub fn punch_hole(fd: i32, offset: u64, len: u64) -> Result<(), i32> {
-    let off = libc::off_t::try_from(offset).map_err(|_| libc::EINVAL)?;
-    let size = libc::off_t::try_from(len).map_err(|_| libc::EINVAL)?;
-    loop {
-        let rc = unsafe {
-            libc::fallocate(
-                fd,
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                off,
-                size,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let errno = last_errno();
-        if errno != libc::EINTR {
-            return Err(errno);
-        }
-    }
+    libc::off_t::try_from(offset).map_err(|_| libc::EINVAL)?;
+    libc::off_t::try_from(len).map_err(|_| libc::EINVAL)?;
+    fallocate(
+        fd,
+        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+        offset,
+        len,
+    )
 }
 
 fn lseek_raw(fd: std::os::fd::RawFd, offset: libc::off_t, whence: libc::c_int) -> Result<u64, i32> {

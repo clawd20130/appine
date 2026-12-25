@@ -713,18 +713,17 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
         Tier::Interpreter => (None, None),
-        Tier::Dbt => {
+        Tier::Dbt | Tier::DirectArena => {
             let state = task.state.borrow();
             let mut mm = state.mm.borrow_mut();
-            let space = mm.code_space(&k.code_groups, k.dbt_cache.as_ref());
-            (space, mm.take_disk_loads())
-        }
-        Tier::DirectArena => {
-            let state = task.state.borrow();
-            let mut mm = state.mm.borrow_mut();
-            let mut arenas = k.direct_arenas.borrow_mut();
-            let space =
-                mm.code_space_with_arenas(&k.code_groups, k.dbt_cache.as_ref(), Some(&mut arenas));
+            let mut arenas = tier
+                .uses_direct_arena()
+                .then(|| k.direct_arenas.borrow_mut());
+            let space = mm.code_space_with_arenas(
+                &k.code_groups,
+                k.dbt_cache.as_ref(),
+                arenas.as_deref_mut(),
+            );
             (space, mm.take_disk_loads())
         }
     };

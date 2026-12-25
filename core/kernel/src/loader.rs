@@ -678,8 +678,11 @@ pub fn load(
     load_with_arena(mm, file, args, false, read_interp)
 }
 
-/// Like [`load`], enabling the 32 GiB Direct Arena layout when `direct_arena` is true and the
-/// program fits inside the arena.
+/// Loads ELF file `file` into `mm` and builds the initial stack by Linux's conventions, enabling
+/// the 32 GiB Direct Arena layout when `direct_arena` is true and the program fits inside the
+/// arena.
+///
+/// When the program has `PT_INTERP`, `read_interp` reads the interpreter file by guest path.
 pub fn load_with_arena(
     mm: &mut Mm,
     file: &Executable,

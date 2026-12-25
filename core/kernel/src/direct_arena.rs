@@ -23,7 +23,7 @@ pub(crate) const ARENA_SIZE: u64 = 32 << 30;
 /// Guard band reserved `PROT_NONE` immediately below `H_BASE` and above `H_BASE + ARENA_SIZE`.
 /// Any inline immediate offset (`|imm| <= 32 KiB`) or unaligned access near 0 or `32 GiB`
 /// traps safely inside these guard bands instead of escaping into host memory.
-pub(crate) const GUARD_BYTES: u64 = 64 << 10;
+const GUARD_BYTES: u64 = 64 << 10;
 
 /// Top of the guest user address space for Direct Arena eligible processes (`32 GiB`).
 pub(crate) const STACK_TOP_DIRECT: u64 = ARENA_SIZE;
@@ -44,7 +44,7 @@ pub(crate) const WRITABLE_FILE_MEMFD_MAX: u64 = 64 << 20;
 
 /// Maximum number of concurrent `32 GiB` arena slots reserved from the host's 39-bit VA space
 /// (`4 * 32 GiB = 128 GiB` out of `512 GiB`).
-pub(crate) const MAX_SLOTS: usize = 4;
+const MAX_SLOTS: usize = 4;
 
 /// Candidate `H_BASE` addresses: every entry has bits `[34:0] == 0`, fits inside Android's
 /// 39-bit (`512 GiB`) host VA space with `±GUARD_BYTES`, and is a contiguous bit run encodable as
@@ -125,6 +125,8 @@ fn reserve_slot_raw(base: u64) -> bool {
     const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
     let start = (base - GUARD_BYTES) as *mut libc::c_void;
     let total = (ARENA_SIZE + 2 * GUARD_BYTES) as usize;
+    // SAFETY: `MAP_FIXED_NOREPLACE` fails with `EEXIST` instead of clobbering existing host
+    // mappings; `[base - GUARD_BYTES, base + ARENA_SIZE + GUARD_BYTES)` stays `PROT_NONE`.
     let ptr = unsafe {
         libc::mmap(
             start,
@@ -139,10 +141,28 @@ fn reserve_slot_raw(base: u64) -> bool {
         return false;
     }
     if ptr != start {
+        // SAFETY: `ptr` was just returned by `mmap` with length `total` and never exposed.
         unsafe { libc::munmap(ptr, total) };
         return false;
     }
     true
+}
+
+/// Overwrites `[addr, addr + len)` inside a reserved Direct Arena window with `PROT_NONE`.
+fn reset_prot_none(addr: u64, len: u64) -> bool {
+    // SAFETY: `[addr, addr + len)` lies within an active `ArenaLease`'s reserved 32 GiB window;
+    // `MAP_FIXED` atomically replaces only that slice with `PROT_NONE` without releasing the slot.
+    let ptr = unsafe {
+        libc::mmap(
+            addr as *mut libc::c_void,
+            len as usize,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    ptr != libc::MAP_FAILED
 }
 
 impl ArenaPool {
@@ -151,7 +171,7 @@ impl ArenaPool {
             return;
         }
         self.initialized = true;
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         for &base in CANDIDATE_BASES {
@@ -204,7 +224,7 @@ impl ArenaPool {
 
 /// Number of reserved Direct Arena slots currently available in this process.
 #[cfg(test)]
-pub(crate) fn reserved_slot_count() -> usize {
+fn reserved_slot_count() -> usize {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.ensure_init();
     pool.slots.len()
@@ -292,6 +312,8 @@ impl ArenaLease {
         } else {
             libc::MAP_PRIVATE | libc::MAP_FIXED
         };
+        // SAFETY: `[self.base + gva, self.base + end)` lies within this lease's reserved 32 GiB
+        // window, `fd` is a valid descriptor supplied by the caller, and `hp` never grants EXEC.
         let ptr = unsafe {
             libc::mmap(
                 target,
@@ -336,6 +358,8 @@ impl ArenaLease {
                 let lo = gva.max(s);
                 let hi = end.min(e);
                 if lo < hi && old_hp != hp {
+                    // SAFETY: `[self.base + lo, self.base + hi)` is a currently mirrored
+                    // sub-interval inside this lease's reserved 32 GiB window.
                     let rc = unsafe {
                         libc::mprotect(
                             (self.base + lo) as *mut libc::c_void,
@@ -382,24 +406,9 @@ impl ArenaLease {
         for (s, e, hp) in overlaps {
             let lo = gva.max(s);
             let hi = end.min(e);
-            if lo < hi {
-                let ptr = unsafe {
-                    libc::mmap(
-                        (self.base + lo) as *mut libc::c_void,
-                        (hi - lo) as usize,
-                        libc::PROT_NONE,
-                        libc::MAP_PRIVATE
-                            | libc::MAP_ANONYMOUS
-                            | libc::MAP_NORESERVE
-                            | libc::MAP_FIXED,
-                        -1,
-                        0,
-                    )
-                };
-                if ptr == libc::MAP_FAILED {
-                    ok = false;
-                    continue;
-                }
+            if lo < hi && !reset_prot_none(self.base + lo, hi - lo) {
+                ok = false;
+                continue;
             }
             map.remove(&s);
             if s < lo {
@@ -417,18 +426,8 @@ impl ArenaLease {
     ///
     /// Returns `true` on success; on `MAP_FAILED`, leaves `self.mirrored` intact and returns
     /// `false` so `Drop` leaks the poisoned slot rather than recycling it to another process.
-    pub(crate) fn unmirror_all(&self) -> bool {
-        let ptr = unsafe {
-            libc::mmap(
-                self.base as *mut libc::c_void,
-                ARENA_SIZE as usize,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
+    fn unmirror_all(&self) -> bool {
+        if !reset_prot_none(self.base, ARENA_SIZE) {
             return false;
         }
         self.mirrored.borrow_mut().clear();
@@ -621,6 +620,22 @@ mod tests {
     /// Serialize arena pool tests since `POOL` is process-global.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Creates a shared `Mm` with Direct Arena layout enabled and a live arena lease attached.
+    fn new_arena_mm(owners: &mut ArenaOwners) -> (std::rc::Rc<crate::cell::RefCell<Mm>>, u64) {
+        let mm_rc = Mm::new().into_shared();
+        let base = {
+            let mut mm = mm_rc.borrow_mut();
+            mm.enable_direct_arena_layout();
+            let lease = owners.acquire_or_evict(mm.id).expect("arena slot");
+            let base = lease.base();
+            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
+            // Attach lease directly to verify mirroring on x86_64 as well as aarch64.
+            mm.attach_direct_arena_for_test(lease);
+            base
+        };
+        (mm_rc, base)
+    }
+
     #[test]
     fn tier_capabilities_match_execution_modes() {
         use crate::process::Tier;
@@ -640,7 +655,7 @@ mod tests {
     #[test]
     fn pool_reserves_and_reuses_slots_cleanly() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let n = reserved_slot_count();
@@ -666,19 +681,13 @@ mod tests {
     #[test]
     fn vma_mirroring_brk_mprotect_mremap_munmap_and_discard() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut owners = ArenaOwners::default();
-        let mm_rc = Mm::new().into_shared();
+        let (mm_rc, base) = new_arena_mm(&mut owners);
         {
             let mut mm = mm_rc.borrow_mut();
-            mm.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(mm.id).expect("arena slot");
-            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
-            let base = lease.base();
-            // Attach lease directly to verify mirroring on x86_64 as well as aarch64.
-            mm.attach_direct_arena_for_test(lease);
 
             // 1. Anonymous mmap mirrored coherently between H_BASE+gva and kernel read/write.
             let rw = prot::READ | prot::WRITE;
@@ -774,25 +783,15 @@ mod tests {
     #[test]
     fn fork_cow_isolates_parent_arena_and_child_soft_mmu() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut owners = ArenaOwners::default();
-        let parent_rc = Mm::new().into_shared();
         let rw = prot::READ | prot::WRITE;
-        let len = 256 * 1024; // > LEND_ALL_MAX (64 KiB): exercises memfd_resident_pages!
-        let (addr, base) = {
+        let len = 256 * 1024; // > LEND_ALL_MAX (64 KiB): exercises memfd_touched_pages!
+        let (parent_rc, base) = new_arena_mm(&mut owners);
+        let addr = {
             let mut parent = parent_rc.borrow_mut();
-            parent.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(parent.id).expect("arena slot");
-            let base = lease.base();
-            owners.record(
-                lease.slot_idx(),
-                parent.id,
-                std::rc::Rc::downgrade(&parent_rc),
-            );
-            parent.attach_direct_arena_for_test(lease);
-
             let addr = parent
                 .mmap(0, len, rw, flags::MAP_PRIVATE | flags::MAP_ANONYMOUS, None)
                 .unwrap();
@@ -807,7 +806,7 @@ mod tests {
                         .write_volatile(0xaa00_0000_0000_0000 | page);
                 }
             }
-            (addr, base)
+            addr
         };
 
         let child_rc = parent_rc.borrow_mut().fork().expect("fork");
@@ -851,17 +850,13 @@ mod tests {
     #[test]
     fn mapping_above_32g_demotes_arena_and_idle_eviction_reclaims_slot() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut owners = ArenaOwners::default();
-        let mm_rc = Mm::new().into_shared();
+        let (mm_rc, _) = new_arena_mm(&mut owners);
         {
             let mut mm = mm_rc.borrow_mut();
-            mm.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(mm.id).expect("slot");
-            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
-            mm.attach_direct_arena_for_test(lease);
             assert_ne!(mm.direct_arena_base(), 0);
             let gen_before = mm.generations().space.load(Ordering::SeqCst);
 
@@ -885,14 +880,7 @@ mod tests {
         let n = reserved_slot_count();
         let mut sleepers = Vec::new();
         for _ in 0..n {
-            let s_rc = Mm::new().into_shared();
-            {
-                let mut s = s_rc.borrow_mut();
-                s.enable_direct_arena_layout();
-                let lease = owners.acquire_or_evict(s.id).expect("slot");
-                owners.record(lease.slot_idx(), s.id, std::rc::Rc::downgrade(&s_rc));
-                s.attach_direct_arena_for_test(lease);
-            }
+            let (s_rc, _) = new_arena_mm(&mut owners);
             sleepers.push(s_rc);
         }
         let first_base = sleepers[0].borrow().direct_arena_base();
@@ -911,27 +899,17 @@ mod tests {
     #[test]
     fn large_private_anon_fault_per_leaf_span_survives_fork() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut owners = ArenaOwners::default();
-        let parent_rc = Mm::new().into_shared();
         let rw = prot::READ | prot::WRITE;
         let len = 8 * crate::mm::LEAF_SPAN;
         let num_pages = len / PAGE_SIZE;
 
-        let (addr, base, fault_count) = {
+        let (parent_rc, base) = new_arena_mm(&mut owners);
+        let (addr, fault_count) = {
             let mut parent = parent_rc.borrow_mut();
-            parent.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(parent.id).expect("arena slot");
-            let base = lease.base();
-            owners.record(
-                lease.slot_idx(),
-                parent.id,
-                std::rc::Rc::downgrade(&parent_rc),
-            );
-            parent.attach_direct_arena_for_test(lease);
-
             let addr = parent
                 .mmap(0, len, rw, flags::MAP_PRIVATE | flags::MAP_ANONYMOUS, None)
                 .unwrap();
@@ -951,7 +929,7 @@ mod tests {
                     ((base + gva) as *mut u64).write_volatile(0xA500_0000_0000_0000 | page);
                 }
             }
-            (addr, base, fault_count)
+            (addr, fault_count)
         };
 
         let child_rc = parent_rc.borrow_mut().fork().expect("fork");
@@ -987,27 +965,17 @@ mod tests {
     #[test]
     fn large_private_anon_mprotect_cycle_keeps_unfaulted_pages_trapping() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut owners = ArenaOwners::default();
-        let parent_rc = Mm::new().into_shared();
         let rw = prot::READ | prot::WRITE;
         let len = 8 * crate::mm::LEAF_SPAN;
         let page512_off = crate::mm::LEAF_SPAN;
 
-        let (addr, base) = {
+        let (parent_rc, base) = new_arena_mm(&mut owners);
+        let addr = {
             let mut parent = parent_rc.borrow_mut();
-            parent.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(parent.id).expect("arena slot");
-            let base = lease.base();
-            owners.record(
-                lease.slot_idx(),
-                parent.id,
-                std::rc::Rc::downgrade(&parent_rc),
-            );
-            parent.attach_direct_arena_for_test(lease);
-
             let addr = parent
                 .mmap(0, len, rw, flags::MAP_PRIVATE | flags::MAP_ANONYMOUS, None)
                 .unwrap();
@@ -1047,7 +1015,7 @@ mod tests {
             unsafe {
                 ((base + addr + page512_off) as *mut u64).write_volatile(0x4444_5555_6666_0200);
             }
-            (addr, base)
+            addr
         };
 
         let child_rc = parent_rc.borrow_mut().fork().expect("fork");
@@ -1109,7 +1077,7 @@ mod tests {
     fn private_file_memfd_discard_release_and_refresh_extent() {
         use std::io::Write;
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut file = appine_hal::memfd(c"direct-arena-pf").unwrap();
@@ -1118,14 +1086,9 @@ mod tests {
         let raw = file.as_raw_fd();
 
         let mut owners = ArenaOwners::default();
-        let mm_rc = Mm::new().into_shared();
+        let (mm_rc, base) = new_arena_mm(&mut owners);
         {
             let mut mm = mm_rc.borrow_mut();
-            mm.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(mm.id).expect("arena slot");
-            let base = lease.base();
-            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
-            mm.attach_direct_arena_for_test(lease);
 
             // Map 2 pages RW PrivateFile over a 1-page file -> converted to memfd.
             let rw = prot::READ | prot::WRITE;
@@ -1190,7 +1153,7 @@ mod tests {
     fn write_force_unmirrors_read_only_non_memfd_private_file() {
         use std::io::Write;
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut file = appine_hal::memfd(c"direct-arena-ro-pf").unwrap();
@@ -1199,14 +1162,9 @@ mod tests {
         let raw = file.as_raw_fd();
 
         let mut owners = ArenaOwners::default();
-        let mm_rc = Mm::new().into_shared();
+        let (mm_rc, base) = new_arena_mm(&mut owners);
         {
             let mut mm = mm_rc.borrow_mut();
-            mm.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(mm.id).expect("arena slot");
-            let base = lease.base();
-            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
-            mm.attach_direct_arena_for_test(lease);
 
             let addr = mm
                 .mmap(
@@ -1303,7 +1261,7 @@ mod tests {
     #[test]
     fn demote_and_fork_restore_mmap_top_above_32g() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let parent_rc = Mm::new().into_shared();
@@ -1349,7 +1307,7 @@ mod tests {
     #[test]
     fn note_mirrored_coalesces_left_adjacent_same_prot() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let lease = ArenaLease::try_acquire().expect("arena slot");
@@ -1367,21 +1325,14 @@ mod tests {
     #[test]
     fn arena_owners_prunes_self_demoted_entries_before_evicting() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let mut owners = ArenaOwners::default();
         let n = reserved_slot_count();
         let mut live = Vec::new();
         for _ in 0..n {
-            let mm_rc = Mm::new().into_shared();
-            {
-                let mut mm = mm_rc.borrow_mut();
-                mm.enable_direct_arena_layout();
-                let lease = owners.acquire_or_evict(mm.id).expect("slot");
-                owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
-                mm.attach_direct_arena_for_test(lease);
-            }
+            let (mm_rc, _) = new_arena_mm(&mut owners);
             live.push(mm_rc);
         }
         // Self-demote the oldest owner WITHOUT calling owners.remove().
