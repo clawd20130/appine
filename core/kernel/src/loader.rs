@@ -31,6 +31,7 @@ const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_NOTE: u32 = 4;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 /// The type of the GNU build ID note (`.note.gnu.build-id`), with name "GNU".
 const NT_GNU_BUILD_ID: u32 = 3;
@@ -391,6 +392,8 @@ struct Elf<'a> {
     /// The interpreter's GNU build ID note, used to place `ET_DYN` interpreters in a canonical
     /// virtual-address slot independent of `RLIMIT_STACK` and vDSO size.
     build_id: Option<Vec<u8>>,
+    /// Unbiased end address (`p_vaddr + p_memsz`) of `PT_GNU_RELRO` when non-empty.
+    relro_end: Option<u64>,
     /// Mapping it fails as Linux's would after the point of no return ([`Image::doomed`]).
     doomed: bool,
 }
@@ -435,6 +438,7 @@ impl<'a> Elf<'a> {
             segments: Vec::new(),
             go: false,
             build_id: None,
+            relro_end: None,
             doomed: interpreter && e_type != ET_EXEC && e_type != ET_DYN,
         };
         if phoff.checked_add(phnum * PHDR_SIZE).is_none() {
@@ -472,6 +476,11 @@ impl<'a> Elf<'a> {
                     }
                     let end = range.iter().position(|&b| b == 0).unwrap_or(range.len());
                     elf.interp = Some(range[..end].to_vec());
+                }
+                PT_GNU_RELRO if memsz > 0 => {
+                    if let Some(end) = vaddr.checked_add(memsz) {
+                        elf.relro_end = Some(end);
+                    }
                 }
                 PT_GNU_PROPERTY => {
                     // parse_elf_properties reads the selected image's last property header.
@@ -583,14 +592,67 @@ impl<'a> Elf<'a> {
 
     /// The page range `[start, end)` the segments cover (without the bias); `(0, 0)` with none.
     fn span(&self) -> (u64, u64) {
-        let lo = self.segments.iter().map(|s| s.vaddr).min().unwrap_or(0) & !(PAGE_SIZE - 1);
+        self.span_for(PAGE_SIZE)
+    }
+
+    /// The `page_size`-aligned range `[start, end)` the segments cover (without the bias).
+    fn span_for(&self, page_size: u64) -> (u64, u64) {
+        let lo = self.segments.iter().map(|s| s.vaddr).min().unwrap_or(0) & !(page_size - 1);
         let hi = self
             .segments
             .iter()
             .map(|s| s.vaddr + s.memsz)
             .max()
             .unwrap_or(0);
-        (lo, hi.next_multiple_of(PAGE_SIZE))
+        (lo, hi.next_multiple_of(page_size))
+    }
+
+    /// Verifies that an ELF image can be safely mapped natively on a host kernel with page size
+    /// `host_page` (e.g. 16 KiB or 64 KiB) without conflicting segment protections or misaligned
+    /// file/RELRO boundaries; callers fall back to DBT (4 KiB soft-MMU) when this fails.
+    fn check_native_page_size(&self, host_page: u64, bias: u64) -> Result<(), LoadError> {
+        if host_page <= PAGE_SIZE {
+            return Ok(());
+        }
+        let mask = host_page - 1;
+        for (i, a) in self.segments.iter().enumerate() {
+            let a_vaddr = bias
+                .checked_add(a.vaddr)
+                .ok_or(LoadError::Unsupported("native segment overflow"))?;
+            if a.filesz > 0 && ((a_vaddr ^ a.offset as u64) & mask) != 0 {
+                return Err(LoadError::Unsupported(
+                    "native ELF segment misaligned for host page size",
+                ));
+            }
+            let a_start = a_vaddr & !mask;
+            let a_end = a_vaddr
+                .checked_add(a.memsz)
+                .and_then(|e| e.checked_next_multiple_of(host_page))
+                .ok_or(LoadError::Unsupported("native segment end overflow"))?;
+            for b in &self.segments[i + 1..] {
+                let b_vaddr = bias
+                    .checked_add(b.vaddr)
+                    .ok_or(LoadError::Unsupported("native segment overflow"))?;
+                let b_start = b_vaddr & !mask;
+                let b_end = b_vaddr
+                    .checked_add(b.memsz)
+                    .and_then(|e| e.checked_next_multiple_of(host_page))
+                    .ok_or(LoadError::Unsupported("native segment end overflow"))?;
+                if a_start < b_end && b_start < a_end && a.prot != b.prot {
+                    return Err(LoadError::Unsupported(
+                        "native ELF segments share host page with different protections",
+                    ));
+                }
+            }
+        }
+        if let Some(relro_end) = self.relro_end
+            && (bias.wrapping_add(relro_end) & mask) != 0
+        {
+            return Err(LoadError::Unsupported(
+                "native ELF PT_GNU_RELRO end misaligned for host page size",
+            ));
+        }
+        Ok(())
     }
 
     /// Maps one segment ([`Elf::map`]).
@@ -765,13 +827,20 @@ pub(crate) struct NativeElfPlan {
 }
 
 impl<'a> Prepared<'a> {
-    /// Plans ELF + interpreter loading inside the Native Execution Backend's `< 256 GiB` window.
-    pub(crate) fn plan_native(&self) -> Result<NativeElfPlan, LoadError> {
+    /// Plans ELF + interpreter loading inside the Native Execution Backend's `< 256 GiB` window
+    /// for a host kernel with page size `host_page`.
+    pub(crate) fn plan_native_with_page_size(
+        &self,
+        host_page: u64,
+    ) -> Result<NativeElfPlan, LoadError> {
+        if host_page < PAGE_SIZE || !host_page.is_power_of_two() {
+            return Err(LoadError::Unsupported("invalid host page size"));
+        }
         let exe = &self.exe;
         if exe.doomed {
             return Err(LoadError::Malformed("doomed ELF"));
         }
-        let (lo, hi) = exe.span();
+        let (lo, hi) = exe.span_for(host_page);
         let main_bias = match exe.e_type {
             ET_DYN if lo <= crate::native::ET_DYN_BASE => crate::native::ET_DYN_BASE - lo,
             _ => 0,
@@ -782,6 +851,7 @@ impl<'a> Prepared<'a> {
             .ok_or(LoadError::Unsupported(
                 "native main ELF exceeds guest window",
             ))?;
+        exe.check_native_page_size(host_page, main_bias)?;
 
         let mut segments = Vec::new();
         let mut push_segs = |elf: &Elf<'_>, bias: u64| -> Result<(), LoadError> {
@@ -831,7 +901,7 @@ impl<'a> Prepared<'a> {
             if interp.doomed {
                 return Err(LoadError::BadInterpreter("doomed interpreter"));
             }
-            let (ilo, ihi) = interp.span();
+            let (ilo, ihi) = interp.span_for(host_page);
             let ibias = match interp.e_type {
                 ET_DYN => crate::native::INTERP_BASE
                     .checked_sub(ilo)
@@ -842,6 +912,7 @@ impl<'a> Prepared<'a> {
                 .checked_add(ihi)
                 .filter(|&e| e <= crate::native::STACK_TOP - crate::native::STACK_SIZE)
                 .ok_or(LoadError::BadInterpreter("interp exceeds native window"))?;
+            interp.check_native_page_size(host_page, ibias)?;
             push_segs(&interp, ibias)?;
             interp_base = ibias;
             interp_path = Some(path.clone());
@@ -2736,5 +2807,82 @@ pub(crate) mod tests {
         let img = load_prepared(&mut mm, &prep_dyn_interp, &args, true).unwrap();
         assert!(!img.doomed);
         assert_eq!(mm.stack_top(), STACK_TOP);
+    }
+
+    #[test]
+    fn plan_native_validates_16k_host_page_compatibility() {
+        let code = 0xd503201fu32.to_le_bytes();
+        let page16k = 16384u64;
+
+        // 1. Standard 64 KiB-separated RX + RW ELF (like Alpine/Debian AArch64 binaries) succeeds
+        //    on both 4 KiB and 16 KiB hosts with 16 KiB-aligned main_start / main_end.
+        let good64k = exe(&two_segment_elf(ET_DYN, &code, 0x410000));
+        let prep_good = prepare(&good64k, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let plan4 = prep_good.plan_native_with_page_size(PAGE_SIZE).unwrap();
+        let plan16 = prep_good.plan_native_with_page_size(page16k).unwrap();
+        assert_eq!(plan4.main_start, crate::native::ET_DYN_BASE);
+        assert_eq!(plan16.main_start, crate::native::ET_DYN_BASE);
+        assert_eq!(plan16.main_end % page16k, 0);
+
+        // 2. 4 KiB-separated RX (0x400000) + RW (0x401000) shares the same 16 KiB page with
+        //    different protections: allowed on 4 KiB host, rejected on 16 KiB host for DBT fallback.
+        let shared16k = exe(&two_segment_elf(ET_DYN, &code, 0x401000));
+        let prep_shared = prepare(&shared16k, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_shared.plan_native_with_page_size(PAGE_SIZE).is_ok());
+        assert!(prep_shared.plan_native_with_page_size(page16k).is_err());
+
+        // 3. Segment with (vaddr ^ offset) % 4096 == 0 but % 16384 != 0: allowed on 4 KiB host,
+        //    rejected on 16 KiB host.
+        let mut mis16k_bytes = two_segment_elf(ET_DYN, &code, 0x411000);
+        // Second PT_LOAD starts at phdr index 1 (offset 64 + 56): set filesz=4, offset=0x0
+        // so (0x411000 ^ 0) & 0x3fff == 0x1000 != 0.
+        mis16k_bytes[64 + 56 + 32..64 + 56 + 40].copy_from_slice(&4u64.to_le_bytes());
+        let mis16k = exe(&mis16k_bytes);
+        let prep_mis = prepare(&mis16k, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_mis.plan_native_with_page_size(PAGE_SIZE).is_ok());
+        assert!(prep_mis.plan_native_with_page_size(page16k).is_err());
+
+        // 4. PT_GNU_RELRO ending on a 4 KiB (non-16 KiB) boundary is rejected on 16 KiB host
+        //    while accepted when ending on a 16 KiB boundary.
+        let make_relro_elf = |relro_end: u64| {
+            let mut f = two_segment_elf(ET_DYN, &code, 0x410000);
+            let mut relro = vec![0u8; 56];
+            relro[..4].copy_from_slice(&PT_GNU_RELRO.to_le_bytes());
+            relro[4..8].copy_from_slice(&PF_R.to_le_bytes());
+            relro[16..24].copy_from_slice(&0x410000u64.to_le_bytes());
+            let relro_len = relro_end - 0x410000;
+            relro[32..40].copy_from_slice(&relro_len.to_le_bytes());
+            relro[40..48].copy_from_slice(&relro_len.to_le_bytes());
+            // Insert PT_GNU_RELRO header right after the 2 PT_LOAD headers and shift code.
+            let old_code = f[64 + 2 * 56..].to_vec();
+            f.truncate(64 + 2 * 56);
+            f.extend_from_slice(&relro);
+            f.extend_from_slice(&old_code);
+            f[56..58].copy_from_slice(&3u16.to_le_bytes());
+            let new_code_at = 64 + 3 * 56;
+            f[24..32].copy_from_slice(&(0x400000 + new_code_at as u64).to_le_bytes());
+            let new_size = (new_code_at + old_code.len()) as u64;
+            f[64 + 32..64 + 40].copy_from_slice(&new_size.to_le_bytes());
+            f[64 + 40..64 + 48].copy_from_slice(&new_size.to_le_bytes());
+            f
+        };
+        let bad_relro = exe(&make_relro_elf(0x411000));
+        let prep_bad_relro = prepare(&bad_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_bad_relro.plan_native_with_page_size(PAGE_SIZE).is_ok());
+        assert!(prep_bad_relro.plan_native_with_page_size(page16k).is_err());
+
+        let good_relro = exe(&make_relro_elf(0x414000));
+        let prep_good_relro = prepare(&good_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_good_relro.plan_native_with_page_size(page16k).is_ok());
+
+        // 5. Compatible main ELF with a 4 KiB-only PT_INTERP is also rejected on 16 KiB host.
+        let with_ld = exe(&with_interp(
+            two_segment_elf(ET_DYN, &code, 0x410000),
+            b"/lib/ld.so",
+        ));
+        let bad_ld = two_segment_elf(ET_DYN, &code, 0x401000);
+        let prep_bad_ld = prepare(&with_ld, &mut |_, _| Ok(exe(&bad_ld)), &mut 0).unwrap();
+        assert!(prep_bad_ld.plan_native_with_page_size(PAGE_SIZE).is_ok());
+        assert!(prep_bad_ld.plan_native_with_page_size(page16k).is_err());
     }
 }

@@ -73,6 +73,17 @@ const BOOT_CMD_GO: u32 = 3;
 
 const DEFAULT_MAX_NATIVE_PROCS: usize = 16;
 
+/// Host Linux kernel page size (4 KiB, 16 KiB, or 64 KiB) used by the native helper.
+#[inline]
+pub(crate) fn host_page_size() -> u64 {
+    let p = appine_hal::page_size() as u64;
+    if p >= PAGE_SIZE && p.is_power_of_two() {
+        p
+    } else {
+        PAGE_SIZE
+    }
+}
+
 // Mask out BTI (bit 17) and MTE (bit 18) from guest AT_HWCAP2 while preserving SME1 and all other
 // hardware capabilities natively.
 const HWCAP2_BTI: u64 = 1 << 17;
@@ -939,7 +950,7 @@ unsafe impl Sync for ShmMapping {}
 
 impl ShmMapping {
     fn create() -> Result<Self, Errno> {
-        let map_len = std::mem::size_of::<NativeShm>().next_multiple_of(PAGE_SIZE as usize);
+        let map_len = std::mem::size_of::<NativeShm>().next_multiple_of(host_page_size() as usize);
         let fd: OwnedFd = appine_hal::memfd(c"appine-native-shm")
             .map_err(Errno)?
             .into();
@@ -1468,7 +1479,8 @@ pub(crate) fn spawn_and_load(
     fast_svc: bool,
     reservation: ProcReservation,
 ) -> Result<SpawnedNative, LoadError> {
-    let plan: NativeElfPlan = prepared.plan_native()?;
+    let host_page = host_page_size();
+    let plan: NativeElfPlan = prepared.plan_native_with_page_size(host_page)?;
     let helper = helper_launch().ok_or(LoadError::Memory(Errno::ENOENT))?;
 
     let shm = ShmMapping::create().map_err(LoadError::Memory)?;
@@ -1636,7 +1648,7 @@ pub(crate) fn spawn_and_load(
     auxv.extend_from_slice(&[
         (AT_MINSIGSTKSZ, crate::signal::MIN_SIGSTKSZ),
         (AT_HWCAP, guest_hwcap),
-        (AT_PAGESZ, PAGE_SIZE),
+        (AT_PAGESZ, host_page),
         (AT_CLKTCK, loader::CLOCK_TICKS),
         (AT_PHDR, plan.main_phdr),
         (AT_PHENT, 56),
@@ -2177,10 +2189,10 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
 /// stubs, and overlaying Appine guest paths/inodes from `mm`.
 pub(crate) fn read_proc_maps(host_pid: i32, mm: &crate::mm::Mm) -> String {
     let raw = std::fs::read_to_string(format!("/proc/{host_pid}/maps")).unwrap_or_default();
-    filter_and_overlay_proc_maps(&raw, mm)
+    filter_and_overlay_proc_maps(&raw, mm, host_page_size())
 }
 
-fn filter_and_overlay_proc_maps(raw: &str, mm: &crate::mm::Mm) -> String {
+fn filter_and_overlay_proc_maps(raw: &str, mm: &crate::mm::Mm, host_page: u64) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
@@ -2212,7 +2224,7 @@ fn filter_and_overlay_proc_maps(raw: &str, mm: &crate::mm::Mm) -> String {
         if start >= GUEST_VA_LIMIT || end > GUEST_VA_LIMIT {
             continue;
         }
-        if start == SIGRET_STUB_VA && end == SIGRET_STUB_VA + PAGE_SIZE {
+        if start == SIGRET_STUB_VA && end == SIGRET_STUB_VA + host_page {
             continue;
         }
         if let Some((entry_start, entry)) = mm.native_label_for(start, end) {
@@ -2474,12 +2486,22 @@ mod tests {
 3ff8000000-3ff8001000 r-xp 00000000 00:00 0 \n\
 55a0000000-55a0010000 r-xp 00000000 fd:00 555 /data/app/libappine_native_guest.so\n";
 
-        let rendered = filter_and_overlay_proc_maps(fake_host_maps, &mm);
+        let rendered = filter_and_overlay_proc_maps(fake_host_maps, &mm, PAGE_SIZE);
         assert!(rendered.contains("/usr/bin/demo"));
         assert!(rendered.contains("/dev/dri/renderD128"));
         assert!(!rendered.contains("libappine_native_guest.so"));
         assert!(!rendered.contains("3ff8000000"));
         assert!(!dropped.load(Ordering::SeqCst));
+
+        // 16 KiB host kernels map SIGRET_STUB_VA as a 16 KiB page (3ff8000000-3ff8004000).
+        let fake_host_maps_16k = "\
+0400000000-0400010000 r-xp 00000000 00:00 0 \n\
+3ff8000000-3ff8004000 r-xp 00000000 00:00 0 \n\
+55a0000000-55a0010000 r-xp 00000000 fd:00 555 /system/bin/linker64\n";
+        let rendered_16k = filter_and_overlay_proc_maps(fake_host_maps_16k, &mm, 16384);
+        assert!(rendered_16k.contains("/usr/bin/demo"));
+        assert!(!rendered_16k.contains("3ff8000000"));
+        assert!(!rendered_16k.contains("linker64"));
 
         // Unmapping the pinned GPU VA releases Arc<dyn Mapping> immediately
         mm.native_unmap(0x36fff00000, 0x10000);

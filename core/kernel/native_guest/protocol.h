@@ -20,7 +20,7 @@
 #define NATIVE_INTERP_BASE      0x3800000000ULL /* 224 GiB */
 #define NATIVE_STACK_TOP        0x3ff0000000ULL /* ~255.75 GiB */
 #define NATIVE_STACK_SIZE       0x0000800000ULL /* 8 MiB */
-#define NATIVE_SIGRET_STUB_VA   0x3ff8000000ULL /* 4 KiB RX page: mov x8,#139; svc #0 */
+#define NATIVE_SIGRET_STUB_VA   0x3ff8000000ULL /* 1 host page RX: mov x8,#139; svc #0 */
 
 /* Per-thread sigaltstack size & alignment (256 KiB; ThreadCtx lives at sp & ~(ALTSTACK_SIZE-1)). */
 #define NATIVE_ALTSTACK_SIZE    0x40000ULL

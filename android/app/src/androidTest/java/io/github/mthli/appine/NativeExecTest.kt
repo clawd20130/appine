@@ -1,5 +1,7 @@
 package io.github.mthli.appine
 
+import android.system.Os
+import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -108,6 +110,34 @@ class NativeExecTest {
                 )
                 assertTrue("expected native fork+wait+ppid output:\n$forkOut", forkOut.contains("FORK_OK:"))
                 assertTrue("expected forked child native 16 GiB base:\n$forkOut", forkOut.contains("400000000-"))
+
+                // 5. Verify AT_PAGESZ exposed to native guest matches the host kernel page size
+                //    (4 KiB on 4K devices, 16 KiB on 16K devices) while DBT keeps 4 KiB, and
+                //    exercise heap/mmap-heavy CLI commands natively (awk/sort/sha256sum).
+                val hostPageSize = Os.sysconf(OsConstants._SC_PAGESIZE)
+                val expectedAuxvHex = String.format("%016x %016x", 6L, hostPageSize)
+                val nativeAuxv = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=1 /bin/busybox od -tx8 -An -w16 /proc/self/auxv",
+                )
+                assertTrue(
+                    "expected AT_PAGESZ=$hostPageSize ($expectedAuxvHex) in native auxv:\n$nativeAuxv",
+                    nativeAuxv.contains(expectedAuxvHex),
+                )
+                val dbtAuxv = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=0 /bin/busybox od -tx8 -An -w16 /proc/self/auxv",
+                )
+                assertTrue(
+                    "expected AT_PAGESZ=4096 in DBT auxv:\n$dbtAuxv",
+                    dbtAuxv.contains("0000000000000006 0000000000001000"),
+                )
+
+                val cliOut = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=1 /bin/busybox awk 'BEGIN{s=0; for(i=1;i<=20000;i++){a[i]=i*3; s+=a[i]} print s}'",
+                )
+                assertEquals("awk heap/mmap stress output", "600030000\n", cliOut)
             } finally {
                 Native.stop(machine)
             }

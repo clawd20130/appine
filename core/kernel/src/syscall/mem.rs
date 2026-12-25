@@ -130,7 +130,12 @@ pub(super) fn mmap(
     let implies_exec = prot & prot::READ != 0
         && read_implies_exec(cx)
         && !(prot & prot::WRITE != 0 && cx.mm().mdwe_refuse_exec_gain());
-    if !offset.is_multiple_of(PAGE_SIZE) {
+    let page_size = if cx.task.native_exec.get() {
+        crate::native::host_page_size()
+    } else {
+        PAGE_SIZE
+    };
+    if !offset.is_multiple_of(page_size) {
         return Err(Errno::EINVAL);
     }
     let kind = match flags & flags::MAP_TYPE {
@@ -374,7 +379,7 @@ pub(super) fn mmap(
             _ => return Err(Errno::ENODEV),
         }
     };
-    if let Some(aligned) = len.checked_next_multiple_of(PAGE_SIZE).filter(|&l| l != 0) {
+    if let Some(aligned) = len.checked_next_multiple_of(page_size).filter(|&l| l != 0) {
         cx.mm().check_mmap_prot(prot)?;
         let map_locked = flags & flags::MAP_LOCKED != 0;
         if map_locked && cx.memlock_limit() == 0 {
@@ -1033,7 +1038,7 @@ pub(super) fn mseal(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResu
 pub(super) fn munmap(cx: &mut Cx<'_>, addr: u64, len: u64) -> SysResult {
     if cx.task.native_exec.get() {
         let aligned = len
-            .checked_next_multiple_of(PAGE_SIZE)
+            .checked_next_multiple_of(crate::native::host_page_size())
             .ok_or(Errno::EINVAL)?;
         cx.mm_mut().native_unmap(addr, aligned);
         return Ok(0);

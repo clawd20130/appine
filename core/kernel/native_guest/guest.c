@@ -64,8 +64,7 @@
 #define SYS_close_range     436
 
 /* ---- Linux ABI constants ---- */
-#define PAGE_SIZE           4096ULL
-#define PAGE_MASK           (~(PAGE_SIZE - 1ULL))
+#define THREAD_CTX_HEADER_SIZE 4096ULL
 
 #define PROT_NONE           0
 #define PROT_READ           1
@@ -137,6 +136,7 @@
 #define SCM_RIGHTS          1
 
 #define AT_NULL             0
+#define AT_PAGESZ           6
 #define AT_HWCAP            16
 #define AT_HWCAP2           26
 #define AT_SYSINFO_EHDR     33
@@ -287,7 +287,7 @@ struct ThreadCtx {
 
 _Static_assert(offsetof(struct ThreadCtx, alive_tid) == 8, "ThreadCtx.alive_tid offset");
 _Static_assert(offsetof(struct ThreadCtx, fast_frame) == 1024, "ThreadCtx.fast_frame offset");
-_Static_assert(sizeof(struct ThreadCtx) <= PAGE_SIZE, "ThreadCtx must fit in 4 KiB header page");
+_Static_assert(sizeof(struct ThreadCtx) <= THREAD_CTX_HEADER_SIZE, "ThreadCtx must fit in 4 KiB header");
 
 /* ---- Extern assembly functions (hidden visibility -> pure PC-relative ADRP+ADD, 0 GOT/relocs) ---- */
 extern void _start(void) __attribute__((visibility("hidden")));
@@ -426,6 +426,8 @@ static uint32_t g_mem_lock;
 static uint32_t g_ctrl_lock;
 static uint32_t g_fast_svc_enabled;
 
+static uint64_t g_page_size;
+static uint64_t g_page_mask;
 static uint64_t g_brk_start;
 static uint64_t g_brk_cur;
 static uint64_t g_brk_limit;
@@ -474,7 +476,11 @@ static inline int in_guest_va(uint64_t addr, uint64_t len) {
 }
 
 static inline uint64_t page_up(uint64_t v) {
-    return (v + PAGE_SIZE - 1ULL) & PAGE_MASK;
+    return (v + g_page_size - 1ULL) & g_page_mask;
+}
+
+static inline uint64_t page_down(uint64_t v) {
+    return v & g_page_mask;
 }
 
 /* ---- Per-thread TLS -> ThreadCtx fast lookup map ---- */
@@ -633,10 +639,10 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
 
     /* 1. Explicit MAP_FIXED or MAP_FIXED_NOREPLACE */
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
-        if ((hint & (PAGE_SIZE - 1ULL)) != 0) return -EINVAL;
+        if ((hint & (g_page_size - 1ULL)) != 0) return -EINVAL;
         if (!in_guest_va(hint, aligned_len)) return -ENOMEM;
         /* Never overwrite the sigreturn stub page */
-        if (hint < NATIVE_SIGRET_STUB_VA + PAGE_SIZE &&
+        if (hint < NATIVE_SIGRET_STUB_VA + g_page_size &&
             hint + aligned_len > NATIVE_SIGRET_STUB_VA) {
             return -ENOMEM;
         }
@@ -646,7 +652,7 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
 
     /* 2. Respect non-zero hint if inside safe guest window */
     if (hint != 0) {
-        uint64_t h = hint & PAGE_MASK;
+        uint64_t h = page_down(hint);
         if (h >= NATIVE_GUEST_VA_MIN &&
             aligned_len <= (NATIVE_STACK_TOP - NATIVE_STACK_SIZE) - h) {
             long r = sc6(SYS_mmap, (long)h, (long)aligned_len, (long)prot,
@@ -681,7 +687,7 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
     }
 
     /* 4. Top-down bump cursor with wrap-around retry */
-    uint64_t align = (aligned_len >= (2ULL << 20)) ? (2ULL << 20) : PAGE_SIZE;
+    uint64_t align = (aligned_len >= (2ULL << 20)) ? (2ULL << 20) : g_page_size;
     for (int wrap = 0; wrap < 2; wrap++) {
         for (int tries = 0; tries < 4096; tries++) {
             if (g_mmap_cursor < NATIVE_MMAP_FLOOR + aligned_len) break;
@@ -840,7 +846,7 @@ static long map_near_locked(uint64_t seg_start, uint64_t seg_end, uint64_t islan
         uint64_t cand = up_base + (uint64_t)i * step;
         if (!in_guest_va(cand, island_len)) break;
         if (cand + island_len - seg_start >= (126ULL << 20)) break;
-        if (cand < NATIVE_SIGRET_STUB_VA + PAGE_SIZE &&
+        if (cand < NATIVE_SIGRET_STUB_VA + g_page_size &&
             cand + island_len > NATIVE_SIGRET_STUB_VA) continue;
         long r = sc6(SYS_mmap, (long)cand, (long)island_len, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -850,10 +856,10 @@ static long map_near_locked(uint64_t seg_start, uint64_t seg_end, uint64_t islan
     for (uint32_t i = 0; i < 1024; i++) {
         uint64_t off = (uint64_t)i * step + island_len;
         if (dn_base < NATIVE_GUEST_VA_MIN + off) break;
-        uint64_t cand = (dn_base - off) & PAGE_MASK;
+        uint64_t cand = page_down(dn_base - off);
         if (!in_guest_va(cand, island_len)) break;
         if (seg_end - cand >= (126ULL << 20)) break;
-        if (cand < NATIVE_SIGRET_STUB_VA + PAGE_SIZE &&
+        if (cand < NATIVE_SIGRET_STUB_VA + g_page_size &&
             cand + island_len > NATIVE_SIGRET_STUB_VA) continue;
         long r = sc6(SYS_mmap, (long)cand, (long)island_len, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -1112,10 +1118,10 @@ static struct ThreadCtx *alloc_altstack_for_slot(uint32_t slot_idx) {
 
 static void register_altstack(struct ThreadCtx *ctx) {
     struct k_stack_t ss;
-    ss.ss_sp = (void *)((uint8_t *)ctx + PAGE_SIZE);
+    ss.ss_sp = (void *)((uint8_t *)ctx + THREAD_CTX_HEADER_SIZE);
     ss.ss_flags = 0;
     ss._pad = 0;
-    ss.ss_size = (size_t)(NATIVE_ALTSTACK_SIZE - PAGE_SIZE);
+    ss.ss_size = (size_t)(NATIVE_ALTSTACK_SIZE - THREAD_CTX_HEADER_SIZE);
     sc2(SYS_sigaltstack, (long)&ss, 0);
 }
 
@@ -1479,7 +1485,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
 
 /* ---- Helper-local mprotect with Android 17 SELinux PROT_EXEC fallback ---- */
 static long handle_mprotect(uint64_t addr, uint64_t len, uint64_t prot) {
-    if ((addr & (PAGE_SIZE - 1ULL)) != 0) return -EINVAL;
+    if ((addr & (g_page_size - 1ULL)) != 0) return -EINVAL;
     if (len == 0) return 0;
     uint64_t alen = page_up(len);
     if (!in_guest_va(addr, alen)) return -ENOMEM;
@@ -1534,10 +1540,12 @@ static long handle_brk(uint64_t req) {
 /* ---- Helper-local mremap ---- */
 static long handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
                           uint64_t flags, uint64_t new_addr) {
+    if ((old_addr & (g_page_size - 1ULL)) != 0) return -EINVAL;
     if (!in_guest_va(old_addr, page_up(old_size))) return -EFAULT;
     uint64_t new_len = page_up(new_size);
     if (new_len == 0) return -EINVAL;
     if (flags & MREMAP_FIXED) {
+        if ((new_addr & (g_page_size - 1ULL)) != 0) return -EINVAL;
         if (!in_guest_va(new_addr, new_len)) return -ENOMEM;
         return sc6(SYS_mremap, (long)old_addr, (long)old_size, (long)new_size,
                    (long)flags, (long)new_addr, 0);
@@ -1625,7 +1633,7 @@ static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
     }
 
     if (nr == SYS_munmap) {
-        if ((a0 & (PAGE_SIZE - 1ULL)) != 0 || a1 == 0) {
+        if ((a0 & (g_page_size - 1ULL)) != 0 || a1 == 0) {
             *ret_out = (uint64_t)(-EINVAL);
             return 1;
         }
@@ -1920,13 +1928,21 @@ void guest_helper_main(uint64_t *init_sp) {
     while (*p != 0) p++;                  /* past envp */
     p++;                                  /* past envp NULL -> auxv */
 
-    uint64_t hwcap = 0, hwcap2 = 0, host_vdso = 0;
+    uint64_t hwcap = 0, hwcap2 = 0, host_vdso = 0, host_pagesz = 4096ULL;
     while (p[0] != AT_NULL) {
-        if (p[0] == AT_HWCAP) hwcap = p[1];
+        if (p[0] == AT_PAGESZ) host_pagesz = p[1];
+        else if (p[0] == AT_HWCAP) hwcap = p[1];
         else if (p[0] == AT_HWCAP2) hwcap2 = p[1];
         else if (p[0] == AT_SYSINFO_EHDR) host_vdso = p[1];
         p += 2;
     }
+
+    if (host_pagesz < 4096ULL || host_pagesz > 65536ULL ||
+        (host_pagesz & (host_pagesz - 1ULL)) != 0) {
+        host_pagesz = 4096ULL;
+    }
+    g_page_size = host_pagesz;
+    g_page_mask = ~(host_pagesz - 1ULL);
 
     g_has_sme = (hwcap2 & HWCAP2_SME_BIT) ? 1u : 0u;
     g_thread_count = 1u;
@@ -1992,7 +2008,7 @@ void guest_helper_main(uint64_t *init_sp) {
 
         if (msg.cmd == BOOT_CMD_MAP_SEG) {
             int32_t st = 0;
-            uint64_t seg_start = msg.vaddr & PAGE_MASK;
+            uint64_t seg_start = page_down(msg.vaddr);
             uint64_t seg_end = page_up(msg.vaddr + msg.memsz);
             uint64_t seg_len = seg_end - seg_start;
             if ((msg.aux0 & BOOT_GO_FLAG_FAST_SVC) != 0) {
@@ -2001,11 +2017,11 @@ void guest_helper_main(uint64_t *init_sp) {
             if (!in_guest_va(seg_start, seg_len)) {
                 st = -ENOMEM;
             } else {
-                /* Preserve bytes from a preceding PT_LOAD if two segments share a 4 KiB page. */
+                /* Preserve bytes from a preceding PT_LOAD if two segments share a host page. */
                 int shares_first = (seg_start < prev_seg_end &&
-                                    seg_start + PAGE_SIZE == prev_seg_end);
+                                    seg_start + g_page_size == prev_seg_end);
                 if (shares_first) {
-                    long mp = sc3(SYS_mprotect, (long)seg_start, (long)PAGE_SIZE,
+                    long mp = sc3(SYS_mprotect, (long)seg_start, (long)g_page_size,
                                   PROT_READ | PROT_WRITE);
                     if (mp < 0) st = (int32_t)mp;
                     if (st == 0 && seg_end > prev_seg_end) {
@@ -2040,7 +2056,7 @@ void guest_helper_main(uint64_t *init_sp) {
                         clear_icache(seg_start, seg_len);
                     }
                     if (shares_first) {
-                        long mp1 = sc3(SYS_mprotect, (long)seg_start, (long)PAGE_SIZE,
+                        long mp1 = sc3(SYS_mprotect, (long)seg_start, (long)g_page_size,
                                        (long)first_prot);
                         if (mp1 < 0) st = (int32_t)mp1;
                         if (st == 0 && seg_end > prev_seg_end &&
@@ -2097,8 +2113,8 @@ void guest_helper_main(uint64_t *init_sp) {
         sc1(SYS_exit_group, 124);
     }
 
-    /* Map 4 KiB guest rt_sigreturn stub page (< 256 GiB) */
-    long stub = sc6(SYS_mmap, (long)sigret_va, (long)PAGE_SIZE,
+    /* Map one host-page guest rt_sigreturn stub (< 256 GiB) */
+    long stub = sc6(SYS_mmap, (long)sigret_va, (long)g_page_size,
                     PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (stub != (long)sigret_va) {
@@ -2108,8 +2124,8 @@ void guest_helper_main(uint64_t *init_sp) {
     }
     size_t stub_len = (size_t)(guest_sigret_stub_end - guest_sigret_stub_start);
     memcpy((void *)sigret_va, guest_sigret_stub_start, stub_len);
-    clear_icache(sigret_va, PAGE_SIZE);
-    sc3(SYS_mprotect, (long)sigret_va, (long)PAGE_SIZE, PROT_READ | PROT_EXEC);
+    clear_icache(sigret_va, g_page_size);
+    sc3(SYS_mprotect, (long)sigret_va, (long)g_page_size, PROT_READ | PROT_EXEC);
 
     /* Allocate 256 KiB aligned sigaltstack for thread 0 */
     struct ThreadCtx *t0 = alloc_altstack_for_slot(0);
