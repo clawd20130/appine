@@ -1828,6 +1828,7 @@ static void emit_trace_set_lr(struct xlate *x, uint64_t ret_pc)
     x->konst |= 1u << 30;
     x->kval[30] = ret_pc;
     dbt_affine_kill(x, 30);
+    dbt_arena_kill_reg(x, 30);
 }
 
 /* Load a stolen source reg into T0 if needed, compare against `expected` into T1 (NZCV-free),
@@ -1886,7 +1887,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->shared = tb->shared;
     x->fp_entry = false;
     x->sp_aligned = false;
-    x->sp_arena_ok = false;
+    dbt_arena_reset(x);
     x->nfaults = 0;
     x->nfast_fixups = 0;
     x->konst = 0;
