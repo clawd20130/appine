@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/ipc.md` for the paired decision history.
 >
 > Verified: 2026-12-12 (full refresh: direct source inspection of `ipc.rs`, `syscall/ipc.rs`, `syscall/mqueue.rs`, and call sites; 11 adversarial claims independently verified — 10 confirmed and 1 partial, corrected below)
+>
+> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: `shmget` allocates via `SharedMemory::new_with_arena(size, direct_arena)` so Tier 2 segments use `memfd` backing)
 
 ## Responsibilities
 
@@ -76,7 +78,7 @@ Outside the module: IPC namespace creation/entry/collection (`IpcNs`, `Kernel::i
 
 ### Shared memory
 
-- `shmget`: calls `reap_shm` first; existing smaller segment is `EINVAL`; new segment checks `shmmni` (`ENOSPC`), `SHMMIN..=shmmax` and `!SHM_HUGETLB` (`EINVAL`), and `used_pages + pages <= shmall` (`ENOSPC`, 4 KiB pages), allocating page-rounded `SharedMemory`.
+- `shmget`: calls `reap_shm` first; existing smaller segment is `EINVAL`; new segment checks `shmmni` (`ENOSPC`), `SHMMIN..=shmmax` and `!SHM_HUGETLB` (`EINVAL`), and `used_pages + pages <= shmall` (`ENOSPC`, 4 KiB pages), allocating page-rounded `SharedMemory::new_with_arena(size, cx.kr().tier.uses_direct_arena())` (`memfd`-backed on 4 KiB hosts under Tier 2 so attached processes can mirror it into their Direct Arena).
 - `shmat`: aligns `addr` (`SHM_RND` rounds down to `PAGE_SIZE`; unaligned without `SHM_RND` or `addr == 0 && SHM_REMAP` — including after `SHM_RND` rounding to 0 — returns `EINVAL`), enforces `vm.mmap_min_addr` for non-zero `addr` (`below_min_addr` -> `EPERM`), checks `READ`/`WRITE`/`EXEC` from `SHM_RDONLY`/`SHM_EXEC`, enforces `MCL_FUTURE` (`mm.lock_future` -> `check_memlock_future`), attaches via `Mm::attach_shm` tagged with `ShmKey`, and updates `atime`/`lpid`.
 - `shmdt`: requires page-aligned `addr` (`EINVAL`), detaches via `Mm::detach_shm`, updates `dtime`/`lpid` in the attach-time namespace if still live, and runs `reap_shm`.
 - `nattch` counts distinct attach bases per distinct `Mm` across all live tasks (including zero-old-length `mremap` duplicates).
@@ -114,7 +116,7 @@ Outside the module: IPC namespace creation/entry/collection (`IpcNs`, `Kernel::i
 
 ### Outbound
 
-- `kernel/hostmem` (`SharedMemory::new`), `kernel/mm` (`attach_shm`, `detach_shm`, `shm_attachments`, `below_min_addr`, `check_memlock_future`, guest reads/writes).
+- `kernel/hostmem` (`SharedMemory::new_with_arena`), `kernel/mm` (`attach_shm`, `detach_shm`, `shm_attachments`, `below_min_addr`, `check_memlock_future`, guest reads/writes).
 - `kernel/process`: `Cx::ipc`/`ipc_mut`, `Cx::wait`/`wait_objects`, `request_wake`, `request_wake_object`, `interrupted`, `pid_seen_by`, `PidNs::vnr`.
 - `kernel/time`: `itimer::Expiry` (absolute `CLOCK_REALTIME` mqueue timeouts).
 - `kernel/cred`: `capable`, `ns_capable`, `capable_wrt`, `permission`, `in_group`, id mapping, umask.

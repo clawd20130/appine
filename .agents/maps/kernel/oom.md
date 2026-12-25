@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 12 confirmed, 1 partial patched, 1 external_unverifiable)
 >
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: zero-VmSwap `exact_swap_pages` fast path, `resident_split`/`exact_swap_pages` span merging, and single-lock 4096-entry `FileResidency` sessions)
+> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: `Mm::resident_in` `memfd_resident_pages` path and `Mm::{release,reclaim_droppable}` `discard_region_host` / arena unmirroring for `memfd` regions)
 
 ## Responsibilities
 
@@ -68,7 +68,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 - Residency queries always target host pointers, never guest addresses. `v.host_len()` caps each VMA to its `HostRegion` (`v.len.min(host_available)`), so `mremap`-grown shared anonymous mappings measure only backed pages and `HostRegion::reserved()` yields `host_len() == 0`.
 - `Vma::was_written()` gates private anonymous measurements (and `PrivateFile` write checks): on an eager write-probed anonymous VMA (`probe_writes`), it reads `/proc/self/pagemap` (`host_write_observed`: bit 62 swapped, or bit 63 present and bit 56 exclusive) to latch `written` and `has_anon_vma` and clear `probe_writes`; pagemap read failure conservatively returns `true`.
-- `Mm::resident_in` (`smaps`, `smaps_rollup`, OOM `log_killed`) skips `v.reserved()`, `v.foreign()` (`[vvar]`), and unwritten private anonymous VMAs. For private anonymous VMAs `> EAGER_MAX` (1 MiB), it scans only `touched_windows(s)` (2 MiB `LEAF_SPAN` runs with present PTEs or CoW entries, merged up to 1 GiB `WINDOW_MAX`), excludes `cow.borrowed` via `cow.own_runs`, and counts `cow.borrowed` separately on owner-host runs via `mincore`. For non-anonymous VMAs with `v.file_id.is_some()`, it prefers `appine_hal::touched_pages` (present or swapped pagemap bits, avoiding readahead noise) with `mincore` fallback, bypassing `FileResidency`.
+- `Mm::resident_in` (`smaps`, `smaps_rollup`, OOM `log_killed`) skips `v.reserved()`, `v.foreign()` (`[vvar]`), and unwritten private anonymous VMAs. For private anonymous VMAs `> EAGER_MAX` (1 MiB), it scans only `touched_windows(s)` (2 MiB `LEAF_SPAN` runs with present PTEs or CoW entries, merged up to 1 GiB `WINDOW_MAX`), excludes `cow.borrowed` via `cow.own_runs`, and counts `cow.borrowed` separately on owner-host runs via `mincore`. For non-anonymous (`PrivateFile`/`Shared`) VMAs, when `v.region.is_memfd()` it uses `appine_hal::memfd_resident_pages(host, n)` (with `resident_pages` fallback); otherwise for `v.file_id.is_some()` it prefers `appine_hal::touched_pages` (present or swapped pagemap bits, avoiding readahead noise) with `mincore` fallback, bypassing `FileResidency`.
 - `Mm::resident_pages` (`rss_plan()` -> `plan(None)`, used by `/proc/<pid>/stat`, `score_pages`, `proc_score`) puts `cow.borrowed_pages` in `fixed`, skips `v.foreign()`, `host_len == 0`, and unwritten private anonymous VMAs, uses `touched_windows(s)` + `own_runs` for private anonymous VMAs `> EAGER_MAX` or containing borrows, caches `FileResidency` for 1 s on unwritten `PrivateFile` and all `Shared` VMAs with `file_id.is_some()` (up to 1 s lag), sorts remaining host spans, and merges host-contiguous spans into single `mincore` calls (`RssPlan::measure`, 64 KiB result chunks).
 - `Mm::resident_split` (`/proc/<pid>/status`, `/proc/<pid>/statm`) applies the same per-VMA rules inside a single `FileResidency::with` session (passing `host_len` to `resident_pages`), classifies `anon` (`Cow::borrowed_pages` + written `Anonymous` + whole written `PrivateFile`, unlike Linux's copied-pages count), `file` (unwritten `PrivateFile` + non-`shmem_like` `Shared`), and `shmem` (`shmem_like` `Shared`: `file_id.is_none()`, `shm.is_some()`, or name starting with `/memfd:` or ending with ` (deleted)`), and sorts and merges host-contiguous spans within each bucket via `RssPlan::measure`.
 - `Usage` (`cgroup::subtree_rss` for child `memory.current`, `memory.peak`, `memory.stat`, `measure_memory`) deduplicates `Mm`s by `Rc::as_ptr` and calls `mm.plan(Some(&mut counted))`: exact `(dev, ino, offset, v.len)` pieces cached via `FileResidency` count once per piece (different sub-ranges of one file still count separately), borrowed pages emit owner-host spans (`borrowed_host_runs`), and `Usage::pages` unions overlapping host spans before `RssPlan::measure` so shared memory and CoW loans count once per cgroup while host-resident.
@@ -97,7 +97,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 ### Droppable-page reclaim
 
 - `reclaim_droppable` iterates live groups in `domain`, invoking `Mm::reclaim_droppable()` once per distinct available `Mm` (`Rc::as_ptr`).
-- `Mm::reclaim_droppable` skips non-droppable, non-anonymous, reserved, foreign, and I/O-write-pinned VMAs, freezes eager write probes (`finish_write_probe`), and skips `!v.was_written()`. It collects `touched_windows(s)` clipped to `host_len()` for VMAs `> EAGER_MAX`, or `(s, end)` if `mmu.next_present(s, end) < end` for smaller VMAs. It unmaps via `unmap_or_clear_superpages` (expiring page watches), clears `present_run`, pushes executable ranges to `code_ranges`, sets `dirty = true`, calls `sync_except(None)`, and calls `discard_host` (whole pages `MADV_DONTNEED`, partial ends zeroed; subsequent reads refault zeros).
+- `Mm::reclaim_droppable` skips non-droppable, non-anonymous, reserved, foreign, and I/O-write-pinned VMAs, freezes eager write probes (`finish_write_probe`), and skips `!v.was_written()`. It collects `touched_windows(s)` clipped to `host_len()` for VMAs `> EAGER_MAX`, or `(s, end)` if `mmu.next_present(s, end) < end` for smaller VMAs. It unmirrors from any active Direct Arena (`arena_unmirror`), unmaps via `unmap_or_clear_superpages` (unmirroring any widened superpage clear range and expiring page watches), clears `present_run`, pushes executable ranges to `code_ranges`, sets `dirty = true`, calls `sync_except(None)`, and calls `discard_region_host` (whole pages `MADV_DONTNEED`, or `MADV_REMOVE`/`FALLOC_FL_PUNCH_HOLE` for `memfd`, partial ends zeroed; subsequent reads refault zeros).
 
 ### Victim selection, `oom_score`, kill, and reap flow
 
@@ -120,7 +120,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `oom::will_free_mem(k, g)` requires `g.core.is_none()`, `g.exiting.is_some()`, and `!g.single_exit || (g.leader_exit.is_none() && g.threads.len() == 1) || any(t.killed)`. `syscall::mem::will_free_mem` also accepts `has_fatal_pending(k, g)` (unkillable pid-ns init excluded; live untraced thread has unblocked pending non-coredumping fatal `DEFAULT` signal).
 - `Mm::release` leaves VMAs intact and skips `prot::EXEC` and `reserved()` VMAs:
   1. Remaps `cow.borrowed` in anonymous VMAs via `cow_map_shared` in `leaf_chunks` (per-page retry on error; unremapped pages and `cow.lent` stay in `retained`), then calls `give_back` (one `shootdown()` before returning loans).
-  2. For written non-skipped VMAs: `Anonymous` calls `discard_unlent_in` (skips entire VMA if `has_io_write_pins()`, else invalidates page watches and `discard_host`); `PrivateFile` with `!v.cow` caps length to `page_up(contents_len()).unwrap_or(v.len).min(v.len)`, runs `discard_whole_host_pages` (host file) or `discard_host` (anon copy), and invalidates page watches over the exact discarded range.
+  2. For written non-skipped VMAs: `Anonymous` calls `discard_unlent_in` (skips entire VMA if `has_io_write_pins()`, else invalidates page watches and `discard_region_host`); `PrivateFile` with `!v.cow` caps length to `page_up(contents_len()).unwrap_or(v.len).min(v.len)`, runs `discard_whole_host_pages` (non-`memfd` host file) or `discard_region_host` (anonymous or `is_memfd()` copy), and invalidates page watches over the exact discarded range.
   3. Surviving threads read zeros or file contents rather than taking `SIGBUS`.
 
 ### Written code-view release
@@ -143,12 +143,12 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 - `kernel/mm`: VMA table, `Vma::{droppable, was_written, present_run, host_len, contents_len, reserved, foreign}`, `finish_write_probe`, `touched_windows`, `shmem_like`, `regions`, `discard_range`.
 - `kernel/cow`: `Cow::{lent, borrowed, borrowed_pages}`, `LoanTable::shared_stats`, `Cow::own_runs`, `cow_map_shared`, `give_back`, `discard_unlent_in`.
-- `kernel/hostmem`: `HostRegion::{reserved, foreign, has_io_write_pins}`, `UNMAPPING`, `discard_host`, `discard_whole_host_pages`.
+- `kernel/hostmem`: `HostRegion::{reserved, foreign, is_memfd, has_io_write_pins}`, `UNMAPPING`, `discard_region_host`, `discard_whole_host_pages`.
 - `engine/mmu`: `Mmu::{table_bytes, table_pages, next_present, invalidate_page_watches}`.
-- `kernel/mmu`: `unmap_or_clear_superpages`, `Mm::{shootdown, sync_except}`, executable `code_ranges`.
+- `kernel/mmu`: `unmap_or_clear_superpages`, `Mm::{shootdown, sync_except, arena_unmirror}`, executable `code_ranges`.
 - `kernel/cgroup`: `ROOT`, `memory_limits`, `memory_high_limits`, `measure_memory`, `note_memory_high_state`, `memory_event`, `oom_group`, `Cgroups::{path, is_within, get}`.
 - `kernel/signal`: `signal::group_exit`, `klog::printk`; `kernel/bug`: `bug::record_kill`, `KillReason::OutOfMemory`; `kernel/procfs`: `pseudo::comm_str`.
-- `hal` (`appine_hal`): `memory_usage`, `host_swap_bytes`, `memory_info`, `ram_and_swap`, `resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `pagemap_readable`, `page_size`.
+- `hal` (`appine_hal`): `memory_usage`, `host_swap_bytes`, `memory_info`, `ram_and_swap`, `resident_pages`, `memfd_resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `pagemap_readable`, `page_size`.
 - `engine/dbt` (`appine_engine`): `written_code_bytes`, `unmap_written_code`, `trim_dbt_pool`.
 
 ## Invariants and gotchas
