@@ -174,10 +174,7 @@ abstract class BuildNativeGuestTask : DefaultTask() {
     fun build() {
         val src = sourceDir.get().asFile
         val outLibDir = File(outputDir.get().asFile, "arm64-v8a").apply { mkdirs() }
-        val clang = File(
-            ndkDirectory.get(),
-            "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang",
-        )
+        val clang = findClang(File(ndkDirectory.get()))
         val outSo = File(outLibDir, "libappine_native_guest.so")
         exec.exec {
             commandLine(
@@ -205,6 +202,25 @@ abstract class BuildNativeGuestTask : DefaultTask() {
                 outSo.path,
             )
         }
+    }
+
+    private fun findClang(ndkDir: File): File {
+        val osName = System.getProperty("os.name").lowercase()
+        val (tags, clangName) = when {
+            osName.contains("mac") || osName.contains("darwin") ->
+                listOf("darwin-arm64", "darwin-x86_64") to "aarch64-linux-android30-clang"
+            osName.contains("win") ->
+                listOf("windows-x86_64") to "aarch64-linux-android30-clang.cmd"
+            else ->
+                listOf("linux-x86_64", "linux-aarch64") to "aarch64-linux-android30-clang"
+        }
+        val prebuiltDir = File(ndkDir, "toolchains/llvm/prebuilt")
+        return tags
+            .map { File(prebuiltDir, "$it/bin/$clangName") }
+            .firstOrNull { it.isFile }
+            ?: throw GradleException(
+                "Missing NDK clang compiler ($clangName) under ${prebuiltDir.path}",
+            )
     }
 }
 
