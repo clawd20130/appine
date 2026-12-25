@@ -146,6 +146,15 @@ impl OutputConfig {
         }
     }
 
+    /// Returns a copy with `refresh_mhz` updated when non-zero (clamped to `i32::MAX` for the
+    /// Wayland `wl_output.mode` wire format).
+    pub fn with_refresh_mhz(mut self, refresh_mhz: u32) -> Self {
+        if refresh_mhz > 0 {
+            self.refresh_mhz = refresh_mhz.min(i32::MAX as u32);
+        }
+        self
+    }
+
     /// Integer scale advertised via `wl_output.scale` (`ceil(scale)`).
     pub fn integer_scale(self) -> i32 {
         self.scale_120.max(120).div_ceil(120) as i32

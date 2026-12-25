@@ -103,9 +103,17 @@ impl CompositorState {
         }
     }
 
-    pub(crate) fn set_output(&mut self, output: OutputConfig) -> CompositorEffects {
+    pub(crate) fn set_output(&mut self, mut output: OutputConfig) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
+        output.refresh_mhz = self.output.with_refresh_mhz(output.refresh_mhz).refresh_mhz;
         if output == self.output {
+            return effects;
+        }
+        if output.physical_width == self.output.physical_width
+            && output.physical_height == self.output.physical_height
+            && output.scale_120 == self.output.scale_120
+        {
+            self.set_output_refresh_mhz(output.refresh_mhz);
             return effects;
         }
         self.output = output;
@@ -148,6 +156,19 @@ impl CompositorState {
         }
         effects.request_frame = true;
         effects
+    }
+
+    pub(crate) fn set_output_refresh_mhz(&mut self, refresh_mhz: u32) {
+        let next = self.output.with_refresh_mhz(refresh_mhz);
+        if next.refresh_mhz == self.output.refresh_mhz {
+            return;
+        }
+        self.output = next;
+        for client in self.clients.values() {
+            for &(oid, ver) in &client.outputs {
+                client.send_output_mode(oid, ver, self.output);
+            }
+        }
     }
 
     pub(crate) fn activate_window(&mut self, window_id: u64) -> CompositorEffects {

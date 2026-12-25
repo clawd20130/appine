@@ -320,12 +320,29 @@ pub fn compute_output_config(
 
 // ---- Shared state & DisplaySink bridge ----
 
+fn normalize_refresh_mhz(refresh_mhz: i32) -> Option<u32> {
+    (refresh_mhz > 0).then(|| (refresh_mhz as u32).clamp(1_000, 1_000_000))
+}
+
 #[derive(Clone, Copy)]
 struct SurfaceMetrics {
     width_px: i32,
     height_px: i32,
     density: f32,
     scale_override: f32,
+    refresh_mhz: u32,
+}
+
+impl SurfaceMetrics {
+    fn output_config(self) -> OutputConfig {
+        compute_output_config(
+            self.width_px,
+            self.height_px,
+            self.density,
+            self.scale_override,
+        )
+        .with_refresh_mhz(self.refresh_mhz)
+    }
 }
 
 impl Default for SurfaceMetrics {
@@ -335,6 +352,7 @@ impl Default for SurfaceMetrics {
             height_px: 1920,
             density: 2.0,
             scale_override: 0.0,
+            refresh_mhz: OutputConfig::default().refresh_mhz,
         }
     }
 }
@@ -550,6 +568,7 @@ impl AndroidDisplay {
 
     /// Attaches or resizes the Android `Surface`, lazily spawning `appine-gles` on demand and
     /// updating Wayland `wl_output` / `wp_fractional_scale_v1` / `xdg_toplevel.configure`.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_surface(
         &self,
         env: &JNIEnv<'_>,
@@ -558,20 +577,24 @@ impl AndroidDisplay {
         height_px: i32,
         density: f32,
         scale_override: f32,
+        refresh_mhz: i32,
     ) {
         let Some(window) = NativeWindowHandle::from_surface(env, surface) else {
             return;
         };
         let w = width_px.max(1);
         let h = height_px.max(1);
-        {
+        let cfg = {
             let mut m = lock_unpoisoned(&self.shared.metrics);
             m.width_px = w;
             m.height_px = h;
             m.density = density;
             m.scale_override = scale_override;
-        }
-        let cfg = compute_output_config(w, h, density, scale_override);
+            if let Some(mhz) = normalize_refresh_mhz(refresh_mhz) {
+                m.refresh_mhz = mhz;
+            }
+            m.output_config()
+        };
         self.compositor.set_output(cfg);
         self.compositor.set_presenting(true);
 
@@ -627,13 +650,22 @@ impl AndroidDisplay {
 
     /// Updates manual scale override (`<= 0.0` = Auto) and reconfigures output & toplevels.
     pub fn set_scale(&self, scale_override: f32) {
-        let m = {
-            let mut guard = lock_unpoisoned(&self.shared.metrics);
-            guard.scale_override = scale_override;
-            *guard
+        let cfg = {
+            let mut m = lock_unpoisoned(&self.shared.metrics);
+            m.scale_override = scale_override;
+            m.output_config()
         };
-        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override);
         self.compositor.set_output(cfg);
+    }
+
+    /// Updates the reported display refresh rate in millihertz (ignoring `<= 0`) and notifies
+    /// connected Wayland clients via `wl_output.mode` + `wl_output.done`.
+    pub fn set_refresh_rate(&self, refresh_mhz: i32) {
+        let Some(mhz) = normalize_refresh_mhz(refresh_mhz) else {
+            return;
+        };
+        lock_unpoisoned(&self.shared.metrics).refresh_mhz = mhz;
+        self.compositor.set_output_refresh_mhz(mhz);
     }
 
     pub fn windows(&self) -> Vec<WindowSummary> {
@@ -649,8 +681,7 @@ impl AndroidDisplay {
     }
 
     fn px_to_logical(&self, x_px: f32, y_px: f32) -> (f64, f64) {
-        let m = *lock_unpoisoned(&self.shared.metrics);
-        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override);
+        let cfg = lock_unpoisoned(&self.shared.metrics).output_config();
         let sx = cfg.logical_width() as f64 / cfg.physical_width.max(1) as f64;
         let sy = cfg.logical_height() as f64 / cfg.physical_height.max(1) as f64;
         (f64::from(x_px) * sx, f64::from(y_px) * sy)

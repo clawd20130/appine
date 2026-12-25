@@ -1223,10 +1223,19 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayAttachSurface<'
     height_px: jint,
     density: jfloat,
     scale_override: jfloat,
+    refresh_mhz: jint,
 ) {
     guarded!("Native.displayAttachSurface", (), {
         if let Some(d) = display_of(handle) {
-            d.attach_surface(&env, &surface, width_px, height_px, density, scale_override);
+            d.attach_surface(
+                &env,
+                &surface,
+                width_px,
+                height_px,
+                density,
+                scale_override,
+                refresh_mhz,
+            );
         }
     })
 }
@@ -1271,6 +1280,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetScale<'l>(
     guarded!("Native.displaySetScale", (), {
         if let Some(d) = display_of(handle) {
             d.set_scale(scale_override);
+        }
+    })
+}
+
+/// Updates the reported display refresh rate in millihertz (ignoring `<= 0`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetRefreshRate<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    refresh_mhz: jint,
+) {
+    guarded!("Native.displaySetRefreshRate", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_refresh_rate(refresh_mhz);
         }
     })
 }

@@ -269,6 +269,7 @@ internal object Native {
         heightPx: Int,
         density: Float,
         scaleOverride: Float,
+        refreshMhz: Int,
     )
 
     /** Detaches the display [Surface], tearing down EGL/GLES and pausing frame callbacks. */
@@ -282,6 +283,10 @@ internal object Native {
     /** Updates display scaling (`<= 0f` = Auto) and reconfigures outputs and windows. */
     @JvmStatic
     external fun displaySetScale(machine: Long, scaleOverride: Float)
+
+    /** Updates the active display refresh rate in millihertz (e.g. `120_000` for 120 Hz). */
+    @JvmStatic
+    external fun displaySetRefreshRate(machine: Long, refreshMhz: Int)
 
     /** Returns mapped Wayland toplevel summaries as `id\ttitle\tappId\tactive`, or null. */
     @JvmStatic
