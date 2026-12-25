@@ -1397,7 +1397,7 @@ static uint32_t *emit_da_memop_span_check(struct xlate *x, unsigned addr, unsign
 {
     emit(x, enc_add_lsl(T2, addr, len_m1, 0));
     emit(x, enc_orr_reg(T2, T2, addr));
-    emit(x, enc_lsr_imm(T2, T2, 35));
+    emit(x, enc_lsr_imm(T2, T2, APPINE_DIRECT_ARENA_BITS));
     uint32_t *fail = here(x);
     emit(x, enc_cbnz_x(T2));
     return fail;
@@ -1411,7 +1411,7 @@ static uint32_t *emit_da_memop_point_check(struct xlate *x, unsigned addr)
     emit(x, enc_sub_imm(T2, T2, 1, 0));
     emit(x, enc_add_lsl(T2, addr, T2, 0));
     emit(x, enc_orr_reg(T2, T2, addr));
-    emit(x, enc_lsr_imm(T2, T2, 35));
+    emit(x, enc_lsr_imm(T2, T2, APPINE_DIRECT_ARENA_BITS));
     uint32_t *fail = here(x);
     emit(x, enc_cbnz_x(T2));
     return fail;
@@ -1898,15 +1898,35 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_str_x(7, CTX, x0 + 56));
+    emit(x, enc_stp_x(7, 8, CTX, (int)x0 + 56));
     emit(x, enc_orr_imm_run(3, 0, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
     emit(x, enc_orr_imm_run(4, 1, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
-    emit(x, enc_movz(T0, 1, 1)); /* MEMOP_SUPER_MAX = 65536 */
+    emit(x, enc_movz(8, 1, 1)); /* total_rem = MEMOP_SUPER_MAX (65536) */
     if (bounded)
-        emit_clamp_to_x2(x, T0);
+        emit_clamp_to_x2(x, 8);
     emit_mov_const(x, 7, UINT64_C(0x0101010101010101));
 
     uint32_t *fault_start = here(x);
+    /* Process in 4 KiB page-safe chunks bounded by 4096 - max(a & 4095, b & 4095) so 8-byte SWAR
+     * loads never cross into an unmapped page past NUL, while long strings keep full 8 B/iter
+     * throughput across pages. */
+    uint32_t *chunk_loop = here(x);
+    emit(x, enc_and_low(5, 3, APPINE_PAGE_SHIFT));
+    emit(x, enc_and_low(6, 4, APPINE_PAGE_SHIFT));
+    emit(x, enc_sub_reg(T1, 5, 6));
+    uint32_t *a_ge_b = here(x);
+    emit(x, enc_tbz(T1, 63));
+    emit(x, enc_mov(5, 6));
+    patch_branch(x->wdelta, a_ge_b, here(x));
+    emit(x, enc_movz(6, APPINE_PAGE_SIZE, 0));
+    emit(x, enc_sub_reg(T0, 6, 5)); /* page_rem in [1, 4096] */
+    emit(x, enc_sub_reg(T1, 8, T0));
+    uint32_t *rem_ge_pr = here(x);
+    emit(x, enc_tbz(T1, 63));
+    emit(x, enc_mov(T0, 8));
+    patch_branch(x->wdelta, rem_ge_pr, here(x));
+    emit(x, enc_sub_reg(8, 8, T0)); /* remaining budget after this chunk */
+
     emit(x, enc_sub_imm(T0, T0, 8, 0));
     uint32_t *lt8 = here(x);
     emit(x, enc_tbnz(T0, 63));
@@ -1941,9 +1961,12 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
     uint32_t *back1 = here(x);
     emit(x, enc_cbnz_x(T0));
     patch_branch(x->wdelta, back1, loop1);
+    patch_branch(x->wdelta, no1, here(x));
+    uint32_t *next_chunk = here(x);
+    emit(x, enc_cbnz_x(8));
+    patch_branch(x->wdelta, next_chunk, chunk_loop);
     uint32_t *fault_end = here(x);
 
-    patch_branch(x->wdelta, no1, here(x));
     uint32_t *done_n = NULL;
     if (bounded) {
         emit(x, enc_sub_imm(T1, 2, 1, 0));
@@ -1953,7 +1976,7 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
     }
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_ldr_x(7, CTX, x0 + 56));
+    emit(x, enc_ldp_x(7, 8, CTX, (int)x0 + 56));
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     uint32_t *fail = here(x);
     patch_branch(x->wdelta, fail0, fail);
@@ -1968,7 +1991,7 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
     uint32_t *ret_x0 = here(x);
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_ldr_x(7, CTX, x0 + 56));
+    emit(x, enc_ldp_x(7, 8, CTX, (int)x0 + 56));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
 
     patch_branch(x->wdelta, hit_byte, here(x));
@@ -1985,8 +2008,9 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
     emit(x, enc_and_low(6, 6, 8));
     emit(x, enc_sub_reg(0, 5, 6));
     emit(x, enc_b((intptr_t)ret_x0 - (intptr_t)here(x)));
-    record_da_memop_range(d, fault_start, fault_end,
-                          (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7)));
+    record_da_memop_range(
+        d, fault_start, fault_end,
+        (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8)));
     return entry;
 }
 

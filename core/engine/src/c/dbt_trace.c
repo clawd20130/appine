@@ -1842,7 +1842,7 @@ static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
                 emit_add_const(x, T0, base, g->lo);
                 addr_reg = T0;
             }
-            emit(x, enc_lsr_imm(T1, addr_reg, 35));
+            emit(x, enc_lsr_imm(T1, addr_reg, APPINE_DIRECT_ARENA_BITS));
             emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
             emit(x, enc_orr_imm_run(T2, addr_reg, imm_lsb, imm_ones));
             if (g->anchor != g->lo)
@@ -1865,7 +1865,7 @@ static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
             emit_load_guest(x, T0, r);
             base = T0;
         }
-        emit(x, enc_lsr_imm(T1, base, 35));
+        emit(x, enc_lsr_imm(T1, base, APPINE_DIRECT_ARENA_BITS));
         emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
         loop_arena_ok |= UINT32_C(1) << r;
     }

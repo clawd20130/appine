@@ -252,7 +252,8 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
             uint64_t fb = cpu->dbt_site;
             if (fb < a->cache_start + 8 || fb >= a->cache_end || (fb & 3u))
                 break;
-            uint64_t gpc = *(const uint64_t *)(uintptr_t)(fb - 8);
+            uint64_t gpc;
+            memcpy(&gpc, (const void *)(uintptr_t)(fb - 8), sizeof(gpc));
             const ucontext_t *u = (const ucontext_t *)uc;
             uint32_t skip = a->stolen_mask | (uint32_t)mr->borrow_mask;
             for (unsigned r = 0; r < 31; r++) {
@@ -263,7 +264,6 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
             cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
             if (cpu->dbt_fp_loaded)
                 save_ucontext_fpsimd(cpu, u);
-            cpu->excl_size = 0;
             cpu->pc = gpc;
             return APPINE_ARENA_RECOVER_STEP_TIER0;
         }
