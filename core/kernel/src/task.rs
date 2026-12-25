@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use appine_engine::{
     Access, Cpu, CpuState, Dbt, DbtStats, Exit, FaultKind, Kicker, PAGE_SIZE, prot,
@@ -40,6 +40,29 @@ pub(crate) struct TaskSync {
     pub kicker: Kicker,
     /// Why the thread is in the kernel, for `/proc/<pid>/syscall`.
     pub entry: KernelEntry,
+    /// Host `(pid, tid)` of the active native helper thread (0 when running DBT).
+    pub native_host_pid: AtomicI32,
+    pub native_host_tid: AtomicI32,
+}
+
+impl TaskSync {
+    pub(crate) fn set_native_ids(&self, pid: i32, tid: i32) {
+        self.native_host_pid.store(pid, Ordering::Release);
+        self.native_host_tid.store(tid, Ordering::Release);
+    }
+
+    pub(crate) fn clear_native_ids(&self) {
+        self.native_host_tid.store(0, Ordering::Release);
+        self.native_host_pid.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn kick_native(&self) {
+        let pid = self.native_host_pid.load(Ordering::Acquire);
+        let tid = self.native_host_tid.load(Ordering::Acquire);
+        if pid > 0 && tid > 0 {
+            crate::native::kick_thread(pid, tid);
+        }
+    }
 }
 
 /// What a thread entered the kernel with and has not yet gone back to guest code from, as Linux's
@@ -79,7 +102,7 @@ impl KernelEntry {
     }
 
     /// The thread runs guest code again.
-    fn leave(&self) {
+    pub(crate) fn leave(&self) {
         if self.inside.load(Ordering::Relaxed) {
             self.inside.store(false, Ordering::Relaxed);
         }
@@ -276,6 +299,10 @@ pub(crate) struct Task {
     /// `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE` segment reservation with the
     /// shared library being loaded.
     pub(crate) last_ro_regular_fd: Cell<Option<(i32, u64)>>,
+    /// True while this thread runs natively via `libappine_native_guest.so`.
+    pub(crate) native_exec: Cell<bool>,
+    /// Per-thread native execution handle (accessed only by the owning thread).
+    pub(crate) native: std::cell::RefCell<Option<crate::native::NativeThread>>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -364,6 +391,8 @@ impl Task {
                 in_guest: AtomicBool::new(false),
                 kicker: cpu.kicker(),
                 entry: KernelEntry::default(),
+                native_host_pid: AtomicI32::new(0),
+                native_host_tid: AtomicI32::new(0),
             }),
             event: Arc::new(event),
             res: RefCell::new(res),
@@ -385,6 +414,8 @@ impl Task {
             stepping: AtomicBool::new(false),
             step_again: AtomicBool::new(false),
             last_ro_regular_fd: Cell::new(None),
+            native_exec: Cell::new(false),
+            native: std::cell::RefCell::new(None),
             state: std::cell::RefCell::new(state),
         }))
     }
@@ -751,10 +782,35 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     };
     let mut seen = load(&generations);
     drop(k);
-    let mut dbt = attach(space);
+    let mut dbt = if task.native_exec.get() {
+        None
+    } else {
+        attach(space)
+    };
     let mut in_guest = false;
     let mut arena_step_once = false;
     loop {
+        if task.native_exec.get() {
+            if in_guest {
+                sync.in_guest.store(false, Ordering::Release);
+                in_guest = false;
+            }
+            drop(dbt.take());
+            match crate::native::run_loop(shared, &task, cpu) {
+                crate::native::NativeExit::Exit => break,
+                crate::native::NativeExit::ToDbt => {
+                    let space = {
+                        let k = shared.lock();
+                        generations = task.state.borrow().mm.borrow().generations();
+                        seen = load(&generations);
+                        fast.refresh(shared, &task, &task.state.borrow());
+                        space_of(&k)
+                    };
+                    dbt = attach(space);
+                    continue;
+                }
+            }
+        }
         if !in_guest {
             // When every thread is waiting, the timer thread's periodic checks stop (crate::oom,
             // crate::loadavg)
@@ -1472,24 +1528,26 @@ fn add_stats(total: &mut DbtStats, s: &DbtStats) {
 /// continue, and deregisters it from the users.
 pub(crate) fn release_mm(shared: &Shared, task: &Task, st: &mut TaskState) {
     let (head, _) = task.robust_list.replace((0, 0));
-    // The lock records the tid the thread itself sees (in its pid namespace)
-    let tid = st.group.borrow().pid_ns.vnr(task.tid.get()).unwrap_or(0);
-    let mut futexes = shared.futexes();
-    crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
     let addr = std::mem::take(&mut st.clear_child_tid);
-    {
-        let mm = st.mm.borrow();
-        // As in Linux's mm_release, no notification is needed when nobody else uses the address
-        // space
-        if addr != 0
-            && mm.shared_with_others()
-            && mm.write(UserSlice::new(addr, 4), &[0; 4]).is_ok()
-            && let Some(key) = mm.futex_key(addr, false)
+    if !st.mm.borrow().is_native() {
+        // The lock records the tid the thread itself sees (in its pid namespace)
+        let tid = st.group.borrow().pid_ns.vnr(task.tid.get()).unwrap_or(0);
+        let mut futexes = shared.futexes();
+        crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
         {
-            futexes.wake(key, 1, u32::MAX);
+            let mm = st.mm.borrow();
+            // As in Linux's mm_release, no notification is needed when nobody else uses the address
+            // space
+            if addr != 0
+                && mm.shared_with_others()
+                && mm.write(UserSlice::new(addr, 4), &[0; 4]).is_ok()
+                && let Some(key) = mm.futex_key(addr, false)
+            {
+                futexes.wake(key, 1, u32::MAX);
+            }
         }
+        drop(futexes);
     }
-    drop(futexes);
     // The parent waits only for the direct notification: this used to wake every waiter, so each
     // posix_spawn (musl and glibc both use CLONE_VFORK) woke every thread reading a pipe and
     // parked in poll
@@ -1681,6 +1739,8 @@ mod tests {
                 in_guest: AtomicBool::new(false),
                 kicker: dummy_cpu.kicker(),
                 entry: KernelEntry::default(),
+                native_host_pid: AtomicI32::new(0),
+                native_host_tid: AtomicI32::new(0),
             });
 
             // 1. Mm::quiesce must kick and stop the fast-syscall loop without starving.

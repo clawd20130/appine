@@ -484,11 +484,12 @@ pub struct SharedRing {
     base: NonNull<u8>,
     mapped_len: usize,
     buffer_bytes: usize,
+    fd: Option<std::os::fd::OwnedFd>,
     params: StreamParams,
     state: RingState,
 }
 
-// Safety: `base` points to a dedicated anonymous host mmap owned exclusively by `SharedRing` until
+// Safety: `base` points to a dedicated host mmap owned exclusively by `SharedRing` until
 // drop; all accesses to its contents use relaxed atomic byte loads/stores.
 unsafe impl Send for SharedRing {}
 unsafe impl Sync for SharedRing {}
@@ -504,13 +505,18 @@ unsafe impl crate::gpu::Mapping for SharedRing {
     fn size(&self) -> usize {
         self.mapped_len
     }
+
+    fn backing_fd(&self) -> Option<(std::os::fd::RawFd, u64)> {
+        use std::os::fd::AsRawFd;
+        self.fd.as_ref().map(|f| (f.as_raw_fd(), 0))
+    }
 }
 
 impl Drop for SharedRing {
     fn drop(&mut self) {
-        // SAFETY: `self.base` was mapped by `appine_hal::map_anonymous` for `self.mapped_len`
-        // bytes, and Drop only runs once the final `Arc<SharedRing>` (including all guest VMAs
-        // and the host audio backend) has been dropped.
+        // SAFETY: `self.base` was mapped for `self.mapped_len` bytes, and Drop only runs once
+        // the final `Arc<SharedRing>` (including all guest VMAs and the host audio backend) has
+        // been dropped.
         unsafe { appine_hal::unmap(self.base, self.mapped_len) };
     }
 }
@@ -518,6 +524,7 @@ impl Drop for SharedRing {
 impl SharedRing {
     /// Allocates a page-aligned shared ring buffer for `params`.
     pub fn new(params: StreamParams, master_gain: Arc<AtomicU32>) -> Result<Arc<Self>, Errno> {
+        use std::os::fd::{AsRawFd, OwnedFd};
         let buffer_bytes = params.buffer_bytes().ok_or(Errno::ENOMEM)?;
         if buffer_bytes == 0 {
             return Err(Errno::EINVAL);
@@ -526,7 +533,44 @@ impl SharedRing {
         let mapped_len = buffer_bytes
             .checked_next_multiple_of(page)
             .ok_or(Errno::ENOMEM)?;
-        let base = appine_hal::map_anonymous(mapped_len, true).map_err(Errno)?;
+        // Prefer a memfd MAP_SHARED backing so native helper processes can map the exact same
+        // audio ring buffer zero-copy; fall back to anonymous mapping if memfd is unavailable.
+        let (base, fd) = match appine_hal::memfd(c"appine-alsa-ring") {
+            Ok(raw_fd) => {
+                let owned: OwnedFd = raw_fd.into();
+                if unsafe { libc::ftruncate(owned.as_raw_fd(), mapped_len as libc::off_t) } == 0 {
+                    let raw = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            mapped_len,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_SHARED,
+                            owned.as_raw_fd(),
+                            0,
+                        )
+                    };
+                    if raw != libc::MAP_FAILED
+                        && let Some(nn) = NonNull::new(raw.cast::<u8>())
+                    {
+                        (nn, Some(owned))
+                    } else {
+                        (
+                            appine_hal::map_anonymous(mapped_len, true).map_err(Errno)?,
+                            None,
+                        )
+                    }
+                } else {
+                    (
+                        appine_hal::map_anonymous(mapped_len, true).map_err(Errno)?,
+                        None,
+                    )
+                }
+            }
+            Err(_) => (
+                appine_hal::map_anonymous(mapped_len, true).map_err(Errno)?,
+                None,
+            ),
+        };
         let state = match RingState::new(&params, master_gain) {
             Ok(s) => s,
             Err(e) => {
@@ -539,6 +583,7 @@ impl SharedRing {
             base,
             mapped_len,
             buffer_bytes,
+            fd,
             params,
             state,
         });

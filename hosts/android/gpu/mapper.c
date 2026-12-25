@@ -109,9 +109,92 @@ static bool mappable(const struct gpu_mapper *m, uint64_t size, const uint8_t uu
     return !memcmp(uuid, m->uuid, 16) && index < 32 && (m->coherent_types & (1u << index)) && allocation >= size;
 }
 
+// Extracts a mmap-able gralloc dma-buf fd from an AHardwareBuffer using only public NDK API
+// (`AHardwareBuffer_sendHandleToUnixSocket` over a local socketpair) so the native execution
+// backend can `mmap(MAP_SHARED)` coherent Venus GPU memory across processes.
+int appine_ahb_extract_dmabuf_fd(AHardwareBuffer *buffer, uint64_t size) {
+    if (!buffer || size == 0)
+        return -1;
+    int sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
+        return -1;
+    int send_rc = AHardwareBuffer_sendHandleToUnixSocket(buffer, sv[0]);
+    close(sv[0]);
+    if (send_rc != 0) {
+        close(sv[1]);
+        return -1;
+    }
+
+    char dbuf[512];
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(int) * 16)];
+    } cbuf;
+    memset(&cbuf, 0, sizeof(cbuf));
+    struct iovec iov = {.iov_base = dbuf, .iov_len = sizeof(dbuf)};
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cbuf.buf,
+        .msg_controllen = sizeof(cbuf.buf),
+    };
+    ssize_t n = recvmsg(sv[1], &msg, MSG_CMSG_CLOEXEC);
+    close(sv[1]);
+    if (n <= 0)
+        return -1;
+
+    int chosen = -1;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
+            continue;
+        size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        int *fds = (int *)CMSG_DATA(cm);
+        for (size_t i = 0; i < cnt; i++) {
+            int fd = fds[i];
+            if (fd < 0)
+                continue;
+            if (chosen < 0) {
+                off_t len = lseek(fd, 0, SEEK_END);
+                if (len >= (off_t)size) {
+                    void *probe = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    if (probe != MAP_FAILED) {
+                        munmap(probe, 4096);
+                        chosen = fd;
+                        continue;
+                    }
+                }
+            }
+            close(fd);
+        }
+    }
+    return chosen;
+}
+
+int appine_gpu_export_dmabuf_fd(struct gpu_mapper *m, VkDeviceMemory memory, uint64_t size) {
+    if (!m || !m->device || !memory)
+        return -1;
+    PFN_vkGetMemoryAndroidHardwareBufferANDROID get =
+        (PFN_vkGetMemoryAndroidHardwareBufferANDROID)vkGetDeviceProcAddr(
+            m->device, "vkGetMemoryAndroidHardwareBufferANDROID");
+    if (!get)
+        return -1;
+    VkMemoryGetAndroidHardwareBufferInfoANDROID info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
+        .memory = memory,
+    };
+    AHardwareBuffer *buffer = NULL;
+    if (get(m->device, &info, &buffer) != VK_SUCCESS || !buffer)
+        return -1;
+    int fd = appine_ahb_extract_dmabuf_fd(buffer, size);
+    AHardwareBuffer_release(buffer);
+    return fd;
+}
+
 // Imports and maps a BLOB AHB. Consumes the caller's reference.
 static void *map_blob(struct gpu_mapper *m, AHardwareBuffer *buffer, uint64_t size, uint32_t index,
-                      VkDeviceMemory *memory) {
+                      VkDeviceMemory *memory, int *out_fd) {
+    if (out_fd)
+        *out_fd = -1;
     AHardwareBuffer_Desc desc;
     AHardwareBuffer_describe(buffer, &desc);
     if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.layers != 1 || desc.height != 1 ||
@@ -119,10 +202,22 @@ static void *map_blob(struct gpu_mapper *m, AHardwareBuffer *buffer, uint64_t si
         AHardwareBuffer_release(buffer);
         return NULL;
     }
+    int dmabuf_fd = out_fd ? appine_ahb_extract_dmabuf_fd(buffer, size) : -1;
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size};
-    if (appine_import_blob(m->device, buffer, index, &alloc, memory) != VK_SUCCESS)
+    if (appine_import_blob(m->device, buffer, index, &alloc, memory) != VK_SUCCESS) {
+        if (dmabuf_fd >= 0)
+            close(dmabuf_fd);
         return NULL;
-    return map_allocated_memory(m->device, memory, size);
+    }
+    void *base = map_allocated_memory(m->device, memory, size);
+    if (!base) {
+        if (dmabuf_fd >= 0)
+            close(dmabuf_fd);
+        return NULL;
+    }
+    if (out_fd)
+        *out_fd = dmabuf_fd;
+    return base;
 }
 
 // Receives the AHB a blob's socket carries (2 s timeout); NULL on failure.
@@ -138,17 +233,22 @@ AHardwareBuffer *appine_gpu_receive_ahb(int fd) {
 // Like appine_gpu_map for a shareable blob whose AHB the caller already
 // received (and keeps).
 void *appine_gpu_map_ahb(struct gpu_mapper *m, AHardwareBuffer *buffer, uint64_t size, const uint8_t uuid[16],
-                         uint32_t index, uint64_t allocation, VkDeviceMemory *memory) {
+                         uint32_t index, uint64_t allocation, VkDeviceMemory *memory, int *out_fd) {
     *memory = VK_NULL_HANDLE;
+    if (out_fd)
+        *out_fd = -1;
     if (!mappable(m, size, uuid, index, allocation))
         return NULL;
     AHardwareBuffer_acquire(buffer);
-    return map_blob(m, buffer, size, index, memory);
+    return map_blob(m, buffer, size, index, memory, out_fd);
 }
 
 void *appine_gpu_map(struct gpu_mapper *m, int fd, uint64_t blob, uint64_t size, int type,
-                     const uint8_t uuid[16], uint32_t index, uint64_t allocation, VkDeviceMemory *memory) {
+                     const uint8_t uuid[16], uint32_t index, uint64_t allocation, VkDeviceMemory *memory,
+                     int *out_fd) {
     *memory = VK_NULL_HANDLE;
+    if (out_fd)
+        *out_fd = -1;
     if (!blob && type == VIRGL_RESOURCE_FD_SHM) {
         struct stat st;
         int seals = F_SEAL_SHRINK | F_SEAL_GROW;
@@ -160,12 +260,16 @@ void *appine_gpu_map(struct gpu_mapper *m, int fd, uint64_t blob, uint64_t size,
             st.st_size != (off_t)size)
             return NULL;
         void *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        return base == MAP_FAILED ? NULL : base;
+        if (base == MAP_FAILED)
+            return NULL;
+        if (out_fd)
+            *out_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        return base;
     }
     if (!blob || type != VIRGL_RESOURCE_FD_OPAQUE || !mappable(m, size, uuid, index, allocation))
         return NULL;
     AHardwareBuffer *buffer = appine_gpu_receive_ahb(fd);
-    return buffer ? map_blob(m, buffer, size, index, memory) : NULL;
+    return buffer ? map_blob(m, buffer, size, index, memory, out_fd) : NULL;
 }
 
 void appine_gpu_unmap(struct gpu_mapper *m, VkDeviceMemory memory, void *base, size_t size) {

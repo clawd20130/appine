@@ -80,4 +80,10 @@ pub unsafe trait Mapping: Send + Sync {
     fn base(&self) -> NonNull<u8>;
     /// Accessible bytes from the base.
     fn size(&self) -> usize;
+    /// Optional shareable host file descriptor and byte offset backing this mapping so the
+    /// native execution backend can `mmap(MAP_SHARED)` the exact same physical pages across
+    /// processes with zero copies.
+    fn backing_fd(&self) -> Option<(std::os::fd::RawFd, u64)> {
+        None
+    }
 }

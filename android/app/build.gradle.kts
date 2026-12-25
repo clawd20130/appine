@@ -72,9 +72,10 @@ android {
     androidResources.noCompress += "tgz"
 
     packaging {
-        // Native libraries are stored uncompressed and page-aligned in the APK and mapped directly
-        // from it (also on 16K-page devices)
-        jniLibs.useLegacyPackaging = false
+        // Legacy packaging extracts libappine_native_guest.so to nativeLibraryDir (apk_data_file)
+        // so the Native Execution Backend can execve() it under targetSdk=37 SELinux while
+        // preserving 16 KiB ELF LOAD alignment.
+        jniLibs.useLegacyPackaging = true
     }
 
     lint {
@@ -140,9 +141,70 @@ androidComponents {
             }
             outputDir.set(layout.buildDirectory.dir("generated/rust/${variant.name}/jniLibs"))
         }
+        val buildNativeGuest = tasks.register<BuildNativeGuestTask>("buildNativeGuest$suffix") {
+            sourceDir.set(repoRoot.dir("core/kernel/native_guest"))
+            ndkDirectory.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.path })
+            outputDir.set(layout.buildDirectory.dir("generated/native-guest/${variant.name}/jniLibs"))
+        }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(buildRust, CargoNdkTask::outputDir)
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(buildNativeGuest, BuildNativeGuestTask::outputDir)
         variant.sources.assets?.addGeneratedSourceDirectory(rootfsAsset, RootfsAssetTask::outputDir)
         variant.sources.assets?.addGeneratedSourceDirectory(browserAsset, BrowserAssetTask::outputDir)
+    }
+}
+
+/**
+ * Builds the freestanding Bionic-free static-PIE ARM64 native guest helper
+ * (`libappine_native_guest.so`) with 16 KiB ELF LOAD alignment and zero dynamic relocations.
+ */
+abstract class BuildNativeGuestTask : DefaultTask() {
+    @get:InputDirectory
+    abstract val sourceDir: DirectoryProperty
+
+    @get:Input
+    abstract val ndkDirectory: Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @get:Inject
+    abstract val exec: ExecOperations
+
+    @TaskAction
+    fun build() {
+        val src = sourceDir.get().asFile
+        val outLibDir = File(outputDir.get().asFile, "arm64-v8a").apply { mkdirs() }
+        val clang = File(
+            ndkDirectory.get(),
+            "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang",
+        )
+        val outSo = File(outLibDir, "libappine_native_guest.so")
+        exec.exec {
+            commandLine(
+                clang.path,
+                "-O2",
+                "-nostdlib",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-mno-outline-atomics",
+                "-fno-jump-tables",
+                "-fvisibility=hidden",
+                "-fPIE",
+                "-pie",
+                "-Wl,--no-dynamic-linker",
+                "-Wl,-Bsymbolic",
+                "-Wl,-z,max-page-size=16384",
+                "-Wl,--build-id=none",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                File(src, "guest.c").path,
+                File(src, "guest_asm.S").path,
+                "-o",
+                outSo.path,
+            )
+        }
     }
 }
 

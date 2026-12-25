@@ -851,6 +851,7 @@ pub(crate) fn wake(task: &Task) {
     // SAFETY: a thread is removed from kernel.tasks (with the BKL held) before its Cpu is
     // destroyed, and the BKL is held here too
     unsafe { task.sync.kicker.kick() };
+    task.sync.kick_native();
     crate::kernel::signal_later(&task.event);
 }
 
@@ -1699,6 +1700,8 @@ fn setup_frame(
     }
     let restorer = if act.flags & sa::RESTORER != 0 {
         act.restorer
+    } else if cx.mm().is_native() {
+        crate::native::SIGRET_STUB_VA
     } else {
         cx.mm().vdso + crate::vdso::sigreturn_offset()
     };

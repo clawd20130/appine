@@ -385,6 +385,35 @@ pub(super) fn mmap(
             check_memlock_future(cx, aligned)?;
         }
     }
+    if cx.task.native_exec.get() {
+        let mut nb = cx.task.native.borrow_mut();
+        if let Some(nt) = nb.as_mut() {
+            let label_owned = label.map(|(name, ino)| (name.map(|n| n.to_vec()), ino));
+            if let Some(mapping) = gpu_mapping {
+                let (host_fd, off) = mapping.backing_fd().ok_or(Errno::ENODEV)?;
+                nt.stage_map_fd(
+                    host_fd,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    off,
+                    label_owned,
+                    Some(mapping),
+                )?;
+            } else if let Some((host_fd, off, _may_write)) = file {
+                nt.stage_map_fd(host_fd, addr, len, prot, flags, off, label_owned, None)?;
+            } else {
+                nt.stage_map_anon(addr, len, prot, flags);
+            }
+            drop(nb);
+            drop(mapping_object);
+            if let Some(file) = accessed {
+                super::fs::file_accessed(cx, &file.borrow());
+            }
+            return Ok(0);
+        }
+    }
     let start = if let Some(mapping) = gpu_mapping {
         cx.mm_mut().mmap_gpu(addr, len, prot, flags, mapping)?
     } else if let Some(fill) = &fuse_fill {
@@ -1002,6 +1031,13 @@ pub(super) fn mseal(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResu
 }
 
 pub(super) fn munmap(cx: &mut Cx<'_>, addr: u64, len: u64) -> SysResult {
+    if cx.task.native_exec.get() {
+        let aligned = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Errno::EINVAL)?;
+        cx.mm_mut().native_unmap(addr, aligned);
+        return Ok(0);
+    }
     cx.mm_mut().munmap(addr, len)?;
     // A segment marked for removal goes with its last attachment, whatever detaches it
     crate::ipc::reap_shm(cx.k());
