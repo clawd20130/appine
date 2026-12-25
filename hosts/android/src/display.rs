@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -34,7 +34,15 @@ use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
 
 mod import;
+mod perf_tids;
 mod vsync_phase;
+
+fn monotonic_now_ns() -> i64 {
+    let now = PresentTime::now();
+    (now.sec as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.nsec as i64)
+}
 
 // ---- NDK ANativeWindow, EGL 1.4, and GLES 3.0 FFI ----
 
@@ -375,6 +383,7 @@ struct RenderState {
     pending_attach: Option<PendingAttach>,
     pending_vsync: Option<PendingVsync>,
     vsync_phase: vsync_phase::VsyncPhaseTracker,
+    vsync_perf: vsync_phase::VsyncPerfTracker,
     dirty: bool,
     surface_attached: bool,
     stop: bool,
@@ -395,6 +404,9 @@ struct DisplayShared {
     listener: Mutex<Option<GlobalRef>>,
     frame_requested: AtomicBool,
     gles_tid: AtomicI32,
+    last_swap_ns: AtomicI64,
+    last_input_ns: AtomicI64,
+    perf_tracker: Mutex<perf_tids::CpuSampleTracker>,
     metrics: Mutex<SurfaceMetrics>,
     render: Mutex<RenderState>,
     render_cv: Condvar,
@@ -549,6 +561,9 @@ impl AndroidDisplay {
             listener: Mutex::new(None),
             frame_requested: AtomicBool::new(false),
             gles_tid: AtomicI32::new(0),
+            last_swap_ns: AtomicI64::new(0),
+            last_input_ns: AtomicI64::new(0),
+            perf_tracker: Mutex::new(perf_tids::CpuSampleTracker::new()),
             metrics: Mutex::new(SurfaceMetrics::default()),
             render: Mutex::new(RenderState::default()),
             render_cv: Condvar::new(),
@@ -654,53 +669,83 @@ impl AndroidDisplay {
     }
 
     /// Called by Android's `Choreographer` with exact `CLOCK_MONOTONIC` nanosecond `frame_time_ns`.
-    /// Returns `true` when Choreographer should stay armed directly for the next VSync.
-    pub fn on_vsync_ns(&self, frame_time_ns: i64) -> bool {
-        self.on_vsync_inner(frame_time_ns, true)
+    /// Returns a packed [`vsync_phase::VsyncTickOutcome`] bitfield.
+    pub fn on_vsync_ns(&self, frame_time_ns: i64) -> i64 {
+        self.on_vsync_inner(frame_time_ns, true).pack()
     }
 
-    fn on_vsync_inner(&self, frame_time_ns: i64, allow_keepalive: bool) -> bool {
+    fn on_vsync_inner(
+        &self,
+        frame_time_ns: i64,
+        allow_keepalive: bool,
+    ) -> vsync_phase::VsyncTickOutcome {
         let has_wayland_work = allow_keepalive
             && (self.compositor.presentation_pending()
                 || self.compositor.has_pending_frame_callbacks());
+        let refresh_mhz = lock_unpoisoned(&self.shared.metrics).refresh_mhz;
+        let target_ns = vsync_phase::target_period_ns(refresh_mhz);
+        let last_swap_ns = self.shared.last_swap_ns.load(Ordering::Acquire);
+        let last_input_ns = self.shared.last_input_ns.load(Ordering::Acquire);
+
         let mut st = lock_unpoisoned(&self.shared.render);
         if !st.surface_attached || st.stop {
             st.vsync_phase.reset_keepalive();
+            st.vsync_perf.reset();
             self.shared.frame_requested.store(false, Ordering::Release);
-            return false;
+            return vsync_phase::VsyncTickOutcome {
+                idle_cooldown: true,
+                ..vsync_phase::VsyncTickOutcome::default()
+            };
         }
-        let keep_armed = if allow_keepalive {
-            let active = st.dirty || has_wayland_work;
-            st.vsync_phase.should_keep_armed(active)
+        let outcome = if allow_keepalive {
+            let dirty = st.dirty;
+            let RenderState {
+                vsync_phase,
+                vsync_perf,
+                ..
+            } = &mut *st;
+            vsync_perf.on_vsync(
+                vsync_phase::VsyncPerfInput {
+                    frame_time_ns,
+                    target_ns,
+                    dirty,
+                    has_wayland_work,
+                    native_spawn_gen: 0,
+                    native_topology_gen: 0,
+                    last_swap_ns,
+                    last_input_ns,
+                },
+                vsync_phase,
+            )
         } else {
             st.vsync_phase.reset_keepalive();
-            false
+            st.vsync_perf.reset();
+            vsync_phase::VsyncTickOutcome::default()
         };
         self.shared
             .frame_requested
-            .store(keep_armed, Ordering::Release);
+            .store(outcome.keep_armed, Ordering::Release);
         st.pending_vsync = Some(PendingVsync {
             timestamp_ms: ((frame_time_ns / 1_000_000) as u64) as u32,
             frame_time_ns,
         });
         self.shared.render_cv.notify_one();
-        keep_armed
+        outcome
     }
 
-    /// Returns the Linux thread IDs (`gettid`) of `appine-gles` and `appine-wayland` for Android
-    /// ADPF `PerformanceHintManager.Session` registration.
-    pub fn perf_thread_ids(&self) -> Vec<i32> {
-        let mut tids = Vec::with_capacity(2);
+    /// Returns prioritized Linux thread IDs (`appine-gles`, `appine-wayland`, and `:venus` rings)
+    /// for Android ADPF `PerformanceHintManager.Session` registration.
+    pub fn perf_thread_ids(&self, venus_pid: i32) -> Vec<i32> {
         let gles = self.shared.gles_tid.load(Ordering::Acquire);
-        if gles > 0 {
-            tids.push(gles);
-        }
-        if let Some(wl) = self.compositor.worker_tid()
-            && !tids.contains(&wl)
-        {
-            tids.push(wl);
-        }
-        tids
+        let wl = self.compositor.worker_tid();
+        let mut tracker = lock_unpoisoned(&self.shared.perf_tracker);
+        perf_tids::collect_live_perf_tids(gles, wl, &[], &[], venus_pid, &mut tracker)
+    }
+
+    fn record_input_activity(&self) {
+        self.shared
+            .last_input_ns
+            .store(monotonic_now_ns(), Ordering::Release);
     }
 
     /// Updates manual scale override (`<= 0.0` = Auto) and reconfigures output & toplevels.
@@ -743,17 +788,20 @@ impl AndroidDisplay {
     }
 
     pub fn pointer_motion(&self, x_px: f32, y_px: f32, time_ms: i32) {
+        self.record_input_activity();
         let (lx, ly) = self.px_to_logical(x_px, y_px);
         self.compositor.pointer_motion(lx, ly, time_ms as u32);
     }
 
     pub fn pointer_delta(&self, dx_px: f32, dy_px: f32, time_ms: i32) {
+        self.record_input_activity();
         let (ldx, ldy) = self.px_to_logical(dx_px, dy_px);
         self.compositor
             .pointer_motion_delta(ldx, ldy, time_ms as u32);
     }
 
     pub fn pointer_button(&self, button: i32, pressed: bool, time_ms: i32) {
+        self.record_input_activity();
         self.compositor
             .pointer_button(button as u32, pressed, time_ms as u32);
     }
@@ -767,6 +815,7 @@ impl AndroidDisplay {
         source: i32,
         time_ms: i32,
     ) {
+        self.record_input_activity();
         self.compositor.pointer_axis_frame(
             f64::from(dx),
             f64::from(dy),
@@ -787,6 +836,9 @@ impl AndroidDisplay {
     }
 
     pub fn touch(&self, action: i32, id: i32, x_px: f32, y_px: f32, time_ms: i32) {
+        if action == 0 || action == 1 || action == 2 {
+            self.record_input_activity();
+        }
         match action {
             0 => {
                 let (lx, ly) = self.px_to_logical(x_px, y_px);
@@ -811,6 +863,7 @@ impl AndroidDisplay {
         locked_mask: i32,
         time_ms: i32,
     ) {
+        self.record_input_activity();
         self.compositor
             .modifiers(mods_mask as u32, 0, locked_mask as u32, 0);
         if linux_keycode > 0 {
@@ -850,6 +903,7 @@ impl AndroidDisplay {
                 st.stop = true;
                 st.pending_vsync = None;
                 st.vsync_phase.reset_keepalive();
+                st.vsync_perf.reset();
                 st.pending_attach = None;
                 self.shared.render_cv.notify_all();
             }
@@ -979,6 +1033,11 @@ void main() {\n\
     vec4 c = texture(u_tex, v_uv);\n\
     fragColor = vec4(c.b, c.g, c.r, u_opaque != 0 ? 1.0 : c.a);\n\
 }\n\0";
+
+struct RenderOutcome {
+    shown: bool,
+    swapped: bool,
+}
 
 impl GlRenderer {
     fn create(attach: PendingAttach, options: RenderOptions) -> Option<Self> {
@@ -1314,7 +1373,7 @@ impl GlRenderer {
         snapshot: &SceneSnapshot,
         vsync_ms: Option<u32>,
         force_present: bool,
-    ) -> bool {
+    ) -> RenderOutcome {
         self.upload_snapshot(compositor, snapshot, vsync_ms);
         self.needs_present = false;
 
@@ -1333,7 +1392,10 @@ impl GlRenderer {
         // Skip redundant GL draw and eglSwapBuffers when nothing visible changed since the last
         // presented frame (unless a surface attach/reattach requires an immediate present).
         if !force_present && self.last_presented.as_ref() == Some(&scene) {
-            return true;
+            return RenderOutcome {
+                shown: true,
+                swapped: false,
+            };
         }
 
         let out_w = scene.out_w as f32;
@@ -1397,13 +1459,19 @@ impl GlRenderer {
             if eglSwapBuffers(self.display, self.surface) == EGL_FALSE {
                 eprintln!("appine-gles: eglSwapBuffers failed: 0x{:x}", eglGetError());
                 self.last_presented = None;
-                false
+                RenderOutcome {
+                    shown: false,
+                    swapped: false,
+                }
             } else {
                 self.last_presented = Some(scene);
                 if let Some(stats) = &mut self.stats {
                     stats.presented();
                 }
-                true
+                RenderOutcome {
+                    shown: true,
+                    swapped: true,
+                }
             }
         }
     }
@@ -1928,6 +1996,9 @@ unsafe fn create_fallback_cursor_texture() -> GLuint {
 }
 
 fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, -8);
+    }
     // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     if tid > 0 {
@@ -2011,18 +2082,16 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                 || compositor.presentation_pending()
             {
                 let snapshot = compositor.snapshot();
-                let shown = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
+                let outcome = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
                 if !r.imports_retrying() {
-                    let present_time = shown.then(|| {
+                    let present_time = outcome.shown.then(|| {
                         let candidate_ns = vsync
                             .map(|v| v.frame_time_ns)
                             .filter(|&ns| ns > 0)
-                            .unwrap_or_else(|| {
-                                let now = PresentTime::now();
-                                (now.sec as i64)
-                                    .saturating_mul(1_000_000_000)
-                                    .saturating_add(now.nsec as i64)
-                            });
+                            .unwrap_or_else(monotonic_now_ns);
+                        if outcome.swapped {
+                            shared.last_swap_ns.store(candidate_ns, Ordering::Release);
+                        }
                         let (ns, seq) = lock_unpoisoned(&shared.render)
                             .vsync_phase
                             .next_presentation(candidate_ns);

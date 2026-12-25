@@ -282,14 +282,35 @@ internal object Native {
 
     /**
      * Drives one phase-aligned VSync tick with `CLOCK_MONOTONIC` nanosecond `frameTimeNanos` from
-     * Choreographer; returns `true` when Choreographer should stay self-armed for the next VSync.
+     * Choreographer; returns a packed bitfield encoding keep-armed, ADPF resync/spike/cooldown
+     * flags, and actual work duration in nanoseconds.
      */
     @JvmStatic
-    external fun displayVsyncNanos(machine: Long, frameTimeNanos: Long): Boolean
+    external fun displayVsyncNanos(
+        machine: Long,
+        frameTimeNanos: Long,
+    ): Long
 
-    /** Returns Linux thread IDs (`appine-gles`, `appine-wayland`) for ADPF PerformanceHintSession. */
+    /**
+     * Returns prioritized Linux thread IDs (`appine-gles`, `appine-wayland`, native guest helpers,
+     * active RPC workers, and `:venus` worker rings) for ADPF PerformanceHintSession.
+     */
     @JvmStatic
-    external fun displayPerfThreadIds(machine: Long): IntArray?
+    external fun displayPerfThreadIds(
+        machine: Long,
+        venusPid: Int,
+    ): IntArray?
+
+    /**
+     * Sends an Android 16+ (API 36+) ADPF workload hint (`0` = increase, `1` = spike, `2` = reset)
+     * on a Java `PerformanceHintManager.Session` (no-op on older APIs).
+     */
+    @JvmStatic
+    external fun displayPerfNotifyWorkload(
+        session: Any,
+        kind: Int,
+        gpu: Boolean,
+    )
 
     /** Updates display scaling (`<= 0f` = Auto) and reconfigures outputs and windows. */
     @JvmStatic

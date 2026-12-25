@@ -163,6 +163,10 @@ impl Compositor {
                 appine_hal::set_thread_name("appine-wayland");
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
+                    #[cfg(target_os = "android")]
+                    unsafe {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, -8);
+                    }
                     // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
                     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
                     if tid > 0 {

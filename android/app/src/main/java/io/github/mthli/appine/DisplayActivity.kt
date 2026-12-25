@@ -147,16 +147,15 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         vsyncPosted = false
         val m = attachedMachine
         if (!resumed || m == 0L || Privacy.locked(this)) return
-        val hint = perfHintSession
-        if (hint != null && hint.shouldSyncThreads(frameTimeNanos)) {
-            hint.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
-        }
-        val keepArmed = Native.displayVsyncNanos(m, frameTimeNanos)
-        if (keepArmed) {
-            hint?.reportActiveVsync(frameTimeNanos)
+        val packed = Native.displayVsyncNanos(m, frameTimeNanos)
+        perfHintSession?.applyVsyncOutcome(
+            packed = packed,
+            frameTimeNanos = frameTimeNanos,
+            syncNow = { Native.displayPerfThreadIds(m, GpuService.venusPid) },
+            refreshMhz = lastRefreshMhz,
+        )
+        if (DisplayPerfHintMath.isKeepArmed(packed)) {
             scheduleVsync()
-        } else {
-            hint?.resetFrameTiming()
         }
     }
 
@@ -247,6 +246,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
                 override fun consumeExtraMods() = extraKeysView.modifiersUsed()
                 override fun onUserTouchInteraction() {
                     lastUserTouchMs = SystemClock.uptimeMillis()
+                    perfHintSession?.onUserInteraction()
+                    scheduleVsync()
                 }
             },
         )
@@ -675,7 +676,11 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             displayScale,
             mhz,
         )
-        perfHintSession?.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
+        perfHintSession?.sync(
+            Native.displayPerfThreadIds(m, GpuService.venusPid),
+            lastRefreshMhz,
+            fallbackRetry = { Native.displayPerfThreadIds(m, GpuService.venusPid) },
+        )
         scheduleVsync()
     }
 
