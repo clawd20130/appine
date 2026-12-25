@@ -991,6 +991,8 @@ fn seat_keyboard_keymap_pointer_cursor_touch_and_multi_client_stack() {
     );
 
     // Attach client cursor surface (white 4x4, hotspot 1,1) and verify rendered at (19..23, 29..33).
+    // Touch above hid the cursor; pointer motion re-shows it before verifying cursor rendering.
+    comp.pointer_motion(20.0, 30.0, 107);
     let cur_surf = c1.alloc_id();
     let mut cs = WireEncoder::new(g1.compositor, wl_compositor::REQ_CREATE_SURFACE);
     cs.u32(cur_surf);
@@ -1644,6 +1646,56 @@ fn pointer_delta_cursor_visibility_and_axis_auto_enter() {
 
     comp.pointer_motion_delta(9999.0, -9999.0, 70);
     assert_eq!(comp.snapshot().cursor_pos, Some((199.0, 0.0)));
+
+    comp.stop();
+}
+
+#[test]
+fn touch_down_hides_cursor_and_requests_frame() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 100, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "Touch", "touch", None);
+    let (_p, buf, _) = c.create_shm_buffer(g.shm, 100, 80, wl_shm::FORMAT_XRGB8888, [0; 4], true);
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Pointer motion shows the cursor at the moved position.
+    comp.pointer_motion(50.0, 50.0, 10);
+    assert_eq!(comp.snapshot().cursor_pos, Some((50.0, 50.0)));
+
+    // Direct touch hides the cursor and requests a redraw.
+    let frames_before = sink.frames();
+    comp.touch_down(0, 40.0, 40.0, 20);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert!(sink.frames() > frames_before);
+
+    // Subsequent touch while already hidden keeps cursor hidden without a redundant frame request.
+    let frames_while_hidden = sink.frames();
+    comp.touch_down(1, 60.0, 60.0, 25);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert_eq!(sink.frames(), frames_while_hidden);
+
+    // Pointer motion restores cursor visibility; touching inside a surface hides it again.
+    comp.pointer_motion(70.0, 70.0, 30);
+    assert_eq!(comp.snapshot().cursor_pos, Some((70.0, 70.0)));
+    let frames_before_inside = sink.frames();
+    comp.touch_down(2, 15.0, 15.0, 40);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert!(sink.frames() > frames_before_inside);
+
+    // Touching outside any surface also hides the cursor and requests a redraw.
+    comp.pointer_motion(70.0, 70.0, 45);
+    assert_eq!(comp.snapshot().cursor_pos, Some((70.0, 70.0)));
+    let frames_before_outside = sink.frames();
+    comp.touch_down(3, 180.0, 90.0, 50);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert!(sink.frames() > frames_before_outside);
 
     comp.stop();
 }
