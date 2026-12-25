@@ -46,7 +46,7 @@ use std::ops::Range;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::dbt_cache::{DbtDiskCache, DiskSource};
@@ -1387,11 +1387,23 @@ impl Vma {
             })
     }
 
-    /// Keep first writes observable for anonymous pieces and software-tracked file pages.
+    /// Keep first writes observable for anonymous pieces, software-tracked file pages, and
+    /// Direct-Arena `memfd`-backed `PrivateFile` mappings whose `HostRegion` has not yet seen a
+    /// write.
+    #[inline]
+    fn tracks_memfd_private_write(&self) -> bool {
+        self.backing == Backing::PrivateFile
+            && self.region.is_memfd()
+            && !self.region.is_memfd_written()
+    }
+
     fn prefill_prot(&self) -> u32 {
         let prot = mmu_prot(self.prot);
         if self.pages.is_some()
-            || self.backing == Backing::Anonymous && !self.probe_writes.get() && !self.written.get()
+            || (self.backing == Backing::Anonymous
+                && !self.probe_writes.get()
+                && !self.written.get())
+            || self.tracks_memfd_private_write()
         {
             prot & !prot::WRITE
         } else {
@@ -1487,6 +1499,9 @@ impl Vma {
         if write {
             if self.backing != Backing::Shared {
                 self.written.set(true);
+            }
+            if self.backing == Backing::PrivateFile && self.region.is_memfd() {
+                self.region.mark_memfd_written();
             }
             unsafe { populate_write_host(host, len) };
         } else {
@@ -1921,6 +1936,7 @@ impl Mm {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: true,
             gpu: None,
@@ -2632,11 +2648,19 @@ impl Mm {
                     ArenaMirrorOutcome::Unmirrorable
                 };
             }
+        } else if v.backing == Backing::PrivateFile
+            && v.region.is_memfd()
+            && v.pages.is_none()
+            && need & prot::WRITE != 0
+            && self.prepare_memfd_private_write(s, v, page).is_err()
+        {
+            return ArenaMirrorOutcome::Unmirrorable;
         }
         if self.mmu.translate(page, need).is_none() {
             return ArenaMirrorOutcome::Unmirrorable;
         }
         let effective = if (v.backing == Backing::Anonymous && !v.written.get())
+            || v.tracks_memfd_private_write()
             || (v.pages.is_some() && need & prot::WRITE == 0)
         {
             p & !prot::WRITE
@@ -3833,6 +3857,25 @@ impl Mm {
         Ok(())
     }
 
+    /// Before the first store to a Direct-Arena `memfd`-backed `PrivateFile` VMA (or a sibling
+    /// piece whose PTEs are still read-only), record that the backing `HostRegion` now holds
+    /// private writes and enable write permission on existing entries.
+    fn prepare_memfd_private_write(&self, s: u64, v: &Vma, page: u64) -> Result<(), Errno> {
+        if v.backing == Backing::PrivateFile && v.region.is_memfd() {
+            let was_written = v.region.mark_memfd_written();
+            if v.pages.is_none()
+                && v.prot & prot::WRITE != 0
+                && (!was_written
+                    || (self.mmu.next_present(page, page + PAGE_SIZE) == page
+                        && self.mmu.translate(page, prot::WRITE).is_none()))
+            {
+                let p = mmu_prot(v.prot);
+                self.mmu.protect_shared(s, v.len, p).map_err(map_err)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_fault_in(&self, addr: u64, need: u32) -> Result<bool, Errno> {
         self.fault_range(addr, need, PAGE_SIZE)
     }
@@ -3858,6 +3901,9 @@ impl Mm {
             let limit = ((page | (LEAF_SPAN - 1)) + 1).min(end);
             let (len, writable) =
                 t.admit(v, page - s, demand.min(limit - page), limit - page, write)?;
+            if write && v.backing == Backing::PrivateFile && v.region.is_memfd() {
+                v.region.mark_memfd_written();
+            }
             let flags = if writable { p } else { p & !prot::WRITE };
             // Fill skips existing entries, including already-writable private copies.
             if !present || len > PAGE_SIZE {
@@ -3900,6 +3946,25 @@ impl Mm {
                     true
                 } else {
                     // A partial superpage demotion may have failed during the first upgrade.
+                    self.mmu.protect_shared(page, PAGE_SIZE, p).is_ok()
+                };
+                if upgraded && self.direct_arena.is_some() {
+                    let lo = (page & !(LEAF_SPAN - 1)).max(s);
+                    let hi = ((page | (LEAF_SPAN - 1)) + 1).min(end);
+                    self.arena_mirror_present_range(s, v, lo, hi, p);
+                }
+                return Ok(upgraded);
+            }
+        }
+        if v.backing == Backing::PrivateFile && v.region.is_memfd() && need & prot::WRITE != 0 {
+            if present && self.mmu.translate(page, need).is_some() {
+                return Ok(false);
+            }
+            self.prepare_memfd_private_write(s, v, page)?;
+            if present {
+                let upgraded = if self.mmu.translate(page, need).is_some() {
+                    true
+                } else {
                     self.mmu.protect_shared(page, PAGE_SIZE, p).is_ok()
                 };
                 if upgraded && self.direct_arena.is_some() {
@@ -4503,6 +4568,10 @@ impl Mm {
                 // `Backing::PrivateFile` or `Backing::Shared` without `Fill` or `pages`:
                 // contiguous host memory up to `vma_end`.
                 debug_assert!(!write || !v.cow);
+                if write {
+                    self.prepare_memfd_private_write(s, v, cur & !(PAGE_SIZE - 1))
+                        .map_err(|_| Errno::EFAULT)?;
+                }
                 let chunk = (want_end - cur) as usize;
                 // SAFETY: `[cur, want_end)` lies within `v`'s backed contents and permits
                 // `required_prot`.
@@ -4601,6 +4670,11 @@ impl Mm {
                         want_end = bp;
                         stop_after = true;
                     }
+                }
+            } else if write && v.backing == Backing::PrivateFile && v.region.is_memfd() {
+                let page = cur & !(PAGE_SIZE - 1);
+                if self.prepare_memfd_private_write(s, v, page).is_err() {
+                    break;
                 }
             }
 
@@ -4800,6 +4874,7 @@ impl Mm {
                 fill.track(at / PAGE_SIZE, (at + chunk as u64).div_ceil(PAGE_SIZE))?;
             }
             self.prepare_anon_write(s, v)?;
+            self.prepare_memfd_private_write(s, v, cur & !(PAGE_SIZE - 1))?;
             let was_ro = Self::is_ro_source(v);
             v.written.set(true);
             v.relro_hash.set(None);
@@ -4990,6 +5065,7 @@ impl Mm {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: false,
             gpu: Some(mapping),
@@ -5254,7 +5330,7 @@ impl Mm {
             && !cached
             && !region.is_memfd()
             && self.private_file_memfd_eligible(backing, fill.is_some(), tmpfs.is_some(), len)
-            && let Some(m) = Self::make_private_file_memfd(host, len, file_len)
+            && let Some(m) = Self::make_private_file_memfd(host, len, file_len, false)
         {
             drop(region);
             m
@@ -6520,7 +6596,9 @@ impl Mm {
                     loop_err = Some(e);
                     break;
                 }
-                let effective = if v.backing == Backing::Anonymous && !v.written.get() {
+                let effective = if (v.backing == Backing::Anonymous && !v.written.get())
+                    || v.tracks_memfd_private_write()
+                {
                     new & !prot::WRITE
                 } else {
                     new
@@ -6594,6 +6672,7 @@ impl Mm {
                 let (len, eff, eager) = {
                     let v = &self.vmas[&s];
                     let eff = if (v.backing == Backing::Anonymous && !v.written.get())
+                        || v.tracks_memfd_private_write()
                         || v.pages.is_some()
                     {
                         new_p & !prot::WRITE
@@ -7045,6 +7124,8 @@ impl Mm {
             if v.backing == Backing::Anonymous && write {
                 self.cow_settle(cursor, in_eof)?;
                 self.prepare_anon_write(s, v)?;
+            } else if write && v.backing == Backing::PrivateFile && v.region.is_memfd() {
+                self.prepare_memfd_private_write(s, v, cursor)?;
             }
             if v.backing == Backing::Anonymous && !write {
                 self.fill_anon_non_cow(s, v, cursor, in_eof)
@@ -8282,8 +8363,10 @@ impl Mm {
                 Backing::Anonymous => v.has_anon_vma.get() && !v.wipeonfork,
                 Backing::PrivateFile => {
                     v.written.get()
-                        && (v.region.is_memfd()
-                            || *private.entry(Arc::as_ptr(&v.region)).or_insert_with(|| {
+                        && if v.region.is_memfd() {
+                            v.region.is_memfd_written()
+                        } else {
+                            *private.entry(Arc::as_ptr(&v.region)).or_insert_with(|| {
                                 let r = &v.region;
                                 if r.len <= FORK_FILE_VIEW_MAX as usize
                                     && v.pages.is_none()
@@ -8297,7 +8380,8 @@ impl Mm {
                                     appine_hal::has_private_pages(r.base.as_ptr(), r.len)
                                         .unwrap_or(true)
                                 }
-                            }))
+                            })
+                        }
                 }
             };
             let id = match prev {
@@ -9591,7 +9675,8 @@ impl Mm {
         if v.fill.is_some() {
             return Self::fill_copy(v);
         }
-        if v.snapshot || v.region.is_memfd() {
+        if v.snapshot || (v.region.is_memfd() && (v.region.is_memfd_written() || v.file.is_none()))
+        {
             let (region, host) =
                 Self::new_anonymous(v.len, v.prot & prot::WRITE != 0 && !v.noreserve)?;
             // SAFETY: the source mapping covers file_len bytes and the new mapping covers v.len.
@@ -9622,6 +9707,7 @@ impl Mm {
         // SAFETY: map_file rounded the requested offset down to a host page.
         let host = unsafe { region.base.add(delta) };
         if sampled.is_some_and(|bits| !bits.contains(&true))
+            || (v.region.is_memfd() && !v.region.is_memfd_written())
             || v.pages
                 .as_ref()
                 .is_some_and(|pages| pages.copied.borrow().is_empty())
@@ -9691,20 +9777,44 @@ impl Mm {
         self.private_file_memfd_eligible(v.backing, v.fill.is_some(), v.tmpfs().is_some(), v.len)
     }
 
+    fn vma_has_private_writes(v: &Vma) -> bool {
+        if !v.written.get() {
+            return false;
+        }
+        if v.region.is_memfd() {
+            return v.region.is_memfd_written();
+        }
+        if let Some(pages) = &v.pages {
+            return !pages.copied.borrow().is_empty();
+        }
+        appine_hal::has_private_pages(v.region.base.as_ptr(), v.region.len).unwrap_or(true)
+    }
+
     /// Gives a private file mapping that shares host memory with other address spaces a copy of
     /// its own.
     fn unshare(&mut self, start: u64) -> Result<(), Errno> {
         let v = &self.vmas[&start];
         let (region, host) = if self.vma_private_file_memfd_eligible(v)
-            && let Some(m) = Self::make_private_file_memfd(v.host, v.len, v.contents_len())
-        {
+            && let Some(m) = Self::make_private_file_memfd(
+                v.host,
+                v.len,
+                v.contents_len(),
+                Self::vma_has_private_writes(v),
+            ) {
             m
         } else {
             Self::copy_private_file(v, None, None)?
         };
         // Remove entries for the shared piece before filling from the private copy. A partial
         // eager fill is usable once the VMA owns the copy. Missing entries fault in normally.
-        let (eager, p, len) = (v.eager_len(), v.prefill_prot(), v.len);
+        let (eager, len) = (v.eager_len(), v.len);
+        let p =
+            if v.backing == Backing::PrivateFile && region.is_memfd() && !region.is_memfd_written()
+            {
+                v.prefill_prot() & !prot::WRITE
+            } else {
+                v.prefill_prot()
+            };
         self.arena_unmirror(start, len);
         self.mmu.unmap(start, len).map_err(map_err)?;
         Self::prefill_pages(&mut self.mmu, start, host, eager, p, true);
@@ -9792,6 +9902,7 @@ impl Mm {
         src: NonNull<u8>,
         len: u64,
         copy_len: u64,
+        initial_written: bool,
     ) -> Option<(Arc<HostRegion>, NonNull<u8>)> {
         let host_len = usize::try_from(len).ok()?;
         let (fd, base) = direct_arena::alloc_memfd_region(host_len).ok()?;
@@ -9800,7 +9911,11 @@ impl Mm {
             // SAFETY: src covers [0, n) of the file mapping and base covers host_len >= n bytes.
             unsafe { copy_nonzero_pages(src.as_ptr(), base.as_ptr(), n, None) };
         }
-        Some((HostRegion::memfd(base, host_len, fd, true), base))
+        let region = HostRegion::memfd(base, host_len, fd, true);
+        if initial_written {
+            region.mark_memfd_written();
+        }
+        Some((region, base))
     }
 
     /// New anonymous host memory. Host memory is always readable and writable (the page table
@@ -12638,6 +12753,11 @@ struct HostRegion {
     /// Number of in-flight unlocked regular-file reads currently writing into this region via
     /// [`PinnedIo`]. While non-zero, [`Mm::fork`] copies instead of lending or sharing this region.
     io_write_pins: AtomicU32,
+    /// Whether a Direct-Arena `memfd`-backed `PrivateFile` region has observed an actual write
+    /// (guest store, kernel write, write-populate, or copied private pages across `unshare`).
+    /// Starts `false` on fresh `Mm::map` so `Mm::fork` distinguishes CoW-modified private file
+    /// mappings from untouched writable ones, matching Linux's `anon_vma_fork`.
+    memfd_written: AtomicBool,
     /// No host memory ([`HostRegion::reserved`]).
     reserved: bool,
     /// Host memory the kernel layer does not own and only reads: the host's vvar page
@@ -12657,6 +12777,16 @@ impl HostRegion {
     #[inline]
     fn is_memfd(&self) -> bool {
         self.arena_backing.as_ref().is_some_and(|b| b.is_memfd)
+    }
+
+    #[inline]
+    fn is_memfd_written(&self) -> bool {
+        self.memfd_written.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_memfd_written(&self) -> bool {
+        self.memfd_written.swap(true, Ordering::AcqRel)
     }
 
     fn memfd_backing_at(&self, host: NonNull<u8>) -> Option<(std::os::fd::RawFd, u64)> {
@@ -12691,6 +12821,7 @@ impl HostRegion {
             used_start: AtomicUsize::new(used_start),
             used_end: AtomicUsize::new(used_end),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: false,
             gpu: None,
@@ -12708,6 +12839,7 @@ impl HostRegion {
             used_start: AtomicUsize::new(used_start),
             used_end: AtomicUsize::new(used_end),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: false,
             gpu: None,
@@ -12729,6 +12861,7 @@ impl HostRegion {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: false,
             gpu: None,
@@ -12752,6 +12885,7 @@ impl HostRegion {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: true,
             foreign: false,
             gpu: None,
@@ -13705,6 +13839,19 @@ impl Mm {
             .range(..=addr)
             .next_back()
             .is_some_and(|(&s, v)| addr < s + v.len && v.region.is_memfd())
+    }
+
+    pub(crate) fn enable_file_pages_for_test(&mut self, addr: u64) {
+        let (&s, v) = self
+            .vmas
+            .range_mut(..=addr)
+            .next_back()
+            .filter(|(s, v)| addr < **s + v.len)
+            .expect("VMA at addr");
+        v.pages = Some(FilePages::new(None, BTreeSet::new()));
+        let ro = mmu_prot(v.prot) & !prot::WRITE;
+        let len = v.len;
+        let _ = self.mmu.protect(s, len, ro);
     }
 
     pub(crate) fn mmap_top_for_test(&self) -> u64 {

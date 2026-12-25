@@ -1358,4 +1358,317 @@ mod tests {
         }
         drop(blocker);
     }
+
+    #[test]
+    fn private_file_memfd_fork_vma_merge_tracks_actual_writes() {
+        use std::io::Write;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !host_page_eligible() {
+            return;
+        }
+        let rw = prot::READ | prot::WRITE;
+
+        // Helper: collect `/proc/self/maps` regions overlapping `[addr, addr + len)`.
+        let regions_in = |mm: &Mm, addr: u64, len: u64| -> Vec<(u64, u64)> {
+            mm.regions()
+                .into_iter()
+                .filter(|r| r.end > addr && r.start < addr + len)
+                .map(|r| (r.start, r.end))
+                .collect()
+        };
+
+        // 1. Untouched writable PrivateFile (memfd): split via mprotect(PROT_READ), fork, then
+        //    restore RW in child and parent -> both MUST merge back into one 2-page VMA
+        //    (reproduces starnix MMapProcTest.PrivateFileMappingCowModifiedIndependentAcrossFork).
+        let mut f1 = appine_hal::memfd(c"direct-arena-pf-untouched").unwrap();
+        f1.write_all(&vec![0u8; 2 * PAGE_SIZE as usize]).unwrap();
+        let mut owners = ArenaOwners::default();
+        let (parent_rc, base) = new_arena_mm(&mut owners);
+        let (addr1, child1_rc) = {
+            let mut parent = parent_rc.borrow_mut();
+            let addr = parent
+                .mmap(
+                    0,
+                    2 * PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE,
+                    Some((f1.as_raw_fd(), 0, true)),
+                )
+                .unwrap();
+            assert!(parent.vma_is_memfd_for_test(addr));
+            // Before any write, both soft-MMU and Direct Arena stay read-only.
+            assert!(parent.translate(addr, prot::READ).is_some());
+            assert_eq!(
+                parent.ensure_arena_mirrored(addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            parent
+                .mprotect(addr + PAGE_SIZE, PAGE_SIZE, prot::READ)
+                .unwrap();
+            let child = parent.fork().unwrap();
+            (addr, child)
+        };
+        {
+            let mut child = child1_rc.borrow_mut();
+            child.mprotect(addr1 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            assert_eq!(
+                regions_in(&child, addr1, 2 * PAGE_SIZE),
+                vec![(addr1, addr1 + 2 * PAGE_SIZE)],
+                "untouched memfd PrivateFile must merge in child after mprotect(RW)"
+            );
+            // Writing in child after fork must stay independent from parent.
+            child.write(UserSlice::new(addr1, 1), &[0x55]).unwrap();
+        }
+        {
+            let mut parent = parent_rc.borrow_mut();
+            parent.mprotect(addr1 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            assert_eq!(
+                regions_in(&parent, addr1, 2 * PAGE_SIZE),
+                vec![(addr1, addr1 + 2 * PAGE_SIZE)],
+                "untouched memfd PrivateFile must merge in parent after mprotect(RW)"
+            );
+            let mut b = [0u8; 1];
+            parent.read(UserSlice::new(addr1, 1), &mut b).unwrap();
+            assert_eq!(b[0], 0, "child write must not leak into parent");
+
+            // 2. Sibling-piece write upgrade: split an untouched 2-page memfd PrivateFile, write
+            //    to piece 1 (marking the shared HostRegion written), then write-fault on piece 0
+            //    and confirm piece 0 upgrades cleanly in both soft-MMU and Direct Arena.
+            parent
+                .mprotect(addr1 + PAGE_SIZE, PAGE_SIZE, prot::READ)
+                .unwrap();
+            parent.mprotect(addr1 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            assert!(parent.try_fault_in(addr1 + PAGE_SIZE, prot::WRITE).unwrap());
+            assert_eq!(
+                parent.ensure_arena_mirrored(addr1 + PAGE_SIZE, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            unsafe {
+                ((base + addr1 + PAGE_SIZE) as *mut u8).write_volatile(0xaa);
+            }
+            assert!(parent.try_fault_in(addr1, prot::WRITE).unwrap());
+            assert_eq!(
+                parent.ensure_arena_mirrored(addr1, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            unsafe {
+                ((base + addr1) as *mut u8).write_volatile(0xbb);
+            }
+            parent.read(UserSlice::new(addr1, 1), &mut b).unwrap();
+            assert_eq!(b[0], 0xbb);
+            parent
+                .read(UserSlice::new(addr1 + PAGE_SIZE, 1), &mut b)
+                .unwrap();
+            assert_eq!(b[0], 0xaa);
+        }
+
+        // 3. CoW-modified 3-page PrivateFile (written before mprotect + fork): child MUST keep
+        //    3 separate VMAs after restoring RW, while parent merges back into 1 VMA
+        //    (matches starnix MMapProcTest.PrivateFileMappingCowModifiedPreservedAcrossFork).
+        let mut f2 = appine_hal::memfd(c"direct-arena-pf-modified").unwrap();
+        f2.write_all(&vec![0x11u8; 3 * PAGE_SIZE as usize]).unwrap();
+        let (addr2, child2_rc) = {
+            let mut parent = parent_rc.borrow_mut();
+            let addr = parent
+                .mmap(
+                    0,
+                    3 * PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE,
+                    Some((f2.as_raw_fd(), 0, true)),
+                )
+                .unwrap();
+            assert!(parent.vma_is_memfd_for_test(addr));
+            assert!(parent.try_fault_in(addr, prot::WRITE).unwrap());
+            assert_eq!(
+                parent.ensure_arena_mirrored(addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            unsafe {
+                ((base + addr) as *mut u8).write_volatile(0x22);
+            }
+            parent
+                .mprotect(addr + PAGE_SIZE, PAGE_SIZE, prot::READ)
+                .unwrap();
+            let child = parent.fork().unwrap();
+            (addr, child)
+        };
+        {
+            let mut child = child2_rc.borrow_mut();
+            child.mprotect(addr2 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            assert_eq!(
+                regions_in(&child, addr2, 3 * PAGE_SIZE),
+                vec![
+                    (addr2, addr2 + PAGE_SIZE),
+                    (addr2 + PAGE_SIZE, addr2 + 2 * PAGE_SIZE),
+                    (addr2 + 2 * PAGE_SIZE, addr2 + 3 * PAGE_SIZE),
+                ],
+                "CoW-modified memfd PrivateFile must retain distinct child anon_vmas across fork"
+            );
+            let mut b = [0u8; 1];
+            child.read(UserSlice::new(addr2, 1), &mut b).unwrap();
+            assert_eq!(
+                b[0], 0x22,
+                "child must observe parent's pre-fork private write"
+            );
+        }
+        {
+            let mut parent = parent_rc.borrow_mut();
+            parent.mprotect(addr2 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            assert_eq!(
+                regions_in(&parent, addr2, 3 * PAGE_SIZE),
+                vec![(addr2, addr2 + 3 * PAGE_SIZE)],
+                "parent must still merge back its own split pieces"
+            );
+        }
+
+        // 4. RO -> RW unshare into memfd on an untouched PrivateFile must still stay unwritten
+        //    until an actual write occurs.
+        let mut f3 = appine_hal::memfd(c"direct-arena-pf-unshare").unwrap();
+        f3.write_all(&vec![0x33u8; 2 * PAGE_SIZE as usize]).unwrap();
+        let (addr3, child3_rc) = {
+            let mut parent = parent_rc.borrow_mut();
+            let addr = parent
+                .mmap(
+                    0,
+                    2 * PAGE_SIZE,
+                    prot::READ,
+                    flags::MAP_PRIVATE,
+                    Some((f3.as_raw_fd(), 0, true)),
+                )
+                .unwrap();
+            parent.mprotect(addr, PAGE_SIZE, rw).unwrap();
+            assert!(parent.vma_is_memfd_for_test(addr));
+            let child = parent.fork().unwrap();
+            (addr, child)
+        };
+        {
+            let mut child = child3_rc.borrow_mut();
+            child.mprotect(addr3 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            assert_eq!(
+                regions_in(&child, addr3, 2 * PAGE_SIZE),
+                vec![(addr3, addr3 + 2 * PAGE_SIZE)],
+                "untouched RO->RW unshared memfd PrivateFile must merge in child"
+            );
+        }
+
+        owners.remove(parent_rc.borrow().id);
+    }
+
+    #[test]
+    fn private_file_memfd_with_file_pages_tracks_writes_across_fork() {
+        use std::io::Write;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !host_page_eligible() {
+            return;
+        }
+        let rw = prot::READ | prot::WRITE;
+        let regions_in = |mm: &Mm, addr: u64, len: u64| -> Vec<(u64, u64)> {
+            mm.regions()
+                .into_iter()
+                .filter(|r| r.end > addr && r.start < addr + len)
+                .map(|r| (r.start, r.end))
+                .collect()
+        };
+
+        let mut owners = ArenaOwners::default();
+        let (parent_rc, base) = new_arena_mm(&mut owners);
+
+        // 1. Write via `Mm::write` (`for_each_page` -> `v.pages` -> `fault_range`) on a
+        //    software-tracked `memfd` PrivateFile (simulating `!pagemap_readable()` Android).
+        let mut f1 = appine_hal::memfd(c"direct-arena-pf-pages-write").unwrap();
+        f1.write_all(&vec![0x11u8; 3 * PAGE_SIZE as usize]).unwrap();
+        let (addr1, child1_rc) = {
+            let mut parent = parent_rc.borrow_mut();
+            let addr = parent
+                .mmap(
+                    0,
+                    3 * PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE,
+                    Some((f1.as_raw_fd(), 0, true)),
+                )
+                .unwrap();
+            assert!(parent.vma_is_memfd_for_test(addr));
+            parent.enable_file_pages_for_test(addr);
+            parent.write(UserSlice::new(addr, 1), &[0x77]).unwrap();
+            parent
+                .mprotect(addr + PAGE_SIZE, PAGE_SIZE, prot::READ)
+                .unwrap();
+            let child = parent.fork().unwrap();
+            (addr, child)
+        };
+        {
+            let mut child = child1_rc.borrow_mut();
+            child.mprotect(addr1 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            let mut b = [0u8; 1];
+            child.read(UserSlice::new(addr1, 1), &mut b).unwrap();
+            assert_eq!(
+                b[0], 0x77,
+                "child must preserve Mm::write bytes on FilePages memfd PrivateFile"
+            );
+            assert_eq!(
+                regions_in(&child, addr1, 3 * PAGE_SIZE),
+                vec![
+                    (addr1, addr1 + PAGE_SIZE),
+                    (addr1 + PAGE_SIZE, addr1 + 2 * PAGE_SIZE),
+                    (addr1 + 2 * PAGE_SIZE, addr1 + 3 * PAGE_SIZE),
+                ],
+                "Mm::write on FilePages memfd PrivateFile must produce distinct child VMAs"
+            );
+        }
+
+        // 2. Write via `try_fault_in(prot::WRITE)` (Tier 0 / unattached-arena / futex path) +
+        //    store on a software-tracked `memfd` PrivateFile.
+        let mut f2 = appine_hal::memfd(c"direct-arena-pf-pages-fault").unwrap();
+        f2.write_all(&vec![0x22u8; 3 * PAGE_SIZE as usize]).unwrap();
+        let (addr2, child2_rc) = {
+            let mut parent = parent_rc.borrow_mut();
+            let addr = parent
+                .mmap(
+                    0,
+                    3 * PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE,
+                    Some((f2.as_raw_fd(), 0, true)),
+                )
+                .unwrap();
+            assert!(parent.vma_is_memfd_for_test(addr));
+            parent.enable_file_pages_for_test(addr);
+            assert!(parent.try_fault_in(addr, prot::WRITE).unwrap());
+            assert_eq!(
+                parent.ensure_arena_mirrored(addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            unsafe {
+                ((base + addr) as *mut u8).write_volatile(0x88);
+            }
+            parent
+                .mprotect(addr + PAGE_SIZE, PAGE_SIZE, prot::READ)
+                .unwrap();
+            let child = parent.fork().unwrap();
+            (addr, child)
+        };
+        {
+            let mut child = child2_rc.borrow_mut();
+            child.mprotect(addr2 + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            let mut b = [0u8; 1];
+            child.read(UserSlice::new(addr2, 1), &mut b).unwrap();
+            assert_eq!(
+                b[0], 0x88,
+                "child must preserve try_fault_in write bytes on FilePages memfd PrivateFile"
+            );
+            assert_eq!(
+                regions_in(&child, addr2, 3 * PAGE_SIZE),
+                vec![
+                    (addr2, addr2 + PAGE_SIZE),
+                    (addr2 + PAGE_SIZE, addr2 + 2 * PAGE_SIZE),
+                    (addr2 + 2 * PAGE_SIZE, addr2 + 3 * PAGE_SIZE),
+                ],
+                "try_fault_in write on FilePages memfd PrivateFile must produce distinct child VMAs"
+            );
+        }
+
+        owners.remove(parent_rc.borrow().id);
+    }
 }
