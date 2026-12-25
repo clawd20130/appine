@@ -46,18 +46,25 @@ pub(crate) const WRITABLE_FILE_MEMFD_MAX: u64 = 64 << 20;
 /// (`4 * 32 GiB = 128 GiB` out of `512 GiB`).
 pub(crate) const MAX_SLOTS: usize = 4;
 
-/// Candidate `H_BASE` addresses: every entry has bits `[34:0] == 0`, is disjoint from all earlier
-/// primary slots by at least `32 GiB + 128 KiB`, and is a contiguous bit run encodable as a
-/// single-cycle ARM64 64-bit `ORR Xd, Xn, #imm` logical immediate.
+/// Candidate `H_BASE` addresses: every entry has bits `[34:0] == 0`, fits inside Android's
+/// 39-bit (`512 GiB`) host VA space with `±GUARD_BYTES`, and is a contiguous bit run encodable as
+/// a single-cycle ARM64 64-bit `ORR Xd, Xn, #imm` logical immediate.
+///
+/// The first six entries are pairwise separated by at least `64 GiB` (`>= ARENA_SIZE + 2 *
+/// GUARD_BYTES`) so their `64 KiB` guard bands never overlap. The trailing entries (`0x38`,
+/// `0x18`) are adjacent to earlier entries and only succeed via `MAP_FIXED_NOREPLACE` when both
+/// neighbouring candidates collided with host mappings (e.g. ART/Bionic or ASLR).
 const CANDIDATE_BASES: &[u64] = &[
-    0x40_0000_0000, // 256 GiB..288 GiB (1 << 38: 1-bit run)
-    0x60_0000_0000, // 384 GiB..416 GiB (3 << 37: 2-bit run)
-    0x30_0000_0000, // 192 GiB..224 GiB (3 << 36: 2-bit run)
-    0x20_0000_0000, // 128 GiB..160 GiB (1 << 37: 1-bit run)
-    // Fallbacks if an earlier address collides with ART/Bionic or ASLR on a given host:
-    0x38_0000_0000, // 224 GiB..256 GiB (7 << 35: 3-bit run)
-    0x18_0000_0000, //  96 GiB..128 GiB (3 << 35: 2-bit run)
-    0x10_0000_0000, //  64 GiB.. 96 GiB (1 << 36: 1-bit run)
+    0x40_0000_0000, // 256..288 GiB (1 << 38: 1-bit run)
+    0x60_0000_0000, // 384..416 GiB (3 << 37: 2-bit run)
+    0x30_0000_0000, // 192..224 GiB (3 << 36: 2-bit run)
+    0x20_0000_0000, // 128..160 GiB (1 << 37: 1-bit run)
+    // Guard-band-disjoint fallbacks if an earlier primary collides with host mappings:
+    0x10_0000_0000, //  64.. 96 GiB (1 << 36: 1-bit run; disjoint from all primaries)
+    0x70_0000_0000, // 448..480 GiB (7 << 36: 3-bit run; disjoint from all primaries)
+    // Adjacent fallbacks (usable only when both neighbours failed `MAP_FIXED_NOREPLACE`):
+    0x38_0000_0000, // 224..256 GiB (7 << 35: 3-bit run; between 0x30 and 0x40)
+    0x18_0000_0000, //  96..128 GiB (3 << 35: 2-bit run; between 0x10 and 0x20)
 ];
 
 /// Backing file descriptor + base offset carried by a mirrorable `HostRegion`.
@@ -67,7 +74,9 @@ pub(crate) struct ArenaBacking {
     /// `true` for `memfd` and `MAP_SHARED` files; `false` for read-only `MAP_PRIVATE` files.
     pub(crate) shared: bool,
     /// `true` iff `fd` is an anonymous `memfd` owned by Appine (requires `MADV_REMOVE` /
-    /// `FALLOC_FL_PUNCH_HOLE` instead of `MADV_DONTNEED`, and `mincore` for touched-page checks).
+    /// `FALLOC_FL_PUNCH_HOLE` instead of `MADV_DONTNEED`, `SEEK_DATA`/`SEEK_HOLE` via
+    /// `memfd_touched_pages` for fork/CoW touched-page checks, and `mincore` via
+    /// `memfd_resident_pages` for RSS accounting).
     pub(crate) is_memfd: bool,
 }
 
@@ -275,8 +284,7 @@ impl ArenaLease {
         }
         let hp = Self::host_prot(guest_prot);
         if hp == 0 {
-            self.unmirror(gva, len);
-            return true;
+            return self.unmirror(gva, len);
         }
         let target = (self.base + gva) as *mut libc::c_void;
         let flags = if shared {
@@ -304,22 +312,23 @@ impl ArenaLease {
     /// Changes host protection on **already-mirrored** sub-intervals of `[gva, gva + len)`.
     /// Unmirrored (`PROT_NONE`) sub-intervals are left untouched so anonymous guard pages are
     /// never accidentally exposed without backing!
-    pub(crate) fn protect(&self, gva: u64, len: u64, guest_prot: u32) {
+    ///
+    /// Returns `true` if every required host protection update succeeded, or `false` if any
+    /// `mprotect`/`unmirror` syscall failed (caller must demote the arena on `false`).
+    pub(crate) fn protect(&self, gva: u64, len: u64, guest_prot: u32) -> bool {
         if len == 0 {
-            return;
+            return true;
         }
-        let Some(end) = gva.checked_add(len).map(|e| e.min(ARENA_SIZE)) else {
-            return;
-        };
+        let end = gva.saturating_add(len).min(ARENA_SIZE);
         if gva >= end {
-            return;
+            return true;
         }
         let hp = Self::host_prot(guest_prot);
         if hp == 0 {
-            self.unmirror(gva, end - gva);
-            return;
+            return self.unmirror(gva, end - gva);
         }
         let mut updated = Vec::new();
+        let mut ok = true;
         {
             let map = self.mirrored.borrow();
             let first = map.range(..=gva).next_back().map_or(gva, |(&s, _)| s);
@@ -336,6 +345,8 @@ impl ArenaLease {
                     };
                     if rc == 0 {
                         updated.push((lo, hi));
+                    } else {
+                        ok = false;
                     }
                 }
             }
@@ -343,19 +354,22 @@ impl ArenaLease {
         for (lo, hi) in updated {
             self.note_mirrored(lo, hi, hp);
         }
+        ok
     }
 
     /// Unmaps mirrored sub-intervals of `[gva, gva + len)` back to `PROT_NONE`, preserving the
     /// underlying `32 GiB` arena reservation.
-    pub(crate) fn unmirror(&self, gva: u64, len: u64) {
+    ///
+    /// Returns `true` if every overlapping interval was reset to `PROT_NONE`. Any interval whose
+    /// `mmap(MAP_FIXED)` fails is kept in `self.mirrored` and `false` is returned so the caller
+    /// can demote the arena.
+    pub(crate) fn unmirror(&self, gva: u64, len: u64) -> bool {
         if len == 0 {
-            return;
+            return true;
         }
-        let Some(end) = gva.checked_add(len).map(|e| e.min(ARENA_SIZE)) else {
-            return;
-        };
+        let end = gva.saturating_add(len).min(ARENA_SIZE);
         if gva >= end {
-            return;
+            return true;
         }
         let mut map = self.mirrored.borrow_mut();
         let first = map.range(..=gva).next_back().map_or(gva, |(&s, _)| s);
@@ -364,12 +378,12 @@ impl ArenaLease {
             .filter(|&(&s, &(e, _))| e > gva && s < end)
             .map(|(&s, &(e, hp))| (s, e, hp))
             .collect();
+        let mut ok = true;
         for (s, e, hp) in overlaps {
-            map.remove(&s);
             let lo = gva.max(s);
             let hi = end.min(e);
             if lo < hi {
-                unsafe {
+                let ptr = unsafe {
                     libc::mmap(
                         (self.base + lo) as *mut libc::c_void,
                         (hi - lo) as usize,
@@ -380,9 +394,14 @@ impl ArenaLease {
                             | libc::MAP_FIXED,
                         -1,
                         0,
-                    );
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    ok = false;
+                    continue;
                 }
             }
+            map.remove(&s);
             if s < lo {
                 map.insert(s, (lo, hp));
             }
@@ -390,28 +409,30 @@ impl ArenaLease {
                 map.insert(hi, (e, hp));
             }
         }
+        ok
     }
 
-    /// Resets every mirrored range in this slot back to `PROT_NONE`.
-    pub(crate) fn unmirror_all(&self) {
-        let mut map = self.mirrored.borrow_mut();
-        for (s, (e, _)) in std::mem::take(&mut *map) {
-            if s < e {
-                unsafe {
-                    libc::mmap(
-                        (self.base + s) as *mut libc::c_void,
-                        (e - s) as usize,
-                        libc::PROT_NONE,
-                        libc::MAP_PRIVATE
-                            | libc::MAP_ANONYMOUS
-                            | libc::MAP_NORESERVE
-                            | libc::MAP_FIXED,
-                        -1,
-                        0,
-                    );
-                }
-            }
+    /// Resets the entire `32 GiB` arena window back to a single `PROT_NONE` mapping, collapsing
+    /// host VMA count to 1 and unconditionally wiping any stale mirror.
+    ///
+    /// Returns `true` on success; on `MAP_FAILED`, leaves `self.mirrored` intact and returns
+    /// `false` so `Drop` leaks the poisoned slot rather than recycling it to another process.
+    pub(crate) fn unmirror_all(&self) -> bool {
+        let ptr = unsafe {
+            libc::mmap(
+                self.base as *mut libc::c_void,
+                ARENA_SIZE as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return false;
         }
+        self.mirrored.borrow_mut().clear();
+        true
     }
 
     /// Whether `[gva, gva + len)` is completely covered by currently mirrored ranges.
@@ -454,7 +475,7 @@ impl ArenaLease {
 
     fn note_mirrored(&self, mut lo: u64, mut hi: u64, hp: libc::c_int) {
         let mut map = self.mirrored.borrow_mut();
-        let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+        let first = map.range(..lo).next_back().map_or(lo, |(&s, _)| s);
         let overlaps: Vec<(u64, u64, libc::c_int)> = map
             .range(first..=hi)
             .filter(|&(&s, &(e, _))| e >= lo && s <= hi)
@@ -486,9 +507,15 @@ impl ArenaLease {
 
 impl Drop for ArenaLease {
     fn drop(&mut self) {
-        self.unmirror_all();
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.release(self.slot_idx);
+        if self.unmirror_all() {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.release(self.slot_idx);
+        } else {
+            crate::debug::log(format_args!(
+                "direct_arena: unmirror_all failed for slot {} ({:#x}); leaking poisoned slot",
+                self.slot_idx, self.base
+            ));
+        }
     }
 }
 
@@ -534,7 +561,6 @@ impl ArenaOwners {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn remove(&mut self, mm_id: u64) {
         self.owners
             .retain(|e| e.mm_id != mm_id && e.mm.strong_count() > 0);
@@ -543,30 +569,38 @@ impl ArenaOwners {
     /// Acquires a free arena slot, or evicts the least-recently-used sleeping (`!any_user_in_guest`)
     /// owner whose `mm_id != requester_id` and acquires its freshly released slot.
     pub(crate) fn acquire_or_evict(&mut self, requester_id: u64) -> Option<ArenaLease> {
-        self.owners.retain(|e| e.mm.strong_count() > 0);
-        if let Some(lease) = ArenaLease::try_acquire() {
-            return Some(lease);
+        // Prune dropped Mms and entries that already self-demoted (no longer hold a slot).
+        self.owners.retain(|e| {
+            let Some(rc) = e.mm.upgrade() else {
+                return false;
+            };
+            rc.try_borrow()
+                .map_or(true, |mm| mm.direct_arena_base() != 0)
+        });
+        loop {
+            if let Some(lease) = ArenaLease::try_acquire() {
+                return Some(lease);
+            }
+            // Pick oldest sleeping owner (0 threads currently in guest mode) still holding a slot.
+            let victim_pos = self
+                .owners
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.mm_id != requester_id)
+                .filter_map(|(i, e)| {
+                    let rc = e.mm.upgrade()?;
+                    let mm = rc.try_borrow().ok()?;
+                    (mm.direct_arena_base() != 0 && !mm.any_user_in_guest()).then_some((i, e.seq))
+                })
+                .min_by_key(|&(_, seq)| seq)
+                .map(|(i, _)| i)?;
+            let victim = self.owners.remove(victim_pos);
+            if let Some(rc) = victim.mm.upgrade()
+                && let Ok(mut mm) = rc.try_borrow_mut()
+            {
+                mm.demote_direct_arena();
+            }
         }
-        // Pick oldest sleeping owner (0 threads currently in guest mode).
-        let victim_pos = self
-            .owners
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.mm_id != requester_id)
-            .filter_map(|(i, e)| {
-                let rc = e.mm.upgrade()?;
-                let mm = rc.try_borrow().ok()?;
-                (!mm.any_user_in_guest()).then_some((i, e.seq))
-            })
-            .min_by_key(|&(_, seq)| seq)
-            .map(|(i, _)| i)?;
-        let victim = self.owners.remove(victim_pos);
-        if let Some(rc) = victim.mm.upgrade()
-            && let Ok(mut mm) = rc.try_borrow_mut()
-        {
-            mm.demote_direct_arena();
-        }
-        ArenaLease::try_acquire()
     }
 }
 
@@ -1069,5 +1103,308 @@ mod tests {
         );
 
         owners.remove(parent_rc.borrow().id);
+    }
+
+    #[test]
+    fn private_file_memfd_discard_release_and_refresh_extent() {
+        use std::io::Write;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if appine_hal::page_size() != PAGE_SIZE as usize {
+            return;
+        }
+        let mut file = appine_hal::memfd(c"direct-arena-pf").unwrap();
+        let orig = vec![0x42u8; PAGE_SIZE as usize];
+        file.write_all(&orig).unwrap();
+        let raw = file.as_raw_fd();
+
+        let mut owners = ArenaOwners::default();
+        let mm_rc = Mm::new().into_shared();
+        {
+            let mut mm = mm_rc.borrow_mut();
+            mm.enable_direct_arena_layout();
+            let lease = owners.acquire_or_evict(mm.id).expect("arena slot");
+            let base = lease.base();
+            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
+            mm.attach_direct_arena_for_test(lease);
+
+            // Map 2 pages RW PrivateFile over a 1-page file -> converted to memfd.
+            let rw = prot::READ | prot::WRITE;
+            let addr = mm
+                .mmap(
+                    0,
+                    2 * PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE,
+                    Some((raw, 0, true)),
+                )
+                .unwrap();
+            assert!(
+                mm.vma_is_memfd_for_test(addr),
+                "writable PrivateFile should use memfd backing in Direct Arena"
+            );
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            // Dirty page 0 through the Direct Arena mirror.
+            unsafe {
+                ((base + addr) as *mut u8).write_volatile(0x99);
+            }
+            let mut b = [0u8; 1];
+            mm.read(UserSlice::new(addr, 1), &mut b).unwrap();
+            assert_eq!(b[0], 0x99);
+
+            // 1. MADV_DONTNEED (`discard_range`) must return a Reread for memfd PrivateFile
+            //    instead of running a no-op `discard_file_host`.
+            let (rereads, res) = mm.discard_range(addr, PAGE_SIZE, false);
+            res.unwrap();
+            assert_eq!(rereads.len(), 1);
+            assert_eq!(rereads[0].addr, addr);
+            assert_eq!(rereads[0].len, PAGE_SIZE);
+            mm.fill_private(addr, &orig);
+            let restored = unsafe { ((base + addr) as *const u8).read_volatile() };
+            assert_eq!(restored, 0x42, "fill_private must restore arena mirror too");
+
+            // 2. Grow the underlying file to 2 pages -> `fault_past_eof` / `refresh_file_extent`
+            //    must split and map the newly grown tail instead of exposing memfd zeros.
+            let page1_data = vec![0x7au8; PAGE_SIZE as usize];
+            file.write_all(&page1_data).unwrap();
+            assert_eq!(mm.fault_past_eof(addr + PAGE_SIZE, prot::READ), Some(false));
+            mm.read(UserSlice::new(addr + PAGE_SIZE, 1), &mut b)
+                .unwrap();
+            assert_eq!(b[0], 0x7a, "grown file tail must reflect real file bytes");
+
+            // 3. `Mm::release` (process_mrelease) must punch-hole / zero memfd-backed PrivateFile
+            //    pages rather than calling no-op `discard_whole_host_pages`.
+            mm.release();
+            let after_release = unsafe { ((base + addr) as *const u8).read_volatile() };
+            assert_eq!(
+                after_release, 0,
+                "Mm::release must discard memfd-backed PrivateFile"
+            );
+        }
+        owners.remove(mm_rc.borrow().id);
+    }
+
+    #[test]
+    fn write_force_unmirrors_read_only_non_memfd_private_file() {
+        use std::io::Write;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if appine_hal::page_size() != PAGE_SIZE as usize {
+            return;
+        }
+        let mut file = appine_hal::memfd(c"direct-arena-ro-pf").unwrap();
+        let orig = vec![0x11u8; PAGE_SIZE as usize];
+        file.write_all(&orig).unwrap();
+        let raw = file.as_raw_fd();
+
+        let mut owners = ArenaOwners::default();
+        let mm_rc = Mm::new().into_shared();
+        {
+            let mut mm = mm_rc.borrow_mut();
+            mm.enable_direct_arena_layout();
+            let lease = owners.acquire_or_evict(mm.id).expect("arena slot");
+            let base = lease.base();
+            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
+            mm.attach_direct_arena_for_test(lease);
+
+            let addr = mm
+                .mmap(
+                    0,
+                    PAGE_SIZE,
+                    prot::READ,
+                    flags::MAP_PRIVATE,
+                    Some((raw, 0, false)),
+                )
+                .unwrap();
+            assert!(!mm.vma_is_memfd_for_test(addr));
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(mm.arena_is_mirrored_for_test(addr, PAGE_SIZE));
+            let before = unsafe { ((base + addr) as *const u8).read_volatile() };
+            assert_eq!(before, 0x11);
+
+            // SAFETY: `mm` outlives `cpu` in this scope.
+            let cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            let sync = Arc::new(crate::task::TaskSync {
+                in_guest: AtomicBool::new(false),
+                kicker: cpu.kicker(),
+                entry: crate::task::KernelEntry::default(),
+            });
+            mm.write_force(addr, &[0x55, 0x66, 0x77, 0x88], &sync)
+                .unwrap();
+            assert!(
+                !mm.arena_is_mirrored_for_test(addr, PAGE_SIZE),
+                "write_force on non-memfd RO PrivateFile must unmirror stale MAP_PRIVATE view"
+            );
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr, prot::READ),
+                ArenaMirrorOutcome::Unmirrorable,
+                "written non-memfd PrivateFile must not be re-mirrored from raw fd"
+            );
+            let mut got = [0u8; 4];
+            mm.read(UserSlice::new(addr, 4), &mut got).unwrap();
+            assert_eq!(got, [0x55, 0x66, 0x77, 0x88]);
+        }
+        owners.remove(mm_rc.borrow().id);
+    }
+
+    #[test]
+    fn tmpfs_private_file_is_never_converted_to_memfd() {
+        use crate::mm::FileSource;
+        use crate::vfs::TmpfsMapping;
+        use std::rc::Rc;
+
+        let (vfs, mount, _dir) = crate::vfs::tests::tmpfs_at_root_dev_boundary("arena-tmpfs-pf");
+        let vfs = Rc::new(vfs);
+        let (dev, root) = (mount.dev, mount.root.ino().unwrap());
+        let (ino, file) = vfs
+            .store()
+            .create_file(root, b"tmpfs-pf", 0o600, 0, 0)
+            .unwrap();
+        file.set_len(PAGE_SIZE).unwrap();
+        let mapping = TmpfsMapping::new(vfs.clone(), dev, ino, file.as_raw_fd()).unwrap();
+
+        let mut mm = Mm::new();
+        mm.enable_direct_arena_layout();
+
+        // Direct writable PrivateFile tmpfs mmap must stay file-backed, not memfd.
+        let rw_addr = mm
+            .map(
+                0,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), 0, true)),
+                Some(FileSource::Tmpfs(mapping.clone())),
+            )
+            .unwrap();
+        assert!(!mm.vma_is_memfd_for_test(rw_addr));
+
+        // Read-only tmpfs PrivateFile upgraded via mprotect(RW) must also stay non-memfd.
+        let ro_addr = mm
+            .map(
+                0,
+                PAGE_SIZE,
+                prot::READ,
+                flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), 0, true)),
+                Some(FileSource::Tmpfs(mapping)),
+            )
+            .unwrap();
+        assert!(!mm.vma_is_memfd_for_test(ro_addr));
+        mm.mprotect(ro_addr, PAGE_SIZE, prot::READ | prot::WRITE)
+            .unwrap();
+        assert!(!mm.vma_is_memfd_for_test(ro_addr));
+    }
+
+    #[test]
+    fn demote_and_fork_restore_mmap_top_above_32g() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if appine_hal::page_size() != PAGE_SIZE as usize {
+            return;
+        }
+        let parent_rc = Mm::new().into_shared();
+        {
+            let mut parent = parent_rc.borrow_mut();
+            parent.enable_direct_arena_layout();
+            assert!(parent.mmap_top_for_test() <= ARENA_SIZE);
+        }
+
+        // 1. Forked child starts on soft-MMU and must have 47-bit mmap_top + canonical slots.
+        let child_rc = parent_rc.borrow_mut().fork().expect("fork");
+        {
+            let child = child_rc.borrow();
+            assert!(
+                child.mmap_top_for_test() > ARENA_SIZE,
+                "forked child mmap_top must be restored above 32 GiB"
+            );
+            let canon = child
+                .find_canonical_free(0x1234_5678, 2 << 20)
+                .expect("canonical library slot in 47-bit window");
+            assert!(canon > ARENA_SIZE);
+            let free = child.find_free(4 * PAGE_SIZE).expect("free above 32 GiB");
+            assert!(free > ARENA_SIZE);
+        }
+
+        // 2. Demoting parent restores its 47-bit mmap_top + canonical slots too.
+        {
+            let mut parent = parent_rc.borrow_mut();
+            parent.demote_direct_arena();
+            assert!(
+                parent.mmap_top_for_test() > ARENA_SIZE,
+                "demoted parent mmap_top must be restored above 32 GiB"
+            );
+            let canon = parent
+                .find_canonical_free(0x1234_5678, 2 << 20)
+                .expect("canonical library slot after demotion");
+            assert!(canon > ARENA_SIZE);
+            let free = parent.find_free(4 * PAGE_SIZE).expect("free above 32 GiB");
+            assert!(free > ARENA_SIZE);
+        }
+    }
+
+    #[test]
+    fn note_mirrored_coalesces_left_adjacent_same_prot() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if appine_hal::page_size() != PAGE_SIZE as usize {
+            return;
+        }
+        let lease = ArenaLease::try_acquire().expect("arena slot");
+        lease.note_mirrored(0x1000, 0x2000, libc::PROT_READ);
+        lease.note_mirrored(0x2000, 0x3000, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(lease.mirrored.borrow().len(), 2);
+
+        // Downgrading [0x2000, 0x3000) to PROT_READ must coalesce with left-adjacent [0x1000, 0x2000).
+        lease.note_mirrored(0x2000, 0x3000, libc::PROT_READ);
+        let map = lease.mirrored.borrow();
+        assert_eq!(map.len(), 1, "left-adjacent same-prot intervals must merge");
+        assert_eq!(map.get(&0x1000), Some(&(0x3000, libc::PROT_READ)));
+    }
+
+    #[test]
+    fn arena_owners_prunes_self_demoted_entries_before_evicting() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if appine_hal::page_size() != PAGE_SIZE as usize {
+            return;
+        }
+        let mut owners = ArenaOwners::default();
+        let n = reserved_slot_count();
+        let mut live = Vec::new();
+        for _ in 0..n {
+            let mm_rc = Mm::new().into_shared();
+            {
+                let mut mm = mm_rc.borrow_mut();
+                mm.enable_direct_arena_layout();
+                let lease = owners.acquire_or_evict(mm.id).expect("slot");
+                owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
+                mm.attach_direct_arena_for_test(lease);
+            }
+            live.push(mm_rc);
+        }
+        // Self-demote the oldest owner WITHOUT calling owners.remove().
+        let demoted_id = live[0].borrow().id;
+        live[0].borrow_mut().demote_direct_arena();
+        assert_eq!(live[0].borrow().direct_arena_base(), 0);
+
+        // Re-occupy that freed slot with an external lease so the pool is full again.
+        let blocker = ArenaLease::try_acquire().expect("slot freed by self-demotion");
+        let newcomer = Mm::new().into_shared();
+        if n >= 2 {
+            // `acquire_or_evict` must prune `demoted_id` and evict `live[1]` instead of picking
+            // the already self-demoted `live[0]` and returning None!
+            let acquired = owners
+                .acquire_or_evict(newcomer.borrow().id)
+                .expect("should skip self-demoted entry and evict live sleeping owner");
+            assert_eq!(live[1].borrow().direct_arena_base(), 0);
+            assert!(!owners.owners.iter().any(|e| e.mm_id == demoted_id));
+            drop(acquired);
+        } else {
+            assert!(owners.acquire_or_evict(newcomer.borrow().id).is_none());
+            assert!(!owners.owners.iter().any(|e| e.mm_id == demoted_id));
+        }
+        drop(blocker);
     }
 }
