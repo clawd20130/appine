@@ -1,7 +1,7 @@
 //! Public Wayland [`Compositor`] facade implementing [`DisplayBackend`] with an off-BKL worker
 //! thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -45,6 +45,7 @@ struct CompositorInner {
     guest_clipboard_gen: Arc<AtomicU64>,
     clipboard_threads: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
+    worker_tid: AtomicI32,
     worker_wake: Arc<WorkerWake>,
     sink: Arc<dyn DisplaySink>,
 }
@@ -150,6 +151,7 @@ impl Compositor {
             guest_clipboard_gen,
             clipboard_threads: Arc::new(AtomicUsize::new(0)),
             stopped,
+            worker_tid: AtomicI32::new(0),
             worker_wake: Arc::clone(&worker_wake),
             sink,
         });
@@ -159,6 +161,14 @@ impl Compositor {
             .name("appine-wayland".to_owned())
             .spawn(move || {
                 appine_hal::set_thread_name("appine-wayland");
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
+                    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                    if tid > 0 {
+                        thread_inner.worker_tid.store(tid, Ordering::Release);
+                    }
+                }
                 block_sigpipe_on_thread();
                 loop {
                     thread_inner.process_once();
@@ -168,6 +178,7 @@ impl Compositor {
                         break;
                     }
                 }
+                thread_inner.worker_tid.store(0, Ordering::Release);
             })
             .expect("failed to spawn appine-wayland thread");
 
@@ -276,6 +287,19 @@ impl Compositor {
     /// layer is dirty.
     pub fn presentation_pending(&self) -> bool {
         lock_unpoisoned(&self.inner.state).presentation_pending()
+    }
+
+    /// Returns whether any committed surface has queued `wl_surface.frame` callbacks waiting for
+    /// the next VSync tick.
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        lock_unpoisoned(&self.inner.state).has_pending_frame_callbacks()
+    }
+
+    /// Returns the Linux/Android thread ID (`gettid`) of the `appine-wayland` protocol worker
+    /// thread, for registering with Android ADPF `PerformanceHintManager`.
+    pub fn worker_tid(&self) -> Option<i32> {
+        let tid = self.inner.worker_tid.load(Ordering::Acquire);
+        (tid > 0).then_some(tid)
     }
 
     /// Returns the list of currently mapped `xdg_toplevel` windows.

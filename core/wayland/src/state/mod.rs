@@ -724,15 +724,13 @@ impl ClientState {
                 sync.u32(output_id);
                 self.send(sync);
             }
-            // The output's refresh counter cannot be queried on Android, so seq stays 0; Android
-            // composites on VSync without tearing.
             let mut ev = WireEncoder::new(fb_id, wp_presentation_feedback::EVT_PRESENTED);
             ev.u32((time.sec >> 32) as u32)
                 .u32(time.sec as u32)
                 .u32(time.nsec)
                 .u32(refresh_ns)
-                .u32(0)
-                .u32(0)
+                .u32((time.seq >> 32) as u32)
+                .u32(time.seq as u32)
                 .u32(wp_presentation_feedback::KIND_VSYNC);
             self.send(ev);
         } else {
