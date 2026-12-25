@@ -327,8 +327,52 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     let cred = cx.cred();
     let tid = cx.k().choose_pid(&pid_ns, &cred, &args.set_tid)?;
 
+    let parent_native = cx.task.native_exec.get();
+    let mut native_child: Option<(crate::native::NativeThread, Option<usize>, i32)> = None;
     let mm = if flags & CLONE_VM != 0 {
+        if parent_native {
+            let (p_proc, child_slot) = {
+                let nb = cx.task.native.borrow();
+                let nt = nb.as_ref().ok_or(Errno::EAGAIN)?;
+                let slot = nt.alloc_child_slot().ok_or(Errno::EAGAIN)?;
+                (nt.proc().clone(), slot)
+            };
+            let hpid = p_proc.host_pid();
+            let nt = crate::native::NativeThread::new_clone_child(
+                p_proc,
+                child_slot,
+                flags & CLONE_VFORK != 0,
+            );
+            native_child = Some((nt, Some(child_slot), hpid));
+        }
         cx.t.mm.clone()
+    } else if parent_native {
+        let (p_proc, p_slot) = {
+            let nb = cx.task.native.borrow();
+            let nt = nb.as_ref().ok_or(Errno::EAGAIN)?;
+            (nt.proc().clone(), nt.slot_idx())
+        };
+        let (child_proc, child_host_pid) =
+            cx.unlocked(move || crate::native::execute_fork(&p_proc, p_slot))?;
+        let mut child_mm = Mm::new();
+        {
+            let pmm = cx.mm();
+            child_mm.set_native(child_host_pid);
+            child_mm.clone_native_meta_from(&pmm);
+            child_mm.code = pmm.code;
+            child_mm.data = pmm.data;
+            child_mm.args = pmm.args;
+            child_mm.env = pmm.env;
+            child_mm.auxv = pmm.auxv.clone();
+            child_mm.exe = pmm.exe;
+            child_mm.exe_open = pmm.exe_open.clone();
+        }
+        native_child = Some((
+            crate::native::NativeThread::new_fork_child(child_proc),
+            None,
+            child_host_pid,
+        ));
+        child_mm.into_shared()
     } else {
         // First stop the other threads in the same address space, so the copy is a snapshot of
         // the moment of fork
@@ -497,7 +541,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         ns.time.frozen.set(true);
         // With offsets, the child's vDSO clock functions must enter the kernel layer, which adds
         // them (the kernel/vdso map)
-        if ns.time.offsets_ns() != [0, 0] {
+        if !mm.borrow().is_native() && ns.time.offsets_ns() != [0, 0] {
             mm.borrow_mut().vdso_syscalls()?;
         }
     }
@@ -510,6 +554,13 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         cx.task.sigmask.get(),
         cx.task.comm.get(),
     )?;
+    let mut native_clone_slot = None;
+    if let Some((child_nt, child_slot, child_hpid)) = native_child {
+        task.native_exec.set(true);
+        *task.native.borrow_mut() = Some(child_nt);
+        task.sync.set_native_ids(child_hpid, 0);
+        native_clone_slot = child_slot;
+    }
     // A new thread starts with its creator's credentials, which may differ from the process's
     *task.cred.borrow_mut() = child_cred;
     task.affinity.set(cx.task.affinity.get());
@@ -596,6 +647,14 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     if let Some(e) = traced
         && !crate::ptrace::event(cx, cpu, e, crate::ptrace::tracer_pid_of(cx, tid) as u64)
     {
+        return Ok(vtid as u64);
+    }
+    // For native CLONE_VM (pthread_create or CLONE_VFORK), stage ACT_CLONE_THREAD so
+    // `native::run_loop` spawns the child host thread before blocking on `vfork_done`.
+    if let Some(child_slot) = native_clone_slot {
+        if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
+            nt.stage_clone_thread(child_slot, stack, tls, flags, vtid, vfork_done);
+        }
         return Ok(vtid as u64);
     }
     // vfork: wait for the child to execve or exit; only fatal signals can interrupt
@@ -958,6 +1017,23 @@ fn exec(
     let prepared = prepared.map_err(load_error)?;
     let interp_open = interp_overlay.map(|overlay| (opens.take_last(), overlay));
     let exe_open = opens.take_last();
+    let native_reservation = crate::native::reserve_for_exec(&envp, &exe, cx.task);
+    let guest_tgid = cx.tgid();
+    let native_ids = {
+        let g = cx.t.group.borrow();
+        let pid = g.pid_ns.vnr(guest_tgid).unwrap_or(guest_tgid) as u32;
+        let ppid = g.pid_ns.vnr(g.ppid).unwrap_or(0) as u32;
+        let c = &g.cred;
+        [
+            pid,
+            ppid,
+            c.uid_out(c.ruid),
+            c.uid_out(c.euid),
+            c.gid_out(c.rgid),
+            c.gid_out(c.egid),
+        ]
+    };
+    let fast_svc = crate::native::fast_svc_enabled(&envp);
     // The new address space is built with the BKL released: mapping the program's segments and
     // building the initial stack took most of execve's time under the lock, and processes at both
     // ends of a pipe or exec'ing at once in a parallel build used to queue. Meanwhile only the new
@@ -965,15 +1041,57 @@ fn exec(
     // which has its own lock) are touched
     let direct_arena = cx.kr().tier.uses_direct_arena();
     let built = cx.unlocked(|| {
+        if let Some(reservation) = native_reservation {
+            match crate::native::spawn_and_load(
+                &prepared,
+                &args,
+                guest_tgid,
+                native_ids,
+                fast_svc,
+                reservation,
+            ) {
+                Ok(spawned) => {
+                    let mut mm = Mm::new();
+                    mm.set_native(spawned.host_pid);
+                    mm.code = spawned.code;
+                    mm.data = spawned.data;
+                    mm.args = spawned.args_range;
+                    mm.env = spawned.env_range;
+                    mm.auxv = spawned.auxv.clone();
+                    mm.native_record_map(
+                        crate::native::STACK_TOP - crate::native::STACK_SIZE,
+                        crate::native::STACK_SIZE,
+                        0,
+                        Some(b"[stack]".to_vec()),
+                        0,
+                        None,
+                    );
+                    let image = loader::Image {
+                        entry: spawned.entry,
+                        sp: spawned.sp,
+                        main: spawned.main_range,
+                        interp: spawned.interp.clone(),
+                        doomed: false,
+                    };
+                    return Ok((mm, image, Some(spawned)));
+                }
+                Err(e) => {
+                    crate::debug::log(format_args!(
+                        "native_exec: spawn_and_load failed ({e}); falling back to DBT"
+                    ));
+                }
+            }
+        }
         let mut mm = Mm::new();
         mm.share_files(&files);
-        loader::load_prepared(&mut mm, &prepared, &args, direct_arena).map(|image| (mm, image))
+        loader::load_prepared(&mut mm, &prepared, &args, direct_arena)
+            .map(|image| (mm, image, None))
     });
     // Ended while waiting for the BKL (another thread's exit_group or execve, or a fatal signal)
     if cx.task.killed.get() {
         return Err(Errno::EINTR);
     }
-    let (mut mm, image) = built.map_err(load_error)?;
+    let (mut mm, image, spawned_native) = built.map_err(load_error)?;
     let view = cx.view(&vfs);
     let interp = interp_label(Some(&*vfs), &view, &cred, &root, &cwd, &image);
     let main_mnt = walked
@@ -993,7 +1111,7 @@ fn exec(
     opens.close();
     // The process runs in the time namespace for children from here on (entered below); with
     // offsets, the vDSO's clock functions must enter the kernel layer, which adds them
-    if cx.task.ns.borrow().time_for_children.offsets_ns() != [0, 0] {
+    if !mm.is_native() && cx.task.ns.borrow().time_for_children.offsets_ns() != [0, 0] {
         mm.vdso_syscalls()?;
     }
 
@@ -1143,6 +1261,21 @@ fn exec(
             g.sighand = Rc::new(RefCell::new(copy));
         }
         g.sighand.borrow_mut().reset_on_exec();
+    }
+    // Terminate the previous native helper (if any) before installing the new address space.
+    if let Some(mut old_native) = cx.task.native.borrow_mut().take() {
+        old_native.finish_for_exec();
+    }
+    if let Some(spawned) = spawned_native {
+        let nt = crate::native::NativeThread::new_main(spawned.proc);
+        *cx.task.native.borrow_mut() = Some(nt);
+        cx.task.native_exec.set(true);
+        cx.task
+            .sync
+            .set_native_ids(spawned.host_pid, spawned.host_tid);
+    } else {
+        cx.task.native_exec.set(false);
+        cx.task.sync.clear_native_ids();
     }
     let task = cx.task.clone();
     task::release_mm(cx.shared, &task, cx.t);
@@ -1316,16 +1449,24 @@ pub(crate) fn label_image(
 ) {
     if image.main.1 > image.main.0 {
         let len = image.main.1 - image.main.0;
-        mm.label(image.main.0, len, Some(exe.0.clone()), exe.1);
-        if let Some(mnt) = exe.2 {
-            mm.set_mnt(image.main.0, len, mnt);
+        if mm.is_native() {
+            mm.native_record_map(image.main.0, len, 0, Some(exe.0.to_vec()), exe.1, None);
+        } else {
+            mm.label(image.main.0, len, Some(exe.0.clone()), exe.1);
+            if let Some(mnt) = exe.2 {
+                mm.set_mnt(image.main.0, len, mnt);
+            }
         }
     }
     if let (Some((_, start, end)), Some((name, ino, mnt))) = (&image.interp, interp) {
         let len = end - start;
-        mm.label(*start, len, Some(name), ino);
-        if let Some(mnt) = mnt {
-            mm.set_mnt(*start, len, mnt);
+        if mm.is_native() {
+            mm.native_record_map(*start, len, 0, Some(name.to_vec()), ino, None);
+        } else {
+            mm.label(*start, len, Some(name), ino);
+            if let Some(mnt) = mnt {
+                mm.set_mnt(*start, len, mnt);
+            }
         }
     }
 }

@@ -737,6 +737,225 @@ pub fn prepare<'a>(
     Ok(Prepared { exe, interp })
 }
 
+/// One `PT_LOAD` segment prepared for the Native Execution Backend.
+pub(crate) struct NativeLoadSeg {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub file_off: u64,
+    pub filesz: u64,
+    pub prot: u32,
+    pub host_file: Option<Arc<File>>,
+    pub fallback_bytes: Option<Vec<u8>>,
+}
+
+/// Complete ELF + interpreter load plan for the Native Execution Backend (strictly `< 256 GiB`).
+pub(crate) struct NativeElfPlan {
+    pub main_entry: u64,
+    pub main_phdr: u64,
+    pub main_phnum: u64,
+    pub main_start: u64,
+    pub main_end: u64,
+    pub main_code: (u64, u64),
+    pub main_data: (u64, u64),
+    pub interp_base: u64,
+    pub interp_path: Option<Vec<u8>>,
+    pub interp_range: Option<(u64, u64)>,
+    pub entry: u64,
+    pub segments: Vec<NativeLoadSeg>,
+}
+
+impl<'a> Prepared<'a> {
+    /// Plans ELF + interpreter loading inside the Native Execution Backend's `< 256 GiB` window.
+    pub(crate) fn plan_native(&self) -> Result<NativeElfPlan, LoadError> {
+        let exe = &self.exe;
+        if exe.doomed {
+            return Err(LoadError::Malformed("doomed ELF"));
+        }
+        let (lo, hi) = exe.span();
+        let main_bias = match exe.e_type {
+            ET_DYN if lo <= crate::native::ET_DYN_BASE => crate::native::ET_DYN_BASE - lo,
+            _ => 0,
+        };
+        let main_end = main_bias
+            .checked_add(hi)
+            .filter(|&e| e <= crate::native::MMAP_TOP)
+            .ok_or(LoadError::Unsupported(
+                "native main ELF exceeds guest window",
+            ))?;
+
+        let mut segments = Vec::new();
+        let mut push_segs = |elf: &Elf<'_>, bias: u64| -> Result<(), LoadError> {
+            for s in &elf.segments {
+                let vaddr = bias + s.vaddr;
+                let (host_file, fallback_bytes) = if s.filesz > 0 {
+                    if let Some(f) = elf.exe.host() {
+                        (Some(f), None)
+                    } else {
+                        let n = (s.filesz as u64)
+                            .min((elf.exe.len as u64).saturating_sub(s.offset as u64));
+                        let data = elf
+                            .exe
+                            .read(s.offset as u64, n)
+                            .map_err(LoadError::Read)?
+                            .ok_or(LoadError::Read(Errno::EIO))?;
+                        (None, Some(data.into_owned()))
+                    }
+                } else {
+                    (None, None)
+                };
+                segments.push(NativeLoadSeg {
+                    vaddr,
+                    memsz: s.memsz,
+                    file_off: s.offset as u64,
+                    filesz: s.filesz as u64,
+                    prot: s.prot,
+                    host_file,
+                    fallback_bytes,
+                });
+            }
+            Ok(())
+        };
+
+        push_segs(exe, main_bias)?;
+        let (main_code, main_data) = exe.code_and_data(main_bias);
+        let main_entry = main_bias.wrapping_add(exe.entry);
+        let main_phdr = main_bias.wrapping_add(exe.phdr_addr);
+
+        let mut interp_base = 0u64;
+        let mut interp_path = None;
+        let mut interp_range = None;
+        let mut entry = main_entry;
+
+        if let Some((path, data)) = &self.interp {
+            let interp = Elf::parse(data, true, &mut 0)?;
+            if interp.doomed {
+                return Err(LoadError::BadInterpreter("doomed interpreter"));
+            }
+            let (ilo, ihi) = interp.span();
+            let ibias = match interp.e_type {
+                ET_DYN => crate::native::INTERP_BASE
+                    .checked_sub(ilo)
+                    .ok_or(LoadError::BadInterpreter("interp base underflow"))?,
+                _ => 0,
+            };
+            let iend = ibias
+                .checked_add(ihi)
+                .filter(|&e| e <= crate::native::STACK_TOP - crate::native::STACK_SIZE)
+                .ok_or(LoadError::BadInterpreter("interp exceeds native window"))?;
+            push_segs(&interp, ibias)?;
+            interp_base = ibias;
+            interp_path = Some(path.clone());
+            interp_range = Some((ibias + ilo, iend));
+            entry = ibias.wrapping_add(interp.entry);
+        }
+
+        if entry >= crate::native::GUEST_VA_LIMIT {
+            return Err(LoadError::Unsupported("native entry outside guest window"));
+        }
+
+        Ok(NativeElfPlan {
+            main_entry,
+            main_phdr,
+            main_phnum: exe.phnum,
+            main_start: main_bias + lo,
+            main_end,
+            main_code,
+            main_data,
+            interp_base,
+            interp_path,
+            interp_range,
+            entry,
+            segments,
+        })
+    }
+}
+
+/// Initial guest stack image constructed for the Native Execution Backend.
+pub(crate) struct NativeStackImage {
+    pub sp: u64,
+    pub bytes: Vec<u8>,
+    pub args: (u64, u64),
+    pub env: (u64, u64),
+    pub auxv: Rc<[u64]>,
+}
+
+/// Builds the initial Linux ARM64 stack bytes in a host `Vec<u8>` for the Native Execution
+/// Backend (`[sp, stack_top)`).
+pub(crate) fn build_native_stack(
+    stack_top: u64,
+    args: &Args<'_>,
+    auxv: &[(u64, u64)],
+    random: &[u8; 16],
+) -> Result<NativeStackImage, LoadError> {
+    const PLATFORM: &[u8] = b"aarch64";
+    let (argv, envp) = (args.argv, args.envp);
+    let extra = [args.execfn, PLATFORM];
+    let strings: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>()
+        + extra.iter().map(|s| s.len() + 1).sum::<usize>()
+        + random.len();
+    let words = 1 + argv.len() + 1 + envp.len() + 1 + 2 * (auxv.len() + 1);
+    if strings + words * 8 > args.arg_limit {
+        return Err(LoadError::ArgumentsTooLong);
+    }
+
+    let strings_start = (stack_top - 16 - strings as u64) & !15;
+    let sp = (strings_start - words as u64 * 8) & !15;
+    let total_len = (stack_top - sp) as usize;
+    let mut buf = vec![0u8; total_len];
+
+    let mut cursor = strings_start;
+    let mut put = |data: &[u8], nul: bool| -> u64 {
+        let at = cursor;
+        let off = (at - sp) as usize;
+        buf[off..off + data.len()].copy_from_slice(data);
+        cursor += data.len() as u64;
+        if nul {
+            buf[(cursor - sp) as usize] = 0;
+            cursor += 1;
+        }
+        at
+    };
+
+    let random_at = put(random, false);
+    let mut table = vec![argv.len() as u64];
+    let args_start = random_at + random.len() as u64;
+    for s in argv {
+        table.push(put(s, true));
+    }
+    table.push(0);
+    let env_start = args_start + argv.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
+    for s in envp {
+        table.push(put(s, true));
+    }
+    table.push(0);
+    let env_end = env_start + envp.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
+    let execfn_at = put(args.execfn, true);
+    let platform_at = put(PLATFORM, true);
+    for &(key, value) in auxv {
+        let value = match key {
+            AT_RANDOM => random_at,
+            AT_EXECFN => execfn_at,
+            AT_PLATFORM => platform_at,
+            _ => value,
+        };
+        table.extend([key, value]);
+    }
+    table.extend([AT_NULL, 0]);
+    debug_assert_eq!(table.len(), words);
+
+    for (i, &w) in table.iter().enumerate() {
+        buf[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    let auxv_rc = Rc::from(&table[table.len() - 2 * (auxv.len() + 1)..]);
+    Ok(NativeStackImage {
+        sp,
+        bytes: buf,
+        args: (args_start, env_start),
+        env: (env_start, env_end),
+        auxv: auxv_rc,
+    })
+}
+
 /// Whether `prepared`'s main executable and optional interpreter can fit below the 32 GiB Direct
 /// Arena stack floor (`STACK_TOP_DIRECT - STACK_SIZE`).
 fn fits_direct_arena(prepared: &Prepared<'_>) -> bool {

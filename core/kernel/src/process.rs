@@ -1133,6 +1133,14 @@ pub(crate) fn finish_group(
                 cg.ppid = reaper;
                 cg.parent_thread = reaper_thread;
                 cg.exit_signal = Signal::CHLD.number();
+                // Keep native immutable getppid() cache accurate after reparenting.
+                if let Some(&first_tid) = cg.threads.first()
+                    && let Some(ctask) = k.tasks.get(&first_tid)
+                    && let Some(nt) = ctask.native.borrow().as_ref()
+                {
+                    let new_vppid = cg.pid_ns.vnr(reaper).unwrap_or(0) as u32;
+                    nt.proc().update_ppid(new_vppid);
+                }
                 if cg.pgid != pgid && cg.sid == sid {
                     pgrps.push(cg.pgid);
                 }

@@ -255,4 +255,9 @@ unsafe impl Mapping for Window {
     fn size(&self) -> usize {
         self.mapping.size() - self.offset
     }
+    fn backing_fd(&self) -> Option<(std::os::fd::RawFd, u64)> {
+        self.mapping
+            .backing_fd()
+            .and_then(|(fd, off)| off.checked_add(self.offset as u64).map(|o| (fd, o)))
+    }
 }
