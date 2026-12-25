@@ -14622,87 +14622,19 @@ fn direct_arena_fast_loop_and_fault_recovery() {
         return;
     }
     appine_engine::install_fault_guard();
-    const ARENA_SIZE: usize = 32 << 30;
-    const GUARD_BYTES: usize = 64 << 10;
-    const CANDIDATES: &[u64] = &[
-        0x40_0000_0000,
-        0x30_0000_0000,
-        0x20_0000_0000,
-        0x10_0000_0000,
-    ];
-    const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
-    let mut arena_base = 0u64;
-    for &cand in CANDIDATES {
-        let ptr = unsafe {
-            libc::mmap(
-                (cand - GUARD_BYTES as u64) as *mut libc::c_void,
-                ARENA_SIZE + 2 * GUARD_BYTES,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            )
-        };
-        if ptr != libc::MAP_FAILED && ptr as u64 == cand - GUARD_BYTES as u64 {
-            arena_base = cand;
-            break;
-        }
-        if ptr != libc::MAP_FAILED {
-            unsafe { libc::munmap(ptr, ARENA_SIZE + 2 * GUARD_BYTES) };
-        }
-    }
-    if arena_base == 0 {
-        return;
-    }
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
 
     const DATA_GVA: u64 = 0x10_0000;
-    let data_len = 4 * PAGE_SIZE as usize;
-    let memfd = unsafe { libc::memfd_create(c"direct-arena-fl-test".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(memfd >= 0);
-    assert_eq!(
-        unsafe { libc::ftruncate(memfd, data_len as libc::off_t) },
-        0
-    );
-    let host_data = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            data_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            memfd,
-            0,
-        )
-    };
-    assert_ne!(host_data, libc::MAP_FAILED);
+    const DATA_PAGES: usize = 4;
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
+    let memfd = SharedMemfd::new(c"direct-arena-fl-test", DATA_PAGES);
 
     for regs in [DbtRegs::Default, DbtRegs::Go] {
         // Mirror only the first 2 pages RW; pages 2..3 stay PROT_NONE to force a mid-loop SIGSEGV!
-        let m0 = unsafe {
-            libc::mmap(
-                (arena_base + DATA_GVA) as *mut libc::c_void,
-                2 * PAGE_SIZE as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                memfd,
-                0,
-            )
-        };
-        assert_eq!(m0, (arena_base + DATA_GVA) as *mut libc::c_void);
-        let m1 = unsafe {
-            libc::mmap(
-                (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void,
-                2 * PAGE_SIZE as usize,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        assert_eq!(
-            m1,
-            (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void
-        );
-        unsafe { std::ptr::write_bytes(host_data.cast::<u8>(), 0, data_len) };
+        memfd.mirror_pages(&arena, DATA_GVA, 0, 2, libc::PROT_READ | libc::PROT_WRITE);
+        arena.reset_prot_none(DATA_GVA + 2 * PAGE_SIZE, 2 * PAGE_SIZE as usize);
+        unsafe { std::ptr::write_bytes(memfd.page_ptr(0), 0, data_len) };
 
         let space =
             unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
@@ -14712,7 +14644,7 @@ fn direct_arena_fast_loop_and_fault_recovery() {
             g.mmu
                 .map(
                     DATA_GVA,
-                    std::ptr::NonNull::new(host_data.cast()).unwrap(),
+                    memfd.page_non_null(0),
                     data_len as u64,
                     prot::READ | prot::WRITE,
                 )
@@ -14809,25 +14741,19 @@ fn direct_arena_fast_loop_and_fault_recovery() {
         );
 
         // Demand-map pages 2..3 RW and resume to completion!
-        let m2 = unsafe {
-            libc::mmap(
-                (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void,
-                2 * PAGE_SIZE as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                memfd,
-                (2 * PAGE_SIZE) as libc::off_t,
-            )
-        };
-        assert_eq!(
-            m2,
-            (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void
+        memfd.mirror_pages(
+            &arena,
+            DATA_GVA + 2 * PAGE_SIZE,
+            2,
+            2,
+            libc::PROT_READ | libc::PROT_WRITE,
         );
         run_to_svc(&mut dbt, &mut g.cpu);
         assert_eq!(g.cpu.state().x[ptr_reg], DATA_GVA + data_len as u64 + 0x10);
         assert_eq!(g.cpu.state().x[12], 0);
         assert_eq!(g.cpu.state().x[acc_reg], 100 + 512 * 3);
-        let words = unsafe { std::slice::from_raw_parts(host_data.cast::<u64>(), data_len / 8) };
+        let words =
+            unsafe { std::slice::from_raw_parts(memfd.page_ptr(0).cast::<u64>(), data_len / 8) };
         for chunk in words.chunks_exact(4) {
             assert_eq!(
                 chunk,
@@ -14931,20 +14857,7 @@ fn direct_arena_fast_loop_and_fault_recovery() {
         // 4. Shifted-root alias + SP-based load (bit 31 in shifted_mask) + FL_CMP_INC live NZCV
         //    on mid-loop SIGSEGV (omit_ctrl must stay false in Direct Arena).
         //    Remap pages 2..3 back to PROT_NONE first.
-        let m_none = unsafe {
-            libc::mmap(
-                (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void,
-                2 * PAGE_SIZE as usize,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        assert_eq!(
-            m_none,
-            (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void
-        );
+        arena.reset_prot_none(DATA_GVA + 2 * PAGE_SIZE, 2 * PAGE_SIZE as usize);
         let alias_sp_prog = CODE + 0x400;
         g.code(
             alias_sp_prog,
@@ -15079,15 +14992,6 @@ fn direct_arena_fast_loop_and_fault_recovery() {
                 access: Access::Read,
                 kind: FaultKind::Page,
             }
-        );
-    }
-
-    unsafe {
-        libc::munmap(host_data, data_len);
-        libc::close(memfd);
-        libc::munmap(
-            (arena_base - GUARD_BYTES as u64) as *mut libc::c_void,
-            ARENA_SIZE + 2 * GUARD_BYTES,
         );
     }
 }

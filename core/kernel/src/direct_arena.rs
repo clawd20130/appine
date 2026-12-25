@@ -98,7 +98,7 @@ const SLAB_MAX_IDLE_CHUNKS: usize = 2;
 struct SlabChunk {
     id: u64,
     fd: Arc<OwnedFd>,
-    base: std::ptr::NonNull<u8>,
+    base: NonNull<u8>,
     len: usize,
 }
 
@@ -140,24 +140,21 @@ impl MemfdSlabLease {
     }
 
     #[inline]
-    pub(crate) fn base(&self) -> std::ptr::NonNull<u8> {
+    pub(crate) fn base(&self) -> NonNull<u8> {
         // SAFETY: `self.offset + self.len <= self.chunk.len`.
-        unsafe { std::ptr::NonNull::new_unchecked(self.chunk.base.as_ptr().add(self.offset)) }
+        unsafe { NonNull::new_unchecked(self.chunk.base.as_ptr().add(self.offset)) }
     }
 }
 
 /// Result of allocating anonymous `memfd` backing for a Direct Arena `HostRegion`.
 pub(crate) enum MemfdAlloc {
     Slab(MemfdSlabLease),
-    Dedicated {
-        fd: Arc<OwnedFd>,
-        base: std::ptr::NonNull<u8>,
-    },
+    Dedicated { fd: Arc<OwnedFd>, base: NonNull<u8> },
 }
 
 impl MemfdAlloc {
     #[inline]
-    pub(crate) fn base(&self) -> std::ptr::NonNull<u8> {
+    pub(crate) fn base(&self) -> NonNull<u8> {
         match self {
             Self::Slab(lease) => lease.base(),
             Self::Dedicated { base, .. } => *base,
@@ -212,6 +209,21 @@ impl SlabChunkEntry {
 struct MemfdSlabPool {
     next_id: u64,
     chunks: Vec<SlabChunkEntry>,
+}
+
+impl MemfdSlabPool {
+    fn alloc_existing(&mut self, len: usize) -> Option<MemfdSlabLease> {
+        for entry in &mut self.chunks {
+            if let Some(offset) = entry.alloc(len) {
+                return Some(MemfdSlabLease {
+                    chunk: entry.chunk.clone(),
+                    offset,
+                    len,
+                });
+            }
+        }
+        None
+    }
 }
 
 static MEMFD_SLAB_POOL: Mutex<MemfdSlabPool> = Mutex::new(MemfdSlabPool {
@@ -481,6 +493,8 @@ impl ArenaLease {
                 // Keep the entry tracked in `retained` until `mprotect` succeeds; on failure we
                 // fall through to `evict_retained_overlapping` so the mapping is never left
                 // untracked in the arena.
+                // SAFETY: `[target, target + len)` is a live retained `MAP_SHARED` mapping inside
+                // this lease's 32 GiB window and `hp` never grants EXEC.
                 let rc = unsafe { libc::mprotect(target, len as usize, hp) };
                 if rc == 0 {
                     let removed = self.retained.borrow_mut().remove(&gva).unwrap();
@@ -585,6 +599,7 @@ impl ArenaLease {
         if !self.evict_retained_overlapping(gva, end) || !self.evict_retained_for_budget(len) {
             return Err(owner);
         }
+        // SAFETY: `[self.base + gva, self.base + end)` lies within this lease's 32 GiB window.
         let rc = unsafe {
             libc::mprotect(
                 (self.base + gva) as *mut libc::c_void,
@@ -596,26 +611,7 @@ impl ArenaLease {
             return Err(owner);
         }
         // Remove [gva, end) from `mirrored` (it is now PROT_NONE in the hardware MMU).
-        {
-            let mut map = self.mirrored.borrow_mut();
-            let first = map.range(..=gva).next_back().map_or(gva, |(&s, _)| s);
-            let overlaps: Vec<(u64, u64, libc::c_int)> = map
-                .range(first..end)
-                .filter(|&(&s, &(e, _))| e > gva && s < end)
-                .map(|(&s, &(e, hp))| (s, e, hp))
-                .collect();
-            for (s, e, hp) in overlaps {
-                map.remove(&s);
-                let lo = gva.max(s);
-                let hi = end.min(e);
-                if s < lo {
-                    map.insert(s, (lo, hp));
-                }
-                if hi < e {
-                    map.insert(hi, (e, hp));
-                }
-            }
-        }
+        self.remove_mirrored(gva, end);
         // SAFETY: arena PROT_NONE mprotect completed (TLBs flushed) and caller shot down soft-MMU.
         unsafe {
             appine_hal::zero_memfd_data_pages(fd, fd_offset, host_base.as_ptr(), len as usize)
@@ -639,6 +635,28 @@ impl ArenaLease {
         Ok(())
     }
 
+    /// Removes `[lo, hi)` from the `mirrored` interval map without issuing host syscalls.
+    fn remove_mirrored(&self, lo: u64, hi: u64) {
+        let mut map = self.mirrored.borrow_mut();
+        let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+        let overlaps: Vec<(u64, u64, libc::c_int)> = map
+            .range(first..hi)
+            .filter(|&(&s, &(e, _))| e > lo && s < hi)
+            .map(|(&s, &(e, hp))| (s, e, hp))
+            .collect();
+        for (s, e, hp) in overlaps {
+            map.remove(&s);
+            let cut_lo = lo.max(s);
+            let cut_hi = hi.min(e);
+            if s < cut_lo {
+                map.insert(s, (cut_lo, hp));
+            }
+            if cut_hi < e {
+                map.insert(cut_hi, (e, hp));
+            }
+        }
+    }
+
     /// Evicts any retained `PROT_NONE` slab mappings overlapping `[gva, gva + len)`.
     /// Returns `false` if any `reset_prot_none` syscall failed (caller should demote the arena).
     pub(crate) fn evict_retained_range(&self, gva: u64, len: u64) -> bool {
@@ -652,6 +670,20 @@ impl ArenaLease {
             return self.evict_retained_overlapping(gva, end);
         }
         true
+    }
+
+    fn finish_evict_retained(&self, evicted: Vec<(u64, RetainedArenaSlab)>) -> bool {
+        let mut ok = true;
+        for (s, entry) in evicted {
+            if reset_prot_none(self.base + s, entry.len) {
+                drop(entry.owner);
+            } else {
+                ok = false;
+                *self.retained_bytes.borrow_mut() += entry.len;
+                self.retained.borrow_mut().insert(s, entry);
+            }
+        }
+        ok
     }
 
     fn evict_retained_overlapping(&self, lo: u64, hi: u64) -> bool {
@@ -676,17 +708,7 @@ impl ArenaLease {
             }
             out
         };
-        let mut ok = true;
-        for (s, entry) in evicted {
-            if reset_prot_none(self.base + s, entry.len) {
-                drop(entry.owner);
-            } else {
-                ok = false;
-                *self.retained_bytes.borrow_mut() += entry.len;
-                self.retained.borrow_mut().insert(s, entry);
-            }
-        }
-        ok
+        self.finish_evict_retained(evicted)
     }
 
     fn evict_retained_for_budget(&self, incoming_len: u64) -> bool {
@@ -704,17 +726,7 @@ impl ArenaLease {
                 }
             }
         }
-        let mut ok = true;
-        for (s, entry) in evicted {
-            if reset_prot_none(self.base + s, entry.len) {
-                drop(entry.owner);
-            } else {
-                ok = false;
-                *self.retained_bytes.borrow_mut() += entry.len;
-                self.retained.borrow_mut().insert(s, entry);
-            }
-        }
-        ok
+        self.finish_evict_retained(evicted)
     }
 
     #[cfg(test)]
@@ -1008,11 +1020,16 @@ impl ArenaOwners {
 }
 
 /// Allocates a dedicated `memfd`-backed `HostRegion` buffer of `len` bytes (`ftruncate` + `MAP_SHARED`).
-pub(crate) fn alloc_memfd_region(len: usize) -> Result<(Arc<OwnedFd>, std::ptr::NonNull<u8>), i32> {
+pub(crate) fn alloc_memfd_region(len: usize) -> Result<(Arc<OwnedFd>, NonNull<u8>), i32> {
     let file = appine_hal::memfd(c"appine-arena")?;
     let fd: OwnedFd = file.into();
     let ptr = appine_hal::map_memfd(fd.as_raw_fd(), len)?;
     Ok((Arc::new(fd), ptr))
+}
+
+fn alloc_dedicated_memfd(len: usize) -> Result<MemfdAlloc, i32> {
+    let (fd, base) = alloc_memfd_region(len)?;
+    Ok(MemfdAlloc::Dedicated { fd, base })
 }
 
 /// Allocates anonymous `memfd` backing for `len` bytes, sub-allocating from [`MEMFD_SLAB_POOL`]
@@ -1021,52 +1038,30 @@ pub(crate) fn alloc_memfd_region(len: usize) -> Result<(Arc<OwnedFd>, std::ptr::
 pub(crate) fn alloc_memfd_region_pooled(len: usize) -> Result<MemfdAlloc, i32> {
     let page = appine_hal::page_size();
     if len == 0 || len > SLAB_MAX_ALLOC || !len.is_multiple_of(page) {
-        let (fd, base) = alloc_memfd_region(len)?;
-        return Ok(MemfdAlloc::Dedicated { fd, base });
+        return alloc_dedicated_memfd(len);
     }
     {
         let mut pool = MEMFD_SLAB_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in &mut pool.chunks {
-            if let Some(offset) = entry.alloc(len) {
-                return Ok(MemfdAlloc::Slab(MemfdSlabLease {
-                    chunk: entry.chunk.clone(),
-                    offset,
-                    len,
-                }));
-            }
+        if let Some(lease) = pool.alloc_existing(len) {
+            return Ok(MemfdAlloc::Slab(lease));
         }
         if pool.chunks.len() >= SLAB_MAX_CHUNKS {
             drop(pool);
-            let (fd, base) = alloc_memfd_region(len)?;
-            return Ok(MemfdAlloc::Dedicated { fd, base });
+            return alloc_dedicated_memfd(len);
         }
     }
     let (fd, base) = alloc_memfd_region(SLAB_CHUNK_BYTES)?;
     let mut pool = MEMFD_SLAB_POOL.lock().unwrap_or_else(|e| e.into_inner());
     if pool.chunks.len() >= SLAB_MAX_CHUNKS {
-        for entry in &mut pool.chunks {
-            if let Some(offset) = entry.alloc(len) {
-                let lease = MemfdSlabLease {
-                    chunk: entry.chunk.clone(),
-                    offset,
-                    len,
-                };
-                drop(pool);
-                // SAFETY: newly allocated chunk was never inserted into the pool or shared.
-                unsafe { appine_hal::unmap(base, SLAB_CHUNK_BYTES) };
-                drop(fd);
-                return Ok(MemfdAlloc::Slab(lease));
-            }
-        }
+        let reused = pool.alloc_existing(len);
         drop(pool);
         // SAFETY: newly allocated chunk was never inserted into the pool or shared.
         unsafe { appine_hal::unmap(base, SLAB_CHUNK_BYTES) };
         drop(fd);
-        let (ded_fd, ded_base) = alloc_memfd_region(len)?;
-        return Ok(MemfdAlloc::Dedicated {
-            fd: ded_fd,
-            base: ded_base,
-        });
+        return match reused {
+            Some(lease) => Ok(MemfdAlloc::Slab(lease)),
+            None => alloc_dedicated_memfd(len),
+        };
     }
     let id = pool.next_id;
     pool.next_id += 1;
@@ -1103,12 +1098,12 @@ pub(crate) fn release_memfd_slab(lease: MemfdSlabLease, used_start: usize, used_
         if start < aligned_end {
             let discard_len = aligned_end - start;
             let file_off = (lease.offset + start) as u64;
-            let punched =
-                appine_hal::punch_hole(lease.chunk.fd.as_raw_fd(), file_off, discard_len as u64)
+            let punched = appine_hal::punch_hole(lease.chunk.fd.as_raw_fd(), file_off, discard_len as u64)
                     .is_ok()
+                    // SAFETY: `lease` owns `[lease.offset, lease.offset + lease.len)` exclusively
+                    // and `[start, start + discard_len)` is page-aligned within it.
                     || unsafe {
-                        let ptr =
-                            std::ptr::NonNull::new_unchecked(lease.base().as_ptr().add(start));
+                        let ptr = NonNull::new_unchecked(lease.base().as_ptr().add(start));
                         appine_hal::remove(ptr, discard_len).is_ok()
                     };
             if !punched {
@@ -2250,19 +2245,10 @@ mod tests {
 
         // 2. End-to-end Mm churn (mmap -> touch -> munmap -> realloc) + split + mremap + CoW fork.
         let mut owners = ArenaOwners::default();
-        let parent_rc = Mm::new().into_shared();
+        let (parent_rc, base) = new_arena_mm(&mut owners);
         let rw = prot::READ | prot::WRITE;
-        let (addr_cow, base) = {
+        let addr_cow = {
             let mut parent = parent_rc.borrow_mut();
-            parent.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(parent.id).expect("arena slot");
-            let base = lease.base();
-            owners.record(
-                lease.slot_idx(),
-                parent.id,
-                std::rc::Rc::downgrade(&parent_rc),
-            );
-            parent.attach_direct_arena_for_test(lease);
 
             // Repeated 64 KiB churn exercises slab recycling and zeroing across Direct Arena.
             for iter in 0u64..16 {
@@ -2347,7 +2333,7 @@ mod tests {
                         .write_volatile(0xc000_0000_0000_0000 | page);
                 }
             }
-            (a_cow, base)
+            a_cow
         };
 
         let child_rc = parent_rc.borrow_mut().fork().expect("fork");
@@ -2394,7 +2380,7 @@ mod tests {
     #[test]
     fn pooled_memfd_slab_large_alloc_uses_dedicated_fallback() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() {
             return;
         }
         let large_len = SLAB_MAX_ALLOC + PAGE_SIZE as usize;
@@ -2410,21 +2396,12 @@ mod tests {
     #[test]
     fn retained_slab_reuses_zeroed_mapping_and_preserves_cow_parity() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize || reserved_slot_count() == 0 {
+        if !host_page_eligible() || reserved_slot_count() == 0 {
             return;
         }
         let rw = prot::READ | prot::WRITE;
-        let mm_rc = Mm::new().into_shared();
         let mut owners = ArenaOwners::default();
-        let base = {
-            let mut mm = mm_rc.borrow_mut();
-            mm.enable_direct_arena_layout();
-            let lease = owners.acquire_or_evict(mm.id).expect("arena slot");
-            let base = lease.base();
-            owners.record(lease.slot_idx(), mm.id, std::rc::Rc::downgrade(&mm_rc));
-            mm.attach_direct_arena_for_test(lease);
-            base
-        };
+        let (mm_rc, base) = new_arena_mm(&mut owners);
         assert_ne!(base, 0);
 
         // 1. Eager RW mirroring via probe_writes + retained slab reuse on hot mmap/munmap churn:

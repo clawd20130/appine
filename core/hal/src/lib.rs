@@ -970,23 +970,27 @@ pub unsafe fn zero_memfd_data_pages(fd: i32, offset: u64, ptr: *mut u8, len: usi
     if len == 0 {
         return;
     }
+    let zero_tail = |from: u64| {
+        let delta = (from - offset) as usize;
+        // SAFETY: caller guarantees `[ptr, ptr + len)` is a valid writable mapping and
+        // `offset <= from <= offset + len`.
+        unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+    };
     let Some(end) = offset.checked_add(len as u64) else {
-        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        zero_tail(offset);
         return;
     };
     let mut cur = offset;
     while cur < end {
         let Ok(cur_off) = libc::off_t::try_from(cur) else {
-            let delta = (cur - offset) as usize;
-            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+            zero_tail(cur);
             return;
         };
         let data_u = match lseek_raw(fd, cur_off, libc::SEEK_DATA) {
             Ok(off) => off,
             Err(libc::ENXIO) => return,
             Err(_) => {
-                let delta = (cur - offset) as usize;
-                unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+                zero_tail(cur);
                 return;
             }
         };
@@ -994,8 +998,7 @@ pub unsafe fn zero_memfd_data_pages(fd: i32, offset: u64, ptr: *mut u8, len: usi
             return;
         }
         if data_u < cur {
-            let delta = (cur - offset) as usize;
-            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+            zero_tail(cur);
             return;
         }
         let hole_u = match libc::off_t::try_from(data_u)
@@ -1006,12 +1009,12 @@ pub unsafe fn zero_memfd_data_pages(fd: i32, offset: u64, ptr: *mut u8, len: usi
             None => end,
         };
         if hole_u <= data_u {
-            let delta = (cur - offset) as usize;
-            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+            zero_tail(cur);
             return;
         }
         let delta = (data_u - offset) as usize;
         let count = (hole_u - data_u) as usize;
+        // SAFETY: `offset <= data_u < hole_u <= end == offset + len`.
         unsafe { std::ptr::write_bytes(ptr.add(delta), 0, count) };
         cur = hole_u;
     }

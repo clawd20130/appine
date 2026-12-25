@@ -56,7 +56,7 @@ use crate::cell::RefCell;
 use crate::direct_arena::{
     self, ARENA_SIZE, ArenaBacking, ArenaLease, ArenaMirrorOutcome, ArenaOwners,
     CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT, ET_DYN_BASE_DIRECT, MAX_GAP_DIRECT,
-    STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
+    MemfdAlloc, MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
 };
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
@@ -2370,6 +2370,82 @@ impl Mm {
         } else {
             false
         }
+    }
+
+    /// Fast path for `munmap`: parks a single exclusively owned small slab-backed private
+    /// anonymous VMA in the Direct Arena as `PROT_NONE` (zeroed resident pages) so hot
+    /// `mmap`/`munmap` churn avoids `mmap(MAP_FIXED)` and `fallocate(FALLOC_FL_PUNCH_HOLE)` on
+    /// immediate reuse. Returns `true` if the VMA was completely handled.
+    fn try_retain_munmap_slab(
+        &mut self,
+        addr: u64,
+        end: u64,
+        doomed: &[(u64, u64)],
+        unmap_ranges: &[(u64, u64)],
+    ) -> bool {
+        let ([(s, vlen)], [range]) = (doomed, unmap_ranges) else {
+            return false;
+        };
+        let (s, vlen) = (*s, *vlen);
+        if *range != (s, s + vlen) || vlen > RETAINED_MAX_ENTRY_LEN {
+            return false;
+        }
+        let Some(arena) = &self.direct_arena else {
+            return false;
+        };
+        let can_retain = {
+            let v = &self.vmas[&s];
+            v.backing == Backing::Anonymous
+                && !v.reserved()
+                && !v.foreign()
+                && !v.droppable
+                && !v.growsdown
+                && !v.cow
+                && (v.prot & prot::EXEC == 0)
+                && !Self::is_ro_source(v)
+                && self.deferred_relro_spans.is_empty()
+                && v.ino == 0
+                && v.region.is_slab_memfd()
+                && v.host == v.region.base
+                && v.region.len == vlen as usize
+                && Arc::strong_count(&v.region) == 1
+                && !v.region.has_io_write_pins()
+                && arena.is_exact_mirrored(s, vlen)
+        };
+        if !can_retain {
+            return false;
+        }
+        if self.mmu.next_present(s, s + vlen) < s + vlen {
+            self.mmu.unmap(s, vlen).expect("pre-demoted munmap range");
+            self.shootdown();
+        } else {
+            self.mmu.invalidate_page_watches(s..s + vlen);
+        }
+        let vma = self.take_vma(s);
+        if let Some((fd, fd_off)) = vma.region.memfd_backing_at(vma.host) {
+            let host = vma.host;
+            let region = vma.region;
+            // SAFETY: soft-MMU PTEs are unmapped + shot down and Arc::strong_count == 1.
+            let res = unsafe {
+                self.direct_arena
+                    .as_ref()
+                    .unwrap()
+                    .retain_slab(s, vlen, host, fd, fd_off, region)
+            };
+            if let Err(owner) = res {
+                self.arena_unmirror(s, vlen);
+                drop(owner);
+            }
+        } else {
+            self.arena_unmirror(s, vlen);
+        }
+        if let Some((vdso, vdso_end)) = self.vdso_range()
+            && addr < vdso_end
+            && vdso < end
+        {
+            self.vdso = 0;
+        }
+        true
     }
 
     fn arena_evict_retained(&mut self, gva: u64, len: u64) {
@@ -8221,76 +8297,9 @@ impl Mm {
             .range(addr..end)
             .map(|(&s, v)| (s, v.len))
             .collect();
-        // Fast path: retain a single exclusively owned small slab-backed private anonymous VMA in
-        // the Direct Arena as PROT_NONE (zeroed resident pages) so hot mmap/munmap churn avoids
-        // mmap(MAP_FIXED) and fallocate(FALLOC_FL_PUNCH_HOLE) on immediate reuse.
-        if doomed.len() == 1
-            && unmap_ranges.len() == 1
-            && let Some(arena) = &self.direct_arena
-        {
-            let (s, vlen) = doomed[0];
-            if unmap_ranges[0] == (s, s + vlen)
-                && vlen <= crate::direct_arena::RETAINED_MAX_ENTRY_LEN
-            {
-                let can_retain = {
-                    let v = &self.vmas[&s];
-                    v.backing == Backing::Anonymous
-                        && !v.reserved()
-                        && !v.foreign()
-                        && !v.droppable
-                        && !v.growsdown
-                        && !v.cow
-                        && (v.prot & prot::EXEC == 0)
-                        && !Self::is_ro_source(v)
-                        && self.deferred_relro_spans.is_empty()
-                        && v.ino == 0
-                        && v.region.is_slab_memfd()
-                        && v.host == v.region.base
-                        && v.region.len == vlen as usize
-                        && Arc::strong_count(&v.region) == 1
-                        && !v.region.has_io_write_pins()
-                        && arena.is_exact_mirrored(s, vlen)
-                };
-                if can_retain {
-                    if self.mmu.next_present(s, s + vlen) < s + vlen {
-                        self.mmu.unmap(s, vlen).expect("pre-demoted munmap range");
-                        self.shootdown();
-                    } else {
-                        self.mmu.invalidate_page_watches(s..s + vlen);
-                    }
-                    let vma = self.take_vma(s);
-                    let retain_meta = vma
-                        .region
-                        .arena_backing
-                        .as_ref()
-                        .map(|b| (std::os::fd::AsRawFd::as_raw_fd(&b.fd), b.base_offset));
-                    if let Some((fd, fd_off)) = retain_meta {
-                        let host = vma.host;
-                        let region = vma.region;
-                        // SAFETY: soft-MMU PTEs are unmapped + shot down and Arc::strong_count == 1.
-                        let res = unsafe {
-                            self.direct_arena
-                                .as_ref()
-                                .unwrap()
-                                .retain_slab(s, vlen, host, fd, fd_off, region)
-                        };
-                        if let Err(owner) = res {
-                            self.arena_unmirror(s, vlen);
-                            drop(owner);
-                        }
-                    } else {
-                        self.arena_unmirror(s, vlen);
-                    }
-                    if let Some((vdso, vdso_end)) = self.vdso_range()
-                        && addr < vdso_end
-                        && vdso < end
-                    {
-                        self.vdso = 0;
-                    }
-                    self.give_back(borrowed);
-                    return Ok(());
-                }
-            }
+        if self.try_retain_munmap_slab(addr, end, &doomed, &unmap_ranges) {
+            self.give_back(borrowed);
+            return Ok(());
         }
         // Only ranges with at least one present soft-MMU entry can have cached TLB translations in
         // other threads; guard/PROT_NONE reservations and unfaulted large VMAs need neither a TLB
@@ -13025,16 +13034,16 @@ impl HostRegion {
         })
     }
 
-    fn memfd_alloc(alloc: direct_arena::MemfdAlloc, len: usize, full: bool) -> Arc<HostRegion> {
+    fn memfd_alloc(alloc: MemfdAlloc, len: usize, full: bool) -> Arc<HostRegion> {
         let (used_start, used_end) = if full { (0, len) } else { (len, 0) };
         let (base, fd, base_offset, slab) = match alloc {
-            crate::direct_arena::MemfdAlloc::Slab(lease) => {
+            MemfdAlloc::Slab(lease) => {
                 let base = lease.base();
                 let fd = lease.fd();
                 let off = lease.offset();
                 (base, fd, off, Some(lease))
             }
-            crate::direct_arena::MemfdAlloc::Dedicated { fd, base } => (base, fd, 0, None),
+            MemfdAlloc::Dedicated { fd, base } => (base, fd, 0, None),
         };
         Arc::new(HostRegion {
             return_to: None,
@@ -13142,7 +13151,7 @@ impl Drop for HostRegion {
             }) {
                 UNMAPPING.fetch_add(slab_len, Ordering::Relaxed);
             } else if let Some(slab) = slab {
-                crate::direct_arena::release_memfd_slab(slab, used_start, used_end);
+                direct_arena::release_memfd_slab(slab, used_start, used_end);
             }
             return;
         }
@@ -13586,7 +13595,7 @@ struct Unmapped {
     /// commit-accounted, used start, used end).
     anonymous: Vec<(NonNull<u8>, usize, bool, usize, usize)>,
     /// Pooled Direct Arena `memfd` slab extents to hole-punch and return outside the BKL.
-    memfd_slabs: Vec<(crate::direct_arena::MemfdSlabLease, usize, usize)>,
+    memfd_slabs: Vec<(MemfdSlabLease, usize, usize)>,
     /// Released child private file views kept for the next fork: (start, length, target slot).
     file_views: Vec<(NonNull<u8>, usize, Arc<ForkFileView>)>,
     /// Page tables of destroyed address spaces: freeing the intermediate tables one by one takes
@@ -13678,7 +13687,7 @@ pub(crate) fn release_unmapped() {
     if !memfd_slabs.is_empty() {
         let slab_total: usize = memfd_slabs.iter().map(|(s, _, _)| s.len()).sum();
         for (slab, used_start, used_end) in memfd_slabs {
-            crate::direct_arena::release_memfd_slab(slab, used_start, used_end);
+            direct_arena::release_memfd_slab(slab, used_start, used_end);
         }
         if slab_total != 0 {
             UNMAPPING.fetch_sub(slab_total, Ordering::Release);
