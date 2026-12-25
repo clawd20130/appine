@@ -92,6 +92,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var lastRefreshMhz = 0
     private var lastFrameRateSurface: Surface? = null
     private var lastSurfaceFrameRateHz = 0f
+    private var lastDisplayRotation = -1
     private var vsyncPosted = false
     private var toolbarExpanded = true
     private var appliedSecure = false
@@ -111,7 +112,13 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         override fun onDisplayChanged(displayId: Int) {
             if (isFinishing || isDestroyed || !resumed || Privacy.locked(this@DisplayActivity)) return
             if (display?.displayId != displayId) return
-            syncDisplayRefreshRate(requestPreferredDisplayMode())
+            val preferredMode = requestPreferredDisplayMode()
+            val rotation = display?.rotation ?: -1
+            if (isHalfTurnRotation(lastDisplayRotation, rotation)) {
+                attachSurfaceIfReady(preferredMode)
+            } else {
+                syncDisplayRefreshRate(preferredMode)
+            }
         }
     }
 
@@ -549,6 +556,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         surfaceHeight = 0
         lastFrameRateSurface = null
         lastSurfaceFrameRateHz = 0f
+        lastDisplayRotation = -1
     }
 
     private fun recreateSurfaceView(secure: Boolean) {
@@ -647,6 +655,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         applySurfaceFrameRate(surface, preferredMode ?: preferredDisplayMode())
         val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
         lastRefreshMhz = mhz
+        lastDisplayRotation = display?.rotation ?: -1
         Native.displaySetCursorVisible(m, !directTouch)
         Native.displayAttachSurface(
             m,
@@ -663,6 +672,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private fun detachSurface() {
         cancelVsync()
         lastRefreshMhz = 0
+        lastDisplayRotation = -1
         val m = attachedMachine
         if (m != 0L) {
             attachedMachine = 0L
@@ -1055,6 +1065,16 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         internal fun refreshRateToMhz(refreshRateHz: Float): Int {
             if (!refreshRateHz.isFinite() || refreshRateHz <= 0f) return 0
             return (refreshRateHz * 1000f).roundToInt().coerceIn(MIN_REFRESH_MHZ, MAX_REFRESH_MHZ)
+        }
+
+        /**
+         * Returns true when a display rotation change flips 180 degrees (`0 <-> 180` or
+         * `90 <-> 270`), where `SurfaceView` dimensions stay identical and Android does not fire
+         * `surfaceChanged` even though `BLASTBufferQueue`'s transform hint changes.
+         */
+        internal fun isHalfTurnRotation(previousRotation: Int, currentRotation: Int): Boolean {
+            if (previousRotation !in 0..3 || currentRotation !in 0..3) return false
+            return (previousRotation xor currentRotation) == 2
         }
 
         /** Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting code points. */

@@ -5292,3 +5292,89 @@ mod linux_dmabuf {
         comp.stop();
     }
 }
+
+#[test]
+fn output_rotation_updates_wl_output_mode_and_toplevel_configure() {
+    let decode_mode = |evs: &[Event], oid: u32| -> Vec<(u32, i32, i32, i32)> {
+        evs.iter()
+            .filter(|e| e.object_id == oid && e.opcode == wl_output::EVT_MODE)
+            .map(|e| {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&e.payload, &mut q);
+                (
+                    dec.u32().unwrap(),
+                    dec.i32().unwrap(),
+                    dec.i32().unwrap(),
+                    dec.i32().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let decode_tl_configure = |evs: &[Event], tl_id: u32| -> Vec<(i32, i32)> {
+        evs.iter()
+            .filter(|e| e.object_id == tl_id && e.opcode == xdg_toplevel::EVT_CONFIGURE)
+            .map(|e| {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&e.payload, &mut q);
+                (dec.i32().unwrap(), dec.i32().unwrap())
+            })
+            .collect()
+    };
+
+    let sink = MockSink::new();
+    let portrait = OutputConfig::new(1264, 2650, 420);
+    let comp = Compositor::new(portrait, sink);
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, _xs, tl, ..) = c.create_configured_toplevel(&g, "kwin", "kwin", None);
+    let (_pool, buf, _) = c.create_shm_buffer(
+        g.shm,
+        64,
+        64,
+        wl_shm::FORMAT_XRGB8888,
+        [10, 20, 30, 0],
+        true,
+    );
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Rotate Portrait (1264x2650 @ 3.5x = 361x757) -> Landscape (2650x1264 @ 3.5x = 757x361).
+    comp.set_output(OutputConfig::new(2650, 1264, 420));
+    let land_evs = c.roundtrip();
+    assert_eq!(
+        decode_mode(&land_evs, g.output),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            2650,
+            1264,
+            60_000
+        )]
+    );
+    assert!(
+        land_evs
+            .iter()
+            .any(|e| e.object_id == g.output && e.opcode == wl_output::EVT_DONE)
+    );
+    assert_eq!(decode_tl_configure(&land_evs, tl), vec![(757, 361)]);
+
+    // Rotate back Landscape -> Portrait (1264x2650 @ 3.5x = 361x757).
+    comp.set_output(OutputConfig::new(1264, 2650, 420));
+    let port_evs = c.roundtrip();
+    assert_eq!(
+        decode_mode(&port_evs, g.output),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            1264,
+            2650,
+            60_000
+        )]
+    );
+    assert!(
+        port_evs
+            .iter()
+            .any(|e| e.object_id == g.output && e.opcode == wl_output::EVT_DONE)
+    );
+    assert_eq!(decode_tl_configure(&port_evs, tl), vec![(361, 757)]);
+
+    comp.stop();
+}
