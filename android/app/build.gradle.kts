@@ -72,10 +72,10 @@ android {
     androidResources.noCompress += "tgz"
 
     packaging {
-        // Legacy packaging extracts libappine_native_guest.so to nativeLibraryDir (apk_data_file)
-        // so the Native Execution Backend can execve() it under targetSdk=37 SELinux while
-        // preserving 16 KiB ELF LOAD alignment.
-        jniLibs.useLegacyPackaging = true
+        // Native libraries (libappine.so and 16 KiB-aligned libappine_native_guest.so) are stored
+        // uncompressed and page-aligned in the APK and mapped directly from it (libappine_native_guest.so
+        // is launched in-place via `/system/bin/linker64 <apk>!/lib/arm64-v8a/libappine_native_guest.so`).
+        jniLibs.useLegacyPackaging = false
     }
 
     lint {

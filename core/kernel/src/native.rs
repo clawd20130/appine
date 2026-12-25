@@ -593,35 +593,100 @@ impl Drop for ProcReservation {
 
 fn helper_path_anchor() {}
 
-/// Resolves the path to `libappine_native_guest.so`.
-/// Checks `APPINE_NATIVE_HELPER` env var first, then `dladdr` on `libappine.so`'s directory.
-pub(crate) fn helper_binary_path() -> Option<&'static CString> {
-    static PATH: OnceLock<Option<CString>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        if let Ok(p) = std::env::var("APPINE_NATIVE_HELPER")
-            && !p.is_empty()
-            && let Ok(c) = CString::new(p)
-            && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
-        {
-            return Some(c);
+const ANDROID_LINKER64: &CStr = c"/system/bin/linker64";
+
+/// How to `execve` `libappine_native_guest.so`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HelperLaunch {
+    /// Direct `execve(exe, [exe, NULL], envp)` for an extracted or host-filesystem binary.
+    Direct { exe: CString },
+    /// In-APK launch via `/system/bin/linker64 <apk>!/lib/<abi>/libappine_native_guest.so` when
+    /// `jniLibs.useLegacyPackaging = false` stores native libraries uncompressed inside the APK.
+    AndroidLinker { linker: CString, target: CString },
+}
+
+/// Derives the sibling `libappine_native_guest.so` path or `<apk>!/<entry>` spec from the
+/// `dladdr` `dli_fname` of `libappine.so`.
+fn sibling_helper_spec(so_path: &str) -> Option<String> {
+    if let Some((apk, entry)) = so_path.split_once("!/") {
+        if apk.is_empty() {
+            return None;
         }
-        // Discover nativeLibraryDir from the loaded library containing this function.
-        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-        if unsafe { libc::dladdr(helper_path_anchor as *const libc::c_void, &mut info) } != 0
-            && !info.dli_fname.is_null()
-            && let Ok(so_path) = unsafe { CStr::from_ptr(info.dli_fname) }.to_str()
-            && let Some(dir) = PathBuf::from(so_path).parent()
-        {
-            let candidate = dir.join("libappine_native_guest.so");
-            if let Ok(c) = CString::new(candidate.as_os_str().as_encoded_bytes())
-                && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
-            {
-                return Some(c);
+        return match entry.rsplit_once('/') {
+            Some((dir, _)) if !dir.is_empty() => {
+                Some(format!("{apk}!/{dir}/libappine_native_guest.so"))
             }
+            _ => Some(format!("{apk}!/libappine_native_guest.so")),
+        };
+    }
+    if so_path.ends_with(".apk") {
+        return Some(format!(
+            "{so_path}!/lib/arm64-v8a/libappine_native_guest.so"
+        ));
+    }
+    let dir = PathBuf::from(so_path).parent()?.to_path_buf();
+    dir.join("libappine_native_guest.so")
+        .to_str()
+        .map(str::to_owned)
+}
+
+fn resolve_helper_spec_with(
+    spec: &str,
+    linker_path: &CStr,
+    mut access_ok: impl FnMut(&CStr, libc::c_int) -> bool,
+) -> Option<HelperLaunch> {
+    if spec.is_empty() {
+        return None;
+    }
+    if let Some((apk, entry)) = spec.split_once("!/") {
+        if apk.is_empty() || entry.is_empty() {
+            return None;
         }
-        None
+        let apk_c = CString::new(apk).ok()?;
+        let target = CString::new(spec).ok()?;
+        if access_ok(&apk_c, libc::R_OK) && access_ok(linker_path, libc::X_OK) {
+            return Some(HelperLaunch::AndroidLinker {
+                linker: linker_path.to_owned(),
+                target,
+            });
+        }
+        return None;
+    }
+    let exe = CString::new(spec).ok()?;
+    access_ok(&exe, libc::X_OK).then_some(HelperLaunch::Direct { exe })
+}
+
+fn resolve_helper_spec(spec: &str) -> Option<HelperLaunch> {
+    resolve_helper_spec_with(spec, ANDROID_LINKER64, |path, mode| unsafe {
+        libc::access(path.as_ptr(), mode) == 0
     })
-    .as_ref()
+}
+
+/// Resolves the launch target for `libappine_native_guest.so`.
+/// Checks `APPINE_NATIVE_HELPER` env var first, then `dladdr` on `libappine.so` (supporting both
+/// uncompressed `<apk>!/lib/<abi>/libappine_native_guest.so` via `/system/bin/linker64` and
+/// extracted filesystem paths).
+pub(crate) fn helper_launch() -> Option<&'static HelperLaunch> {
+    static LAUNCH: OnceLock<Option<HelperLaunch>> = OnceLock::new();
+    LAUNCH
+        .get_or_init(|| {
+            if let Ok(p) = std::env::var("APPINE_NATIVE_HELPER")
+                && let Some(launch) = resolve_helper_spec(&p)
+            {
+                return Some(launch);
+            }
+            // Discover the APK or nativeLibraryDir containing this loaded library.
+            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+            if unsafe { libc::dladdr(helper_path_anchor as *const libc::c_void, &mut info) } != 0
+                && !info.dli_fname.is_null()
+                && let Ok(so_path) = unsafe { CStr::from_ptr(info.dli_fname) }.to_str()
+                && let Some(spec) = sibling_helper_spec(so_path)
+            {
+                return resolve_helper_spec(&spec);
+            }
+            None
+        })
+        .as_ref()
 }
 
 /// Checks whether a given `execve` should launch under the Native Execution Backend and atomically
@@ -646,7 +711,7 @@ pub(crate) fn reserve_for_exec(
     if crate::ptrace::traced(task) || task.seccomp_on.load(Ordering::Relaxed) {
         return None;
     }
-    helper_binary_path()?;
+    helper_launch()?;
     let cap = max_native_procs(envp);
     let Some(reservation) = ProcReservation::try_acquire(cap) else {
         crate::debug::log(format_args!(
@@ -1404,7 +1469,7 @@ pub(crate) fn spawn_and_load(
     reservation: ProcReservation,
 ) -> Result<SpawnedNative, LoadError> {
     let plan: NativeElfPlan = prepared.plan_native()?;
-    let helper_cstr = helper_binary_path().ok_or(LoadError::Memory(Errno::ENOENT))?;
+    let helper = helper_launch().ok_or(LoadError::Memory(Errno::ENOENT))?;
 
     let shm = ShmMapping::create().map_err(LoadError::Memory)?;
     let mut pair = [-1i32; 2];
@@ -1422,7 +1487,16 @@ pub(crate) fn spawn_and_load(
     let host_ctrl = unsafe { OwnedFd::from_raw_fd(pair[0]) };
     let guest_ctrl = unsafe { OwnedFd::from_raw_fd(pair[1]) };
 
-    let argv: [*const libc::c_char; 2] = [helper_cstr.as_ptr(), std::ptr::null()];
+    let (exec_prog, argv): (*const libc::c_char, [*const libc::c_char; 3]) = match helper {
+        HelperLaunch::Direct { exe } => (
+            exe.as_ptr(),
+            [exe.as_ptr(), std::ptr::null(), std::ptr::null()],
+        ),
+        HelperLaunch::AndroidLinker { linker, target } => (
+            linker.as_ptr(),
+            [linker.as_ptr(), target.as_ptr(), std::ptr::null()],
+        ),
+    };
     let envp: [*const libc::c_char; 1] = [std::ptr::null()];
     let shm_raw = shm.fd.as_raw_fd();
     let gctrl_raw = guest_ctrl.as_raw_fd();
@@ -1457,7 +1531,7 @@ pub(crate) fn spawn_and_load(
             }
         }
         unsafe {
-            libc::execve(helper_cstr.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            libc::execve(exec_prog, argv.as_ptr(), envp.as_ptr());
             libc::_exit(127);
         }
     }
@@ -2479,5 +2553,82 @@ mod tests {
 
         vm_write(pid, addr, b"WORLD").unwrap();
         assert_eq!(&buf[..5], b"WORLD");
+    }
+
+    #[test]
+    fn helper_launch_resolves_apk_zip_path_via_linker64_and_direct_paths() {
+        assert_eq!(
+            sibling_helper_spec(
+                "/data/app/~~abc==/io.github.mthli.appine-xyz==/base.apk!/lib/arm64-v8a/libappine.so"
+            ),
+            Some(
+                "/data/app/~~abc==/io.github.mthli.appine-xyz==/base.apk!/lib/arm64-v8a/libappine_native_guest.so"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            sibling_helper_spec(
+                "/data/app/~~abc==/io.github.mthli.appine-xyz==/split_config.arm64_v8a.apk!/lib/arm64-v8a/libappine.so"
+            ),
+            Some(
+                "/data/app/~~abc==/io.github.mthli.appine-xyz==/split_config.arm64_v8a.apk!/lib/arm64-v8a/libappine_native_guest.so"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            sibling_helper_spec("/data/app/~~abc==/io.github.mthli.appine-xyz==/base.apk"),
+            Some(
+                "/data/app/~~abc==/io.github.mthli.appine-xyz==/base.apk!/lib/arm64-v8a/libappine_native_guest.so"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            sibling_helper_spec(
+                "/data/app/~~abc==/io.github.mthli.appine-xyz==/lib/arm64/libappine.so"
+            ),
+            Some(
+                "/data/app/~~abc==/io.github.mthli.appine-xyz==/lib/arm64/libappine_native_guest.so"
+                    .to_owned()
+            )
+        );
+
+        let apk = "/data/app/~~abc==/io.github.mthli.appine-xyz==/base.apk";
+        let zip_spec = "/data/app/~~abc==/io.github.mthli.appine-xyz==/base.apk!/lib/arm64-v8a/libappine_native_guest.so";
+        let launch = resolve_helper_spec_with(zip_spec, ANDROID_LINKER64, |p, mode| {
+            let s = p.to_str().unwrap();
+            (s == apk && mode == libc::R_OK) || (s == "/system/bin/linker64" && mode == libc::X_OK)
+        });
+        assert_eq!(
+            launch,
+            Some(HelperLaunch::AndroidLinker {
+                linker: CString::new("/system/bin/linker64").unwrap(),
+                target: CString::new(zip_spec).unwrap(),
+            })
+        );
+
+        // Missing linker64 or unreadable APK returns None cleanly for DBT fallback
+        assert_eq!(
+            resolve_helper_spec_with(zip_spec, ANDROID_LINKER64, |p, mode| {
+                p.to_str().unwrap() == apk && mode == libc::R_OK
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_helper_spec_with(zip_spec, ANDROID_LINKER64, |p, mode| {
+                p.to_str().unwrap() == "/system/bin/linker64" && mode == libc::X_OK
+            }),
+            None
+        );
+
+        // Extracted or host-filesystem executable uses Direct launch
+        let direct_spec = "/tmp/libappine_native_guest.so";
+        assert_eq!(
+            resolve_helper_spec_with(direct_spec, ANDROID_LINKER64, |p, mode| {
+                p.to_str().unwrap() == direct_spec && mode == libc::X_OK
+            }),
+            Some(HelperLaunch::Direct {
+                exe: CString::new(direct_spec).unwrap(),
+            })
+        );
     }
 }

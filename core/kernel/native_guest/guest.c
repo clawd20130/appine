@@ -105,6 +105,7 @@
 #define SIGSEGV             11
 #define SIGUSR2             12
 #define SIGCHLD             17
+#define SIGSTOP             19
 #define SIGSYS              31
 
 #define SA_NOCLDWAIT        0x00000002UL
@@ -114,6 +115,7 @@
 
 #define SIG_BLOCK           0
 #define SIG_UNBLOCK         1
+#define SIG_SETMASK         2
 
 #define PR_SET_PDEATHSIG    1
 #define PR_SET_NO_NEW_PRIVS 38
@@ -352,6 +354,14 @@ static void debug_err(const char *msg) {
     size_t n = 0;
     while (msg[n]) n++;
     sc3(SYS_write, 2, (long)msg, (long)n);
+}
+
+static void close_fds_from(uint32_t first_fd) {
+    if (sc3(SYS_close_range, (long)first_fd, (long)~0U, 0) != 0) {
+        for (uint32_t fd = first_fd; fd < 1024u; fd++) {
+            sc1(SYS_close, (long)fd);
+        }
+    }
 }
 
 /* Flush ARM64 D-cache to PoU and invalidate I-cache for [start, start + len). */
@@ -1416,7 +1426,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                     sc3(SYS_dup3, tmp_ctrl, NATIVE_FD_CTRL, 0);
                     sc1(SYS_close, tmp_ctrl);
                 }
-                sc3(SYS_close_range, 5, ~0U, 0);
+                close_fds_from(5u);
 
                 long m = sc6(SYS_mmap, 0, (long)page_up(sizeof(struct NativeShm)),
                              PROT_READ | PROT_WRITE, MAP_SHARED, NATIVE_FD_SHM, 0);
@@ -1833,6 +1843,17 @@ static void fault_handler(int sig, void *si_ptr, void *uc_ptr) {
 }
 
 static void install_signal_handlers(void) {
+    /* Reset any handlers installed by /system/bin/linker64 (e.g. debuggerd on SIGABRT or Bionic
+     * RT signals, which assume Bionic's TPIDR_EL0) back to SIG_DFL and clear the signal mask. */
+    struct k_sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    for (int sig = 1; sig <= 64; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        sc4(SYS_rt_sigaction, sig, (long)&dfl, 0, 8);
+    }
+    uint64_t zero_mask = 0;
+    sc4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&zero_mask, 0, 8);
+
     /* Auto-reap any host-forked child helpers so we never leave host zombies */
     struct k_sigaction chld;
     memset(&chld, 0, sizeof(chld));
@@ -1910,6 +1931,18 @@ void guest_helper_main(uint64_t *init_sp) {
     g_has_sme = (hwcap2 & HWCAP2_SME_BIT) ? 1u : 0u;
     g_thread_count = 1u;
     g_tls_unique = 1u;
+
+    /* Close any extra fds >= 5 opened by /system/bin/linker64 (e.g. ZipArchiveCache APK fd)
+     * while preserving 0..2, NATIVE_FD_SHM (3), and NATIVE_FD_CTRL (4). */
+    close_fds_from(5u);
+
+    /* Ensure the entire [64 KiB, 256 GiB) guest VA window starts unmapped. */
+    if ((uint64_t)(uintptr_t)&_start >= NATIVE_GUEST_VA_LIMIT &&
+        (uint64_t)(uintptr_t)init_sp >= NATIVE_GUEST_VA_LIMIT &&
+        (host_vdso == 0 || host_vdso >= NATIVE_GUEST_VA_LIMIT)) {
+        sc2(SYS_munmap, (long)NATIVE_GUEST_VA_MIN,
+            (long)(NATIVE_GUEST_VA_LIMIT - NATIVE_GUEST_VA_MIN));
+    }
 
     /* Die immediately if the Appine host process dies unexpectedly (cleared in forked children). */
     sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
