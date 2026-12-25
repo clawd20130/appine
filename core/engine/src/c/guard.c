@@ -249,12 +249,36 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
         return APPINE_ARENA_RECOVER_NONE;
 
     const ucontext_t *u = (const ucontext_t *)uc;
-    uint32_t skip = a->stolen_mask | (uint32_t)e->borrow_mask;
+    const struct appine_arena_fast_fixup *fx = NULL;
+    if (UNLIKELY(e->flags & ARENA_FAULT_FAST_LOOP)) {
+        size_t nfx = a->fast_fixup_count
+                         ? atomic_load_explicit(a->fast_fixup_count, memory_order_acquire)
+                         : 0;
+        if (!a->fast_fixups || (size_t)e->borrow_mask >= nfx)
+            return APPINE_ARENA_RECOVER_NONE;
+        fx = &a->fast_fixups[e->borrow_mask];
+    }
+    uint32_t skip = a->stolen_mask | (fx ? fx->borrow_mask : (uint32_t)e->borrow_mask);
     for (unsigned r = 0; r < 31; r++) {
         if (!((skip >> r) & 1u))
             cpu->x[r] = u->uc_mcontext.regs[r];
     }
     cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
+    if (UNLIKELY(fx)) {
+        for (unsigned k = 0; k < fx->npin && k < ARENA_FAST_FIXUP_MAX_PINS; k++) {
+            unsigned gr = fx->pin_reg[k];
+            unsigned hr = fx->pin_host[k];
+            if (gr < 31 && hr < 31)
+                cpu->x[gr] = u->uc_mcontext.regs[hr];
+        }
+        uint32_t sh = fx->shifted_mask;
+        for (uint32_t bits = sh & UINT32_C(0x7fffffff); bits; bits &= bits - 1) {
+            unsigned r = (unsigned)__builtin_ctz(bits);
+            cpu->x[r] -= a->arena_base;
+        }
+        if (sh & UINT32_C(0x80000000))
+            cpu->sp -= a->arena_base;
+    }
     cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
     if (cpu->dbt_fp_loaded)
         save_ucontext_fpsimd(cpu, u);
@@ -510,34 +534,49 @@ enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct ap
                                         const struct appine_arena_guard_ctx *arena,
                                         enum appine_arena_recover *out_arena_status)
 {
-    if (out_arena_status)
-        *out_arena_status = APPINE_ARENA_RECOVER_NONE;
     /* Still needed after siglongjmp returns: keep in memory, not only in registers that may be
      * clobbered */
     struct guard *volatile g = current_or_new();
     struct appine_cpu *volatile vcpu = cpu;
     enum appine_arena_recover *volatile vstatus = out_arena_status;
-    if (!g)
+    if (!g) {
+        if (out_arena_status)
+            *out_arena_status = APPINE_ARENA_RECOVER_NONE;
         return fn(ctx, cpu);
+    }
     int jumped = sigsetjmp(g->env, 0);
-    if (jumped == 2)
-        return recover_arena(g, vcpu, vstatus);
-    if (jumped)
+    if (UNLIKELY(jumped)) {
+        if (jumped == 2)
+            return recover_arena(g, vcpu, vstatus);
         return recover(g, vcpu);
+    }
     g->fpcr = read_fpcr();
     g->depth = 0;
     g->nlocks = 0;
-    g->arena_recovered = APPINE_ARENA_RECOVER_NONE;
-    g->arena = arena;
-    g->arena_cpu = cpu;
+    /* Cache the arena binding across consecutive runs on the same DbtSpace/thread (e.g. tight SVC
+     * loops). handler() only reads g->arena/g->arena_cpu while g->armed != 0, and any space switch,
+     * soft-MMU run (arena == NULL), detach, or space free updates or clears the cached pointer
+     * before g->armed is set. */
+    if (UNLIKELY((uintptr_t)g->arena != (uintptr_t)arena ||
+                 (uintptr_t)g->arena_cpu != (uintptr_t)cpu)) {
+        g->arena = arena;
+        g->arena_cpu = cpu;
+    }
     __atomic_signal_fence(__ATOMIC_RELEASE);
     g->armed = 1;
     enum appine_exit r = fn(ctx, cpu);
     g->armed = 0;
     __atomic_signal_fence(__ATOMIC_RELEASE);
-    g->arena = NULL;
-    g->arena_cpu = NULL;
     return r;
+}
+
+void appine_guard_unbind_arena(const struct appine_arena_guard_ctx *arena)
+{
+    struct guard *g = tls_guard;
+    if (g && (!arena || g->arena == arena)) {
+        g->arena = NULL;
+        g->arena_cpu = NULL;
+    }
 }
 
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,

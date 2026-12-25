@@ -938,6 +938,88 @@ pub fn memfd_touched_pages(fd: std::os::fd::RawFd, offset: u64, len: usize) -> O
     Some(out)
 }
 
+/// Returns whether `[offset, offset + len)` in a `memfd` (shmem) contains any allocated data
+/// pages, including pages currently paged out to swap/zram (`lseek(SEEK_DATA)` walks shmem's
+/// `i_pages` xarray, unlike `mincore(2)` which misses swapped pages). Conservatively returns
+/// `true` if `lseek` fails with an error other than `ENXIO`.
+pub fn memfd_has_data(fd: i32, offset: u64, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = offset.checked_add(len as u64) else {
+        return true;
+    };
+    let Ok(off) = libc::off_t::try_from(offset) else {
+        return true;
+    };
+    match lseek_raw(fd, off, libc::SEEK_DATA) {
+        Ok(data) => data < end,
+        Err(libc::ENXIO) => false,
+        Err(_) => true,
+    }
+}
+
+/// Zeroes every non-hole (in-RAM or swapped-out) byte in `[offset, offset + len)` of a `memfd`
+/// via `lseek(SEEK_DATA / SEEK_HOLE)`, leaving untouched sparse holes unallocated. Falls back to
+/// zeroing the remaining tail if `lseek` fails unexpectedly.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must be a valid, writable `MAP_SHARED` mapping of `fd` at `offset`, owned
+/// exclusively by the caller (no concurrent readers/writers).
+pub unsafe fn zero_memfd_data_pages(fd: i32, offset: u64, ptr: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let zero_tail = |from: u64| {
+        let delta = (from - offset) as usize;
+        // SAFETY: caller guarantees `[ptr, ptr + len)` is a valid writable mapping and
+        // `offset <= from <= offset + len`.
+        unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+    };
+    let Some(end) = offset.checked_add(len as u64) else {
+        zero_tail(offset);
+        return;
+    };
+    let mut cur = offset;
+    while cur < end {
+        let Ok(cur_off) = libc::off_t::try_from(cur) else {
+            zero_tail(cur);
+            return;
+        };
+        let data_u = match lseek_raw(fd, cur_off, libc::SEEK_DATA) {
+            Ok(off) => off,
+            Err(libc::ENXIO) => return,
+            Err(_) => {
+                zero_tail(cur);
+                return;
+            }
+        };
+        if data_u >= end {
+            return;
+        }
+        if data_u < cur {
+            zero_tail(cur);
+            return;
+        }
+        let hole_u = match libc::off_t::try_from(data_u)
+            .ok()
+            .and_then(|off| lseek_raw(fd, off, libc::SEEK_HOLE).ok())
+        {
+            Some(off) => off.min(end),
+            None => end,
+        };
+        if hole_u <= data_u {
+            zero_tail(cur);
+            return;
+        }
+        let delta = (data_u - offset) as usize;
+        let count = (hole_u - data_u) as usize;
+        // SAFETY: `offset <= data_u < hole_u <= end == offset + len`.
+        unsafe { std::ptr::write_bytes(ptr.add(delta), 0, count) };
+        cur = hole_u;
+    }
+}
+
 /// Returns per-4 KiB-page residency in the underlying shmem page cache for a `MAP_SHARED` `memfd`
 /// mapping via `mincore(2)` (sees pages dirtied through either `HostRegion::base` or a Direct
 /// Arena mirror). Intended for RSS/OOM accounting; use [`memfd_touched_pages`] for CoW/fork
@@ -2688,6 +2770,53 @@ mod tests {
         assert_eq!(memfd_touched_pages(-1, 0, total), None);
         // Overflowing address in memfd_resident_pages returns None rather than panicking.
         assert_eq!(memfd_resident_pages(usize::MAX as *const u8, 4096), None);
+
+        unsafe { unmap(ptr, total) };
+    }
+
+    #[test]
+    fn memfd_has_data_and_zero_memfd_data_pages_handle_sparse_extents() {
+        let f = memfd(c"appine-hal-zero").unwrap();
+        let raw = f.as_raw_fd();
+        let host_page = page_size();
+        let total = 4 * host_page;
+        let ptr = map_memfd(raw, total).unwrap();
+
+        assert!(!memfd_has_data(raw, 0, total));
+        assert!(!memfd_has_data(raw, 0, 0));
+        assert!(memfd_has_data(-1, 0, total));
+
+        // Dirty host pages 0 and 2, leaving host pages 1 and 3 as sparse holes.
+        unsafe {
+            ptr.as_ptr().write_volatile(0xaa);
+            ptr.as_ptr().add(2 * host_page).write_volatile(0xbb);
+        }
+        assert!(memfd_has_data(raw, 0, host_page));
+        assert!(!memfd_has_data(raw, host_page as u64, host_page));
+        assert!(memfd_has_data(raw, host_page as u64, 2 * host_page));
+        assert!(!memfd_has_data(raw, (3 * host_page) as u64, host_page));
+
+        // Zero only [host_page, 3 * host_page): page 2 must be zeroed, page 0 stays untouched,
+        // and sparse holes (pages 1 and 3) remain unallocated.
+        unsafe {
+            zero_memfd_data_pages(
+                raw,
+                host_page as u64,
+                ptr.as_ptr().add(host_page),
+                2 * host_page,
+            );
+        }
+        assert_eq!(unsafe { ptr.as_ptr().read_volatile() }, 0xaa);
+        assert_eq!(
+            unsafe { ptr.as_ptr().add(2 * host_page).read_volatile() },
+            0
+        );
+        assert!(!memfd_has_data(raw, host_page as u64, host_page));
+        assert!(!memfd_has_data(raw, (3 * host_page) as u64, host_page));
+
+        // After punching page 2, it returns to a hole and memfd_has_data reports false.
+        punch_hole(raw, (2 * host_page) as u64, host_page as u64).unwrap();
+        assert!(!memfd_has_data(raw, host_page as u64, 3 * host_page));
 
         unsafe { unmap(ptr, total) };
     }
