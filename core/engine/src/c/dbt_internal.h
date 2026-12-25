@@ -616,6 +616,8 @@ struct appine_dbt {
     _Atomic size_t arena_fast_fixup_count;
     size_t arena_fast_fixup_high;
     /* Prebuilt immutable guard.c Direct Arena context (constant for an active space). */
+    struct appine_arena_memop_range arena_memop_ranges[ARENA_MEMOP_MAX_RANGES];
+    uint8_t narena_memop_ranges;
     struct appine_arena_guard_ctx arena_ctx;
     uint32_t *cache;    /* address for execution; every code pointer points here */
     intptr_t rw_delta;  /* writable alias minus execution address; 0 when mapped directly as RWX */
@@ -1216,8 +1218,6 @@ static inline uint32_t find_memop_in(const struct memop_table *m, uint64_t pc)
 /* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
 static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
 {
-    if (d->direct_arena_base)
-        return APPINE_MEMOP_NONE;
     return find_memop_in(__atomic_load_n(&d->memops, __ATOMIC_ACQUIRE), pc);
 }
 
@@ -2348,7 +2348,9 @@ static inline void dbt_grp_set(struct xlate *x, unsigned idx, int slot)
     dbt_grp_kill_slot(x, slot);
     x->grp_reg[idx] = (int8_t)slot;
     x->grp_used[idx] = ++x->grp_tick;
-    if (idx == 1)
+    if (idx == 0)
+        dbt_arena_t2_kill(x);
+    else if (idx == 1)
         x->tmp_guest[1] = -1;
     else if (idx == 2)
         x->tmp_guest[0] = -1;
@@ -3730,7 +3732,8 @@ bool dbt_member_fits(const struct xlate *x, const struct memop *m, int64_t off);
 int dbt_plan_group(struct xlate *x, const struct memop *lead);
 unsigned dbt_grp_acquire(struct xlate *x, int slot, const struct memop *m, int64_t off,
                          bool can_reload);
-void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg);
+void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg,
+                     uint64_t pc);
 void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int slot);
 
 /* dbt_loop.c: returns the matched loop length in guest words, or zero */

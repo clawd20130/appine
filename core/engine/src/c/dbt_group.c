@@ -1145,7 +1145,8 @@ unsigned dbt_grp_acquire(struct xlate *x, int slot, const struct memop *m, int64
 }
 
 /* A member's (including the leader's) access: host address = base_reg + off, then base writeback */
-void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg)
+void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg,
+                     uint64_t pc)
 {
     unsigned rn = m->rn == 31 ? REG_SP : m->rn, addr = base_reg;
     bool s1 = !m->simd && is_stolen(m->rt), s2 = m->pair && !m->simd && is_stolen(m->rt2);
@@ -1156,6 +1157,7 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
         member_insn(m, 0, &insn);
     }
     if (m->structure) {
+        dbt_record_arena_fault(x, pc, !m->load, 0);
         emit(x, insn | addr << 5);
     } else if (!m->pair) {
         unsigned rt = s1 ? T1 : m->rt;
@@ -1165,6 +1167,7 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
             else
                 emit_load_guest_cached(x, T1, m->rt);
         }
+        dbt_record_arena_fault(x, pc, !m->load, 0);
         emit(x, insn | addr << 5 | rt);
         if (s1 && m->load)
             emit_store_guest_cached(x, T1, m->rt);
@@ -1176,6 +1179,7 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
             if (s2)
                 emit_load_guest_cached(x, T1, m->rt2);
         }
+        dbt_record_arena_fault(x, pc, !m->load, 0);
         emit(x, insn | h2 << 10 | addr << 5 | h1);
         if (m->load) {
             if (s1)
@@ -1206,6 +1210,10 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
             emit_store_guest_cached(x, T0, rn);
         if (rn == REG_SP)
             dbt_sp_moved(x, m->wb_reg ? 1 : m->imm);
+        else if (m->wb_reg)
+            dbt_arena_kill_reg(x, m->rn);
+        else
+            dbt_arena_add_inplace(x, m->rn, m->imm);
     }
     x->st->insns_memory++;
 }
@@ -1286,7 +1294,7 @@ void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int 
     dbt_grp_set(x, 0, slot);
     x->active_groups |= (uint8_t)(1u << slot);
     g->next = 1;
-    dbt_emit_member(x, lead, g->off[0], T2);
+    dbt_emit_member(x, lead, g->off[0], T2, pc);
 }
 
 

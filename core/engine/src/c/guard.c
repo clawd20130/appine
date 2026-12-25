@@ -244,6 +244,30 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
         fault_host_addr >= a->arena_base + a->arena_size + a->guard_bytes)
         return APPINE_ARENA_RECOVER_NONE;
     uint32_t word_off = (uint32_t)((host_pc - a->cache_start) >> 2);
+    if (UNLIKELY(a->nmemop_ranges && word_off >= a->memop_min_word && word_off < a->memop_max_word)) {
+        for (unsigned i = 0; i < a->nmemop_ranges; i++) {
+            const struct appine_arena_memop_range *mr = &a->memop_ranges[i];
+            if (word_off < mr->start_word || word_off >= mr->end_word)
+                continue;
+            uint64_t fb = cpu->dbt_site;
+            if (fb < a->cache_start + 8 || fb >= a->cache_end || (fb & 3u))
+                break;
+            uint64_t gpc = *(const uint64_t *)(uintptr_t)(fb - 8);
+            const ucontext_t *u = (const ucontext_t *)uc;
+            uint32_t skip = a->stolen_mask | (uint32_t)mr->borrow_mask;
+            for (unsigned r = 0; r < 31; r++) {
+                if (!((skip >> r) & 1u))
+                    cpu->x[r] = u->uc_mcontext.regs[r];
+            }
+            cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
+            cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
+            if (cpu->dbt_fp_loaded)
+                save_ucontext_fpsimd(cpu, u);
+            cpu->excl_size = 0;
+            cpu->pc = gpc;
+            return APPINE_ARENA_RECOVER_STEP_TIER0;
+        }
+    }
     const struct appine_arena_fault_entry *e = find_arena_fault(a, word_off);
     if (!e)
         return APPINE_ARENA_RECOVER_NONE;

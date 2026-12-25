@@ -586,6 +586,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                 }
             }
             if (!hit_const) {
+                dbt_grp_kill_reg(x, T2);
                 emit_mov_const(x, T2, addr | x->d->direct_arena_base);
                 dbt_arena_t2_set_const(x, addr);
             }
@@ -2079,7 +2080,7 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
         int slot = x->hoist->step_slot[x->idx];
         int64_t off = x->hoist->step_off[x->idx];
         unsigned base_reg = dbt_grp_acquire(x, slot, m, off, true);
-        dbt_emit_member(x, m, off, base_reg);
+        dbt_emit_member(x, m, off, base_reg, pc);
         x->st->insns_grouped++;
     } else if (x->active_groups && is_grouped_idx(x, x->idx)) {
         bool matched = false;
@@ -2090,7 +2091,7 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
                 continue;
             int64_t off = g->off[g->next++];
             unsigned base_reg = dbt_grp_acquire(x, i, m, off, g->spill);
-            dbt_emit_member(x, m, off, base_reg);
+            dbt_emit_member(x, m, off, base_reg, pc);
             if (g->next >= g->n) {
                 x->active_groups &= (uint8_t)~(1u << i);
                 dbt_grp_kill_slot(x, i);
