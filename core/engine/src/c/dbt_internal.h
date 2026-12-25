@@ -2226,6 +2226,7 @@ static inline void dbt_arena_t2_kill(struct xlate *x)
 {
     x->t2_base_reg = ARENA_T2_NONE;
     x->t2_base_off = 0;
+    x->t2_const_gva = 0;
 }
 
 static inline void dbt_arena_reset(struct xlate *x)

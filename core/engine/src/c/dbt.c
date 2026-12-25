@@ -701,12 +701,13 @@ static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
     int8_t br_t2_reg = has_edge ? x->join_t2_reg[js] : ARENA_T2_NONE;
     if (prev_dead) {
         x->t2_base_reg = br_t2_reg;
-        x->t2_base_off = has_edge ? x->join_t2_off[js] : 0;
-        x->t2_const_gva = has_edge ? x->join_t2_const[js] : 0;
-    } else if (x->t2_base_reg != br_t2_reg ||
-               (x->t2_base_reg == ARENA_T2_CONST
-                    ? x->t2_const_gva != x->join_t2_const[js]
-                    : x->t2_base_off != x->join_t2_off[js])) {
+        x->t2_base_off = br_t2_reg != ARENA_T2_NONE ? x->join_t2_off[js] : 0;
+        x->t2_const_gva = br_t2_reg == ARENA_T2_CONST ? x->join_t2_const[js] : 0;
+    } else if (x->t2_base_reg != ARENA_T2_NONE &&
+               (x->t2_base_reg != br_t2_reg ||
+                (x->t2_base_reg == ARENA_T2_CONST
+                     ? x->t2_const_gva != x->join_t2_const[js]
+                     : x->t2_base_off != x->join_t2_off[js]))) {
         dbt_arena_t2_kill(x);
     }
     uint8_t live_groups = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);

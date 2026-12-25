@@ -1726,10 +1726,11 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
             if (!x->sp_aligned)
                 block_bit_clear(x->join_sp_aligned, jsu);
             x->join_arena_ok[js] &= x->arena_ok_mask;
-            if (x->join_t2_reg[js] != x->t2_base_reg ||
-                (x->join_t2_reg[js] == ARENA_T2_CONST
-                     ? x->join_t2_const[js] != x->t2_const_gva
-                     : x->join_t2_off[js] != x->t2_base_off))
+            if (x->join_t2_reg[js] != ARENA_T2_NONE &&
+                (x->join_t2_reg[js] != x->t2_base_reg ||
+                 (x->join_t2_reg[js] == ARENA_T2_CONST
+                      ? x->join_t2_const[js] != x->t2_const_gva
+                      : x->join_t2_off[js] != x->t2_base_off)))
                 x->join_t2_reg[js] = ARENA_T2_NONE;
             for (unsigned k = 0; k < 3; k++) {
                 if (x->join_grp_reg[js][k] != x->grp_reg[k])

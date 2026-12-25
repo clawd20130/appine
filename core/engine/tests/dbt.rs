@@ -15017,135 +15017,56 @@ fn direct_arena_base_cache_literal_and_sp() {
         unsafe { appine_dbt_code_words_for_test(space.as_raw_ptr()) }
     };
 
-    const ARENA_SIZE: usize = 32 << 30;
-    const GUARD_BYTES: usize = 64 << 10;
-    const CANDIDATES: &[u64] = &[0x40_0000_0000, 0x60_0000_0000, 0x30_0000_0000, 0x20_0000_0000];
-    const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
-    let mut arena_base = 0u64;
-    for &cand in CANDIDATES {
-        let ptr = unsafe {
-            libc::mmap(
-                (cand - GUARD_BYTES as u64) as *mut libc::c_void,
-                ARENA_SIZE + 2 * GUARD_BYTES,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE
-                    | libc::MAP_ANONYMOUS
-                    | libc::MAP_NORESERVE
-                    | MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            )
-        };
-        if ptr != libc::MAP_FAILED && ptr as u64 == cand - GUARD_BYTES as u64 {
-            arena_base = cand;
-            break;
-        }
-        if ptr != libc::MAP_FAILED {
-            unsafe { libc::munmap(ptr, ARENA_SIZE + 2 * GUARD_BYTES) };
-        }
-    }
-    assert_ne!(arena_base, 0, "could not reserve a 32 GiB Direct Arena slot");
-
-    struct ArenaDrop(u64);
-    impl Drop for ArenaDrop {
-        fn drop(&mut self) {
-            unsafe {
-                libc::munmap(
-                    (self.0 - GUARD_BYTES as u64) as *mut libc::c_void,
-                    ARENA_SIZE + 2 * GUARD_BYTES,
-                );
-            }
-        }
-    }
-    let _arena_guard = ArenaDrop(arena_base);
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
 
     const DATA_GVA: u64 = 0x10_0000;
-    let data_len = 4 * PAGE_SIZE as usize;
-    let memfd = unsafe { libc::memfd_create(c"direct-arena-cache-test".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(memfd >= 0);
-    assert_eq!(unsafe { libc::ftruncate(memfd, data_len as libc::off_t) }, 0);
-    let host_data = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            data_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            memfd,
-            0,
-        )
-    };
-    assert_ne!(host_data, libc::MAP_FAILED);
-
-    // Extra 1-page memfd for edge-case mappings (page 0x1000, top page 32 GiB - 4 KiB, literals).
-    let edge_fd = unsafe { libc::memfd_create(c"direct-arena-edge-test".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(edge_fd >= 0);
-    assert_eq!(
-        unsafe { libc::ftruncate(edge_fd, (3 * PAGE_SIZE) as libc::off_t) },
-        0
-    );
-    let edge_host = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            (3 * PAGE_SIZE) as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            edge_fd,
-            0,
-        )
-    };
-    assert_ne!(edge_host, libc::MAP_FAILED);
-
-    // Extra anonymous page mapped ONLY in g.mmu at 32 GiB (0x8_0000_0000) and 64 GiB (0x10_0000_0000)
+    const DATA_PAGES: usize = 4;
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
+    let data = SharedMemfd::new(c"direct-arena-cache-test", DATA_PAGES);
+    let host_data = data.page_ptr(0);
+    // 3-page memfd for edge-case mappings (page 0x1000, top page 32 GiB - 4 KiB, literals).
+    let edge = SharedMemfd::new(c"direct-arena-edge-test", 3);
+    let edge_host = edge.page_ptr(0);
+    // 2 pages mapped ONLY in g.mmu at 32 GiB (0x8_0000_0000) and 64 GiB (0x10_0000_0000)
     // to verify guard-band / >32 GiB Tier 0 fallback reads exact out-of-arena memory!
-    let high_host = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            (2 * PAGE_SIZE) as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(high_host, libc::MAP_FAILED);
-
-    let mirror_rw = |gva: u64, fd: libc::c_int, off: u64, len: usize| {
-        let p = unsafe {
-            libc::mmap(
-                (arena_base + gva) as *mut libc::c_void,
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
-                off as libc::off_t,
-            )
-        };
-        assert_eq!(p, (arena_base + gva) as *mut libc::c_void);
-    };
-    let mirror_none = |gva: u64, len: usize| {
-        let p = unsafe {
-            libc::mmap(
-                (arena_base + gva) as *mut libc::c_void,
-                len,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        assert_eq!(p, (arena_base + gva) as *mut libc::c_void);
-    };
+    let high = SharedMemfd::new(c"direct-arena-high-test", 2);
+    let high_host = high.page_ptr(0);
 
     const LOW_PAGE_GVA: u64 = PAGE_SIZE; // 0x1000
-    const TOP_PAGE_GVA: u64 = (ARENA_SIZE as u64) - PAGE_SIZE; // 32 GiB - 4 KiB
+    const TOP_PAGE_GVA: u64 = (DirectArenaReservation::SIZE as u64) - PAGE_SIZE; // 32 GiB - 4 KiB
     const LIT_CODE_GVA: u64 = 0x20_0000;
-    const HIGH_OVER_32G: u64 = ARENA_SIZE as u64; // 0x8_0000_0000
+    const HIGH_OVER_32G: u64 = DirectArenaReservation::SIZE as u64; // 0x8_0000_0000
     const HIGH_LIT_GVA: u64 = 0x10_0000_0000; // 64 GiB
 
-    mirror_rw(DATA_GVA, memfd, 0, data_len);
-    mirror_rw(LOW_PAGE_GVA, edge_fd, 0, PAGE_SIZE as usize);
-    mirror_rw(TOP_PAGE_GVA, edge_fd, PAGE_SIZE, PAGE_SIZE as usize);
-    mirror_rw(LIT_CODE_GVA, edge_fd, 2 * PAGE_SIZE, PAGE_SIZE as usize);
+    data.mirror_pages(
+        &arena,
+        DATA_GVA,
+        0,
+        DATA_PAGES,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        LOW_PAGE_GVA,
+        0,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        TOP_PAGE_GVA,
+        1,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        LIT_CODE_GVA,
+        2,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
 
     for regs in [DbtRegs::Default, DbtRegs::Go] {
         let space =
@@ -15156,7 +15077,7 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.mmu
                 .map(
                     DATA_GVA,
-                    std::ptr::NonNull::new(host_data.cast()).unwrap(),
+                    data.page_non_null(0),
                     data_len as u64,
                     prot::READ | prot::WRITE,
                 )
@@ -15164,7 +15085,7 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.mmu
                 .map(
                     LOW_PAGE_GVA,
-                    std::ptr::NonNull::new(edge_host.cast()).unwrap(),
+                    edge.page_non_null(0),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -15172,7 +15093,7 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.mmu
                 .map(
                     TOP_PAGE_GVA,
-                    std::ptr::NonNull::new(edge_host.cast::<u8>().add(PAGE_SIZE as usize)).unwrap(),
+                    edge.page_non_null(1),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -15180,8 +15101,7 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.mmu
                 .map(
                     LIT_CODE_GVA,
-                    std::ptr::NonNull::new(edge_host.cast::<u8>().add(2 * PAGE_SIZE as usize))
-                        .unwrap(),
+                    edge.page_non_null(2),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE | prot::EXEC,
                 )
@@ -15189,7 +15109,7 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.mmu
                 .map(
                     HIGH_OVER_32G,
-                    std::ptr::NonNull::new(high_host.cast()).unwrap(),
+                    high.page_non_null(0),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -15197,7 +15117,7 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.mmu
                 .map(
                     HIGH_LIT_GVA,
-                    std::ptr::NonNull::new(high_host.cast::<u8>().add(PAGE_SIZE as usize)).unwrap(),
+                    high.page_non_null(1),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE | prot::EXEC,
                 )
@@ -15249,7 +15169,7 @@ fn direct_arena_base_cache_literal_and_sp() {
         );
 
         // Demand fault on 3rd cached load off same base x0 (page 1 PROT_NONE -> recover -> map -> resume).
-        mirror_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
+        arena.reset_prot_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
         let fault3_prog = CODE + 0x80;
         g.code(
             fault3_prog,
@@ -15277,7 +15197,13 @@ fn direct_arena_base_cache_literal_and_sp() {
         assert_eq!(g.cpu.state().pc, fault3_prog + 8);
         assert_eq!(g.cpu.state().x[1], 0x1000_0000_0000_0000);
         assert_eq!(g.cpu.state().x[2], 0x1000_0000_0000_1111);
-        mirror_rw(DATA_GVA + PAGE_SIZE, memfd, PAGE_SIZE, PAGE_SIZE as usize);
+        data.mirror_pages(
+            &arena,
+            DATA_GVA + PAGE_SIZE,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
         run_to_svc(&mut dbt, &mut g.cpu);
         assert_eq!(g.cpu.state().x[3], 0xfeed_face_dead_beef);
 
@@ -15353,6 +15279,38 @@ fn direct_arena_base_cache_literal_and_sp() {
             assert_eq!(
                 g.cpu.state().x[2], want_x2,
                 "{regs:?} diamond join cond={cond}"
+            );
+        }
+
+        // Forward-branch diamond with T2 unset on branch edge (must not assume T2 valid at join)
+        // and dead fallthrough (`b` before join) propagating branch-edge T2 state cleanly:
+        let join_edge_prog = CODE + 0x1c0;
+        g.code(
+            join_edge_prog,
+            &[
+                0xb400_0045, // [0] cbz x5, +8 -> [2] (T2 == ARENA_T2_NONE on branch edge)
+                0xf940_0001, // [1] ldr x1, [x0, #0] (caches T2 on fallthrough only)
+                0xf940_0002, // [2] join: ldr x2, [x0, #0] (must reload T2 when taken!)
+                0xb400_0065, // [3] cbz x5, +12 -> [6] (carries T2 off = 0)
+                0x9104_0000, // [4] add x0, x0, #0x100 (t2_base_off = +0x100)
+                0x1400_0002, // [5] b +8 -> [7] (dead fallthrough -> prev_dead = true at [6])
+                0xd503_201f, // [6] join_a: nop (prev_dead = true, adopts [3]'s T2 off = 0)
+                0xf940_0004, // [7] join_b: ldr x4, [x0, #0] (meets off=+0x100 vs off=0)
+                SVC,
+            ],
+        );
+        for (cond, want_x4) in [(0u64, 0xdead_beef_cafe_1111), (1u64, 0xdead_beef_cafe_2222)] {
+            g.cpu.state_mut().pc = join_edge_prog;
+            g.cpu.state_mut().x[0] = DATA_GVA + 0x500;
+            g.cpu.state_mut().x[5] = cond;
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(
+                g.cpu.state().x[2], 0xdead_beef_cafe_1111,
+                "{regs:?} join_edge x2 cond={cond}"
+            );
+            assert_eq!(
+                g.cpu.state().x[4], want_x4,
+                "{regs:?} join_edge x4 cond={cond}"
             );
         }
 
@@ -15591,7 +15549,7 @@ fn direct_arena_base_cache_literal_and_sp() {
         }
 
         // Demand fault mid-prologue on 2nd chained `stp [sp, #-16]!` (T2 hit with eff_off = -16!):
-        mirror_none(DATA_GVA, PAGE_SIZE as usize);
+        arena.reset_prot_none(DATA_GVA, PAGE_SIZE as usize);
         let pro_fault_prog = CODE + 0x480;
         g.code(
             pro_fault_prog,
@@ -15625,7 +15583,7 @@ fn direct_arena_base_cache_literal_and_sp() {
             DATA_GVA + PAGE_SIZE,
             "{regs:?} SP writeback must NOT have executed on faulting stp!"
         );
-        mirror_rw(DATA_GVA, memfd, 0, PAGE_SIZE as usize);
+        data.mirror_pages(&arena, DATA_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
         run_to_svc(&mut dbt, &mut g.cpu);
         assert_eq!(g.cpu.state().sp, DATA_GVA + PAGE_SIZE - 16);
         unsafe {
@@ -15702,12 +15660,12 @@ fn direct_arena_base_cache_literal_and_sp() {
         //    and out-of-range M_OFFSET overwrite T0 with `base + disp` and must NEVER treat T0 as
         //    still equal to `base` (neither skipping bounds checks nor caching T2 as `rn`).
         const FAR_OFF_GVA: u64 = DATA_GVA + 0x9000;
-        mirror_rw(FAR_OFF_GVA, memfd, PAGE_SIZE, PAGE_SIZE as usize);
+        data.mirror_pages(&arena, FAR_OFF_GVA, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
         unsafe {
             g.mmu
                 .map(
                     FAR_OFF_GVA,
-                    std::ptr::NonNull::new(host_data.cast::<u8>().add(PAGE_SIZE as usize)).unwrap(),
+                    data.page_non_null(1),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -15832,19 +15790,74 @@ fn direct_arena_base_cache_literal_and_sp() {
             "{regs:?} out-of-range M_OFFSET on stolen base must not poison T2"
         );
 
+        // 10. Direct Arena hot trace compilation (BL/RET inlining + emit_trace_set_lr X30
+        //     invalidation + intra-trace T2 caching). Put the loop in mirrored `LIT_CODE_GVA` so
+        //     `ldr w6, [x30, #0]` inside the callee executes natively off the arena and fails
+        //     immediately if `emit_trace_set_lr` forgets to invalidate cached `T2` for `x30`.
+        let trace_loop = LIT_CODE_GVA + 0x100;
+        let trace_insns: [u32; 8] = [
+            0xaa00_03fe, // mov x30, x0 (x30 = DATA_GVA)
+            0xf940_03c3, // ldr x3, [x30, #0] (caches T2 = x30 | H_BASE)
+            0x9400_000e, // bl +0x38 (trace_callee = trace_loop + 0x40; overwrites x30!)
+            0x8b03_0042, // add x2, x2, x3 (return word at trace_loop + 0xc)
+            0x8b04_0042, // add x2, x2, x4
+            0xf100_0421, // subs x1, x1, #1
+            0x54ff_ff41, // b.ne -24 (trace_loop)
+            SVC,
+        ];
+        let callee_insns: [u32; 5] = [
+            0xb940_03c6, // ldr w6, [x30, #0] (must read 0x8b03_0042, NOT [DATA_GVA]!)
+            0xf940_0404, // ldr x4, [x0, #8]  (caches T2 = x0 | H_BASE)
+            0xf940_0805, // ldr x5, [x0, #16] (T2 hit inside trace)
+            0x8b05_0084, // add x4, x4, x5
+            0xd65f_03c0, // ret
+        ];
+        unsafe {
+            let dp = host_data.cast::<u64>();
+            dp.add(0).write_volatile(3);
+            dp.add(1).write_volatile(5);
+            dp.add(2).write_volatile(7);
+            let lp = edge_host
+                .cast::<u8>()
+                .add(2 * PAGE_SIZE as usize + 0x100)
+                .cast::<u32>();
+            for (i, &w) in trace_insns.iter().enumerate() {
+                lp.add(i).write_volatile(w);
+            }
+            let cp = edge_host
+                .cast::<u8>()
+                .add(2 * PAGE_SIZE as usize + 0x140)
+                .cast::<u32>();
+            for (i, &w) in callee_insns.iter().enumerate() {
+                cp.add(i).write_volatile(w);
+            }
+        }
+        let traces_before = dbt.stats().traces;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = trace_loop;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 5_000;
+            s.x[2] = 0;
+            s.x[6] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert!(
+            dbt.stats().traces > traces_before,
+            "{regs:?} Direct Arena hot BL/RET loop should compile a trace"
+        );
+        assert_eq!(g.cpu.state().x[2], 5_000 * (3 + 5 + 7));
+        assert_eq!(
+            g.cpu.state().x[6],
+            0x8b03_0042,
+            "{regs:?} emit_trace_set_lr must invalidate cached T2 for x30 inside Direct Arena trace"
+        );
+
         if matches!(regs, DbtRegs::Default) {
             eprintln!(
                 "DIRECT_ARENA_JIT_WORDS: struct8={w_struct} stolen4={w_stolen} prologue_epilogue={w_pro} lit4={w_lit}"
             );
         }
-    }
-
-    unsafe {
-        libc::munmap(high_host, (2 * PAGE_SIZE) as usize);
-        libc::munmap(edge_host, (3 * PAGE_SIZE) as usize);
-        libc::close(edge_fd);
-        libc::munmap(host_data, data_len);
-        libc::close(memfd);
     }
 }
 
