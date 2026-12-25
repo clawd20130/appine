@@ -744,6 +744,7 @@ pub(crate) struct NativeLoadSeg {
     pub file_off: u64,
     pub filesz: u64,
     pub prot: u32,
+    pub is_interp: bool,
     pub host_file: Option<Arc<File>>,
     pub fallback_bytes: Option<Vec<u8>>,
 }
@@ -784,7 +785,7 @@ impl<'a> Prepared<'a> {
             ))?;
 
         let mut segments = Vec::new();
-        let mut push_segs = |elf: &Elf<'_>, bias: u64| -> Result<(), LoadError> {
+        let mut push_segs = |elf: &Elf<'_>, bias: u64, is_interp: bool| -> Result<(), LoadError> {
             for s in &elf.segments {
                 let vaddr = bias + s.vaddr;
                 let (host_file, fallback_bytes) = if s.filesz > 0 {
@@ -809,6 +810,7 @@ impl<'a> Prepared<'a> {
                     file_off: s.offset as u64,
                     filesz: s.filesz as u64,
                     prot: s.prot,
+                    is_interp,
                     host_file,
                     fallback_bytes,
                 });
@@ -816,7 +818,7 @@ impl<'a> Prepared<'a> {
             Ok(())
         };
 
-        push_segs(exe, main_bias)?;
+        push_segs(exe, main_bias, false)?;
         let (main_code, main_data) = exe.code_and_data(main_bias);
         let main_entry = main_bias.wrapping_add(exe.entry);
         let main_phdr = main_bias.wrapping_add(exe.phdr_addr);
@@ -842,7 +844,7 @@ impl<'a> Prepared<'a> {
                 .checked_add(ihi)
                 .filter(|&e| e <= crate::native::STACK_TOP - crate::native::STACK_SIZE)
                 .ok_or(LoadError::BadInterpreter("interp exceeds native window"))?;
-            push_segs(&interp, ibias)?;
+            push_segs(&interp, ibias, true)?;
             interp_base = ibias;
             interp_path = Some(path.clone());
             interp_range = Some((ibias + ilo, iend));

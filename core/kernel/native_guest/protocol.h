@@ -60,14 +60,29 @@
 #define MAP_FD_FLAG_PINNED      (1u << 8)
 #define MAP_FD_FLAG_ACK_VA      (1u << 9)
 #define MAP_FD_FLAG_NO_REWRITE  (1u << 10)
+#define MAP_FD_FLAG_EXEC_MEMFD  (1u << 11)
 
-/* BOOT_CMD_GO flag bits encoded in BootMsg.prot */
+/* BOOT_CMD_GO / BOOT_CMD_MAP_SEG flag bits */
 #define BOOT_GO_FLAG_FAST_SVC   (1u << 0)
 
 /* Bootstrap commands over ctrl_sock (before seccomp is armed) */
 #define BOOT_CMD_MAP_SEG        1u
 #define BOOT_CMD_MAP_STACK      2u
 #define BOOT_CMD_GO             3u
+
+/* Pre-forked Zygote spawner protocol (`libappine_native_guest.so --zygote`) */
+#define ZYGOTE_MAGIC            0x41505A47u /* "APZG" */
+#define ZYGOTE_CMD_SPAWN        1u
+
+struct ZygoteReq {
+    uint32_t magic;
+    uint32_t cmd;
+};
+
+struct ZygoteResp {
+    int32_t  child_pid;
+    int32_t  err;
+};
 
 struct BootHello {
     uint32_t magic;
@@ -140,7 +155,10 @@ struct NativeSlot {
     uint32_t _pad1;          /* 452..456 */
     uint64_t _align_v;       /* 456..464 */
     uint64_t v[64];          /* 464..976 (32 x 128-bit NEON regs) */
-    uint64_t _pad2[6];       /* 976..1024 */
+    uint64_t last_map_seq;   /* 976..984: piggybacked VA ack seq (release) */
+    uint64_t last_map_va;    /* 984..992: piggybacked VA result */
+    uint64_t last_map_len;   /* 992..1000: piggybacked aligned len */
+    uint64_t _pad2[3];       /* 1000..1024 */
 };
 
 struct NativeShm {
@@ -152,5 +170,7 @@ _Static_assert(sizeof(struct NativeShmHeader) == 64, "NativeShmHeader must be 64
 _Static_assert(sizeof(struct NativeSlot) == 1024, "NativeSlot must be 1024B");
 _Static_assert(sizeof(struct BootHello) == 48, "BootHello must be 48B");
 _Static_assert(sizeof(struct BootMsg) == 56, "BootMsg must be 56B");
+_Static_assert(sizeof(struct ZygoteReq) == 8, "ZygoteReq must be 8B");
+_Static_assert(sizeof(struct ZygoteResp) == 8, "ZygoteResp must be 8B");
 
 #endif /* APPINE_NATIVE_GUEST_PROTOCOL_H */

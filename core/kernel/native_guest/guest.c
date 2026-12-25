@@ -141,6 +141,7 @@
 
 #define EINTR               4
 #define EIO                 5
+#define EPERM               1
 #define EAGAIN              11
 #define ENOMEM              12
 #define EACCES              13
@@ -415,6 +416,7 @@ static uint32_t g_tls_lock;
 static uint32_t g_mem_lock;
 static uint32_t g_ctrl_lock;
 static uint32_t g_fast_svc_enabled;
+static uint32_t g_memfd_exec_blocked;
 
 static uint64_t g_brk_start;
 static uint64_t g_brk_cur;
@@ -1232,7 +1234,8 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
         }
 
         if (action == ACT_MAP_FD) {
-            /* aux0=addr, aux1=len, aux2=off, aux3=flags, aux_u32=prot|MAP_FD_FLAG_* */
+            /* aux0=addr, aux1=len, aux2=off, aux3=flags, aux4=record_seq, aux_u32=prot|MAP_FD_FLAG_* */
+            uint64_t map_seq = slot->aux4;
             uint8_t dummy = 0;
             int recv_fd = -1;
             int nfds = 0;
@@ -1244,8 +1247,47 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             uint64_t mlen = page_up(aux1);
             if (rr >= 0 && nfds == 1 && recv_fd >= 0) {
                 uint32_t prot = aux_u32 & 7u;
+                int is_exec_memfd = (aux_u32 & MAP_FD_FLAG_EXEC_MEMFD) != 0;
                 lock_acquire(&g_mem_lock);
-                if ((prot & PROT_EXEC) != 0 && (aux3 & MAP_PRIVATE) != 0) {
+                if (is_exec_memfd && (prot & PROT_EXEC) != 0 && (aux3 & MAP_PRIVATE) != 0) {
+                    /* Fast zero-copy path: sealed memfd already holds segment bytes at offset 0.
+                     * Attempt direct PROT_EXEC mmap; if Android 17 SELinux denies it, fall back
+                     * cleanly to anonymous pread_all from the memfd and latch g_memfd_exec_blocked. */
+                    int tried_direct = 0;
+                    if (!__atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED)) {
+                        tried_direct = 1;
+                        map_res = map_guest_region_locked(aux0, mlen, prot, (uint32_t)aux3,
+                                                          recv_fd, 0);
+                    }
+                    if (!tried_direct || map_res == -EACCES || map_res == -EPERM) {
+                        if (tried_direct &&
+                            __atomic_exchange_n(&g_memfd_exec_blocked, 1u, __ATOMIC_RELAXED) == 0) {
+                            debug_err("appine_native_guest: memfd PROT_EXEC denied by SELinux, using anon fallback\n");
+                        }
+                        uint32_t aflags = ((uint32_t)aux3 & (MAP_FIXED | MAP_FIXED_NOREPLACE)) |
+                                          MAP_PRIVATE | MAP_ANONYMOUS;
+                        map_res = map_guest_region_locked(aux0, mlen, PROT_READ | PROT_WRITE,
+                                                          aflags, -1, 0);
+                        lock_release(&g_mem_lock);
+                        if (map_res >= 0) {
+                            long pr = pread_all(recv_fd, (uint8_t *)map_res, aux1, 0);
+                            if (pr < 0) {
+                                lock_acquire(&g_mem_lock);
+                                sc2(SYS_munmap, map_res, (long)mlen);
+                                free_va_record_locked((uint64_t)map_res, mlen);
+                                lock_release(&g_mem_lock);
+                                map_res = pr;
+                            } else {
+                                clear_icache((uint64_t)map_res, mlen);
+                                if (prot != (PROT_READ | PROT_WRITE)) {
+                                    sc3(SYS_mprotect, map_res, (long)mlen, (long)prot);
+                                }
+                            }
+                        }
+                    } else {
+                        lock_release(&g_mem_lock);
+                    }
+                } else if ((prot & PROT_EXEC) != 0 && (aux3 & MAP_PRIVATE) != 0) {
                     /* Android 17 SELinux forbids PROT_EXEC mmap on app_data_file:
                      * map anonymous RW below 256 GiB, pread file contents, patch SVC #0, then mprotect! */
                     uint32_t aflags = ((uint32_t)aux3 & (MAP_FIXED | MAP_FIXED_NOREPLACE)) |
@@ -1290,6 +1332,11 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 slot->aux0 = (uint64_t)map_res;
                 slot->aux1 = mlen;
                 continue;
+            }
+            if (map_seq != 0) {
+                slot->last_map_va = (uint64_t)map_res;
+                slot->last_map_len = mlen;
+                __atomic_store_n(&slot->last_map_seq, map_seq, __ATOMIC_RELEASE);
             }
             __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
             regs->x[0] = (uint64_t)map_res;
@@ -1891,29 +1938,24 @@ static long install_seccomp_ip_filter(void) {
     return sc3(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, (long)&prog);
 }
 
-/* ---- Main bootstrap entry called from _start(initial_sp) ---- */
-void guest_helper_main(uint64_t *init_sp) {
-    /* Parse host auxv from initial Linux stack to capture real AT_HWCAP / AT_HWCAP2 / vDSO */
-    uint64_t argc = init_sp[0];
-    uint64_t *p = init_sp + 1 + argc + 1; /* past argv + NULL */
-    while (*p != 0) p++;                  /* past envp */
-    p++;                                  /* past envp NULL -> auxv */
-
-    uint64_t hwcap = 0, hwcap2 = 0, host_vdso = 0;
-    while (p[0] != AT_NULL) {
-        if (p[0] == AT_HWCAP) hwcap = p[1];
-        else if (p[0] == AT_HWCAP2) hwcap2 = p[1];
-        else if (p[0] == AT_SYSINFO_EHDR) host_vdso = p[1];
-        p += 2;
+static int str_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
     }
+    return *a == *b;
+}
 
+static void guest_bootstrap_and_run(uint64_t hwcap, uint64_t hwcap2, uint64_t host_vdso) {
     g_has_sme = (hwcap2 & HWCAP2_SME_BIT) ? 1u : 0u;
     g_thread_count = 1u;
     g_tls_unique = 1u;
 
-    /* Die immediately if the Appine host process dies unexpectedly (cleared in forked children). */
+    /* Die immediately if parent (Appine or Zygote) dies unexpectedly (cleared in forked children). */
     sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
-    /* Allow parent Appine process to call process_vm_readv/writev even across grandchild forks */
+    /* Allow parent/grandparent Appine process to call process_vm_readv/writev */
     sc6(SYS_prctl, PR_SET_PTRACER, (long)PR_SET_PTRACER_ANY, 0, 0, 0, 0);
 
     /* Map shared memory ring (fd 3) above NATIVE_GUEST_VA_LIMIT */
@@ -2105,4 +2147,98 @@ void guest_helper_main(uint64_t *init_sp) {
 
     /* Jump into guest ARM64 code natively! */
     enter_guest_initial(entry, guest_sp);
+}
+
+/* Single-threaded ~2 MB Zygote loop: forks fresh helpers in <0.3 ms without execve(). */
+static void zygote_loop(uint64_t hwcap, uint64_t hwcap2, uint64_t host_vdso) {
+    sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
+
+    /* Auto-reap all spawned guest helpers immediately on exit (zero host zombies). */
+    struct k_sigaction chld;
+    memset(&chld, 0, sizeof(chld));
+    chld.handler = (void (*)(int, void *, void *))1; /* SIG_IGN */
+    chld.flags = SA_NOCLDWAIT;
+    sc4(SYS_rt_sigaction, SIGCHLD, (long)&chld, 0, 8);
+
+    for (;;) {
+        struct ZygoteReq req;
+        int rfds[2] = { -1, -1 };
+        int nfds = 0;
+        long rr = recv_ctrl(&req, sizeof(req), rfds, 2, &nfds);
+        if (rr <= 0) {
+            if (rfds[0] >= 0) sc1(SYS_close, rfds[0]);
+            if (rfds[1] >= 0) sc1(SYS_close, rfds[1]);
+            sc1(SYS_exit_group, 0);
+        }
+        if (rr != (long)sizeof(req) || req.magic != ZYGOTE_MAGIC ||
+            req.cmd != ZYGOTE_CMD_SPAWN || nfds != 2 || rfds[0] < 0 || rfds[1] < 0) {
+            if (rfds[0] >= 0) sc1(SYS_close, rfds[0]);
+            if (rfds[1] >= 0) sc1(SYS_close, rfds[1]);
+            struct ZygoteResp err_resp = { -1, EINVAL };
+            send_ctrl(&err_resp, sizeof(err_resp));
+            continue;
+        }
+
+        int shm_fd = rfds[0];
+        int ctrl_fd = rfds[1];
+        long fpid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+        if (fpid == 0) {
+            /* Move shm_fd -> 3 and ctrl_fd -> 4 safely (closing inherited zygote socket on fd 4). */
+            int tmp_ctrl = ctrl_fd;
+            if (tmp_ctrl == NATIVE_FD_SHM) {
+                int spare = (shm_fd == 10) ? 11 : 10;
+                tmp_ctrl = (int)sc3(SYS_dup3, ctrl_fd, spare, 0);
+                sc1(SYS_close, ctrl_fd);
+            }
+            if (shm_fd != NATIVE_FD_SHM) {
+                sc3(SYS_dup3, shm_fd, NATIVE_FD_SHM, 0);
+                sc1(SYS_close, shm_fd);
+            }
+            if (tmp_ctrl != NATIVE_FD_CTRL) {
+                sc3(SYS_dup3, tmp_ctrl, NATIVE_FD_CTRL, 0);
+                sc1(SYS_close, tmp_ctrl);
+            }
+            sc3(SYS_close_range, 5, ~0U, 0);
+            guest_bootstrap_and_run(hwcap, hwcap2, host_vdso);
+            sc1(SYS_exit_group, 126);
+        }
+
+        sc1(SYS_close, shm_fd);
+        sc1(SYS_close, ctrl_fd);
+        struct ZygoteResp resp;
+        if (fpid > 0) {
+            resp.child_pid = (int32_t)fpid;
+            resp.err = 0;
+        } else {
+            resp.child_pid = -1;
+            resp.err = (int32_t)(-fpid);
+        }
+        if (send_ctrl(&resp, sizeof(resp)) != (long)sizeof(resp)) {
+            sc1(SYS_exit_group, 0);
+        }
+    }
+}
+
+/* ---- Main bootstrap entry called from _start(initial_sp) ---- */
+void guest_helper_main(uint64_t *init_sp) {
+    /* Parse host argv & auxv from initial Linux stack to capture real AT_HWCAP/AT_HWCAP2/vDSO */
+    uint64_t argc = init_sp[0];
+    const char **argv = (const char **)(init_sp + 1);
+    uint64_t *p = init_sp + 1 + argc + 1; /* past argv + NULL */
+    while (*p != 0) p++;                  /* past envp */
+    p++;                                  /* past envp NULL -> auxv */
+
+    uint64_t hwcap = 0, hwcap2 = 0, host_vdso = 0;
+    while (p[0] != AT_NULL) {
+        if (p[0] == AT_HWCAP) hwcap = p[1];
+        else if (p[0] == AT_HWCAP2) hwcap2 = p[1];
+        else if (p[0] == AT_SYSINFO_EHDR) host_vdso = p[1];
+        p += 2;
+    }
+
+    if (argc >= 2 && str_eq(argv[1], "--zygote")) {
+        zygote_loop(hwcap, hwcap2, host_vdso);
+    }
+
+    guest_bootstrap_and_run(hwcap, hwcap2, host_vdso);
 }

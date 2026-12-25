@@ -4735,6 +4735,33 @@ impl Store {
         self.open_number(data.object, libc::O_RDONLY)
     }
 
+    /// True when an open read-only regular file descriptor in this store is guaranteed to point at
+    /// the canonical non-held backing object with no peer reconciliation needed, allowing private
+    /// read-only mappings (e.g. native `.so` loads) to reuse the existing fd without extra
+    /// `openat` + `flock` + `close` syscalls.
+    pub(crate) fn can_reuse_readonly_mapping_fd(&self, ino: Ino) -> bool {
+        if self.is_ephemeral(ino) {
+            return false;
+        }
+        let commits = &self.meta.commits;
+        let users = commits.users_state();
+        if !(self.joined && users == Commits::FIRST_USER && self.snapshot_at.get().is_none()) {
+            return false;
+        }
+        let unchanged = self
+            .changed_backings
+            .borrow()
+            .as_ref()
+            .is_some_and(|changed| !changed.contains(&ino));
+        if !unchanged {
+            return false;
+        }
+        let ok = self
+            .with_row(ino, |st, data| st.nlink > 0 && data.held.is_none())
+            .unwrap_or(false);
+        ok && commits.users_state() == users
+    }
+
     /// Select and pin the backing for a private or shared VMA. EAGAIN asks the caller to
     /// split a held file. An unlinked object without a name uses its existing descriptor.
     pub(crate) fn mapping_object(

@@ -245,7 +245,13 @@ pub(super) fn mmap(
                 let vfs = cx.vfs()?;
                 let ino = *ino;
                 let tmpfs_dev = f.node().and_then(|n| vfs.mapped_tmpfs_dev(&n, ino));
-                if !f.pseudo {
+                let reuse_native_ro = cx.task.native_exec.get()
+                    && !shared
+                    && !f.pseudo
+                    && !f.writable()
+                    && tmpfs_dev.is_none()
+                    && vfs.store().can_reuse_readonly_mapping_fd(ino);
+                if !f.pseudo && !reuse_native_ro {
                     drop(f);
                     let writable = shared && may_write;
                     mapping_object = loop {
@@ -267,6 +273,8 @@ pub(super) fn mmap(
                         };
                         fd = object.as_raw_fd();
                     }
+                } else {
+                    drop(f);
                 }
                 if let Some(dev) = tmpfs_dev {
                     let mapping = crate::vfs::TmpfsMapping::new(vfs, dev, ino, fd)?;
@@ -388,7 +396,7 @@ pub(super) fn mmap(
     if cx.task.native_exec.get() {
         let mut nb = cx.task.native.borrow_mut();
         if let Some(nt) = nb.as_mut() {
-            let label_owned = label.map(|(name, ino)| (name.map(|n| n.to_vec()), ino));
+            let mut label_owned = label.map(|(name, ino)| (name.map(|n| n.to_vec()), ino));
             if let Some(mapping) = gpu_mapping {
                 let (host_fd, off) = mapping.backing_fd().ok_or(Errno::ENODEV)?;
                 nt.stage_map_fd(
@@ -400,9 +408,40 @@ pub(super) fn mmap(
                     off,
                     label_owned,
                     Some(mapping),
+                    false,
                 )?;
             } else if let Some((host_fd, off, _may_write)) = file {
-                nt.stage_map_fd(host_fd, addr, len, prot, flags, off, label_owned, None)?;
+                let aligned = len.checked_next_multiple_of(PAGE_SIZE).unwrap_or(0);
+                let scan_fast_svc = crate::native::should_scan_fast_svc_lib(
+                    label_owned.as_ref().and_then(|(n, _)| n.as_deref()),
+                );
+                let inline_fixed_label = if crate::native::map_fd_ack_mode(
+                    flags,
+                    addr,
+                    aligned,
+                    false,
+                    label_owned.is_some(),
+                ) == crate::native::MapAckMode::InlineFixed
+                {
+                    label_owned.take()
+                } else {
+                    None
+                };
+                nt.stage_map_fd(
+                    host_fd,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    off,
+                    label_owned,
+                    None,
+                    scan_fast_svc,
+                )?;
+                if let Some((name, ino)) = inline_fixed_label {
+                    cx.mm_mut()
+                        .native_record_map(addr, aligned, off, name, ino, None);
+                }
             } else {
                 nt.stage_map_anon(addr, len, prot, flags);
             }
