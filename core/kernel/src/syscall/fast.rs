@@ -58,6 +58,7 @@
 //! host memory ([`Mm::sync`](crate::mm::Mm::sync)), just as for guest code's own memory accesses.
 //! It is not marked while sleeping, and after waking it no longer accesses guest memory.
 
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -71,7 +72,7 @@ use super::fs::{
 };
 use super::{PATH_MAX, SysResult};
 use crate::errno::Errno;
-use crate::fd::{FastInetFd, FastPipeFd, FastTtyFd};
+use crate::fd::{FastInetFd, FastPipeFd, FastRoReg, FastTtyFd};
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
@@ -97,15 +98,295 @@ enum Done {
     LeftGuest(SysResult),
 }
 
+const MAX_OVL_STAT_ENTRIES: usize = 8192;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OvlStatKey {
+    pub root_mnt: u64,
+    pub root_ovl: u64,
+    pub cwd_ovl: u64,
+    pub uid: u32,
+    pub euid: u32,
+    pub fsuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub fsgid: u32,
+    pub groups_hash: u64,
+    pub caps: u64,
+    pub nr: u16,
+    pub arg2_key: u32,
+    pub arg3_key: u32,
+    pub path: Box<[u8]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OvlStatVal {
+    Err(Errno),
+    OkNoOut,
+    OkBytes(Box<[u8]>),
+}
+
+pub(crate) struct OverlayStatCache {
+    epoch: AtomicU64,
+    inner: RwLock<OvlStatCacheInner>,
+}
+
+struct OvlStatCacheInner {
+    epoch: u64,
+    paths: HashMap<OvlStatKey, OvlStatVal>,
+    fstats: HashMap<(u64, u64), [u8; 128]>,
+}
+
+impl OvlStatCacheInner {
+    fn sync_epoch(&mut self, cur: u64) -> bool {
+        if self.epoch > cur {
+            return false;
+        }
+        if self.epoch < cur {
+            self.paths.clear();
+            self.fstats.clear();
+            self.epoch = cur;
+        }
+        true
+    }
+}
+
+impl OverlayStatCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(1),
+            inner: RwLock::new(OvlStatCacheInner {
+                epoch: 1,
+                paths: HashMap::new(),
+                fstats: HashMap::new(),
+            }),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn get(&self, key: &OvlStatKey) -> Option<OvlStatVal> {
+        let cur = self.epoch.load(Ordering::Acquire);
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        if guard.epoch != cur {
+            return None;
+        }
+        guard.paths.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&self, key: OvlStatKey, val: OvlStatVal) {
+        let cur = self.epoch.load(Ordering::Acquire);
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if !guard.sync_epoch(cur) {
+            return;
+        }
+        if guard.paths.len() >= MAX_OVL_STAT_ENTRIES {
+            guard.paths.clear();
+        }
+        guard.paths.insert(key, val);
+    }
+
+    pub(crate) fn get_fstat(&self, mnt: u64, ovl: u64) -> Option<[u8; 128]> {
+        let cur = self.epoch.load(Ordering::Acquire);
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        if guard.epoch != cur {
+            return None;
+        }
+        guard.fstats.get(&(mnt, ovl)).copied()
+    }
+
+    pub(crate) fn insert_fstat(&self, mnt: u64, ovl: u64, st: [u8; 128]) {
+        let cur = self.epoch.load(Ordering::Acquire);
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if !guard.sync_epoch(cur) {
+            return;
+        }
+        if guard.fstats.len() >= MAX_OVL_STAT_ENTRIES {
+            guard.fstats.clear();
+        }
+        guard.fstats.insert((mnt, ovl), st);
+    }
+}
+
+/// Dynamic/pseudo/mount prefixes whose metadata can change without regular FS mutations and
+/// therefore must never be served from [`OverlayStatCache`]. Also rejects unnormalized paths
+/// (`//`, `/.`, `/..`) so traversal into volatile mounts cannot bypass prefix checks.
+pub(crate) fn is_volatile_ovl_path(path: &[u8]) -> bool {
+    if path.windows(2).any(|w| w == b"//")
+        || path
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"." || seg == b"..")
+    {
+        return true;
+    }
+    const PREFIXES: &[&[u8]] = &[
+        b"/proc",
+        b"/sys",
+        b"/dev",
+        b"/run",
+        b"/tmp",
+        b"/mnt",
+        b"/var/run",
+        b"/var/lock",
+        b"/var/tmp",
+        b"/etc/mtab",
+    ];
+    for p in PREFIXES {
+        if path == *p || (path.starts_with(p) && path.get(p.len()) == Some(&b'/')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Relative-path equivalent of [`is_volatile_ovl_path`]: rejects unnormalized segments (`//`, `.`,
+/// `..`) and top-level volatile mount prefixes (`proc`, `sys`, `dev`, `run`, `tmp`, `mnt`,
+/// `var/run`, `var/lock`, `var/tmp`, `etc/mtab`, `lock`) that could land on a pseudo/volatile mount
+/// from `/` or `/var`.
+pub(crate) fn is_volatile_rel_ovl_path(path: &[u8]) -> bool {
+    if path.windows(2).any(|w| w == b"//")
+        || path
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"." || seg == b"..")
+    {
+        return true;
+    }
+    const PREFIXES: &[&[u8]] = &[
+        b"proc",
+        b"sys",
+        b"dev",
+        b"run",
+        b"tmp",
+        b"mnt",
+        b"var/run",
+        b"var/lock",
+        b"var/tmp",
+        b"etc/mtab",
+        b"lock",
+    ];
+    for p in PREFIXES {
+        if path == *p || (path.starts_with(p) && path.get(p.len()) == Some(&b'/')) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn hash_cred_groups(groups: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (groups.len() as u64);
+    for &g in groups {
+        h ^= u64::from(g);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+pub(crate) fn is_non_fs_mutating_syscall(nr: u64, a: &[u64; 6]) -> bool {
+    match nr {
+        17
+        | 19..=25
+        | 43
+        | 44
+        | 48
+        | 57
+        | 59
+        | 61
+        | 62
+        | 63
+        | 65
+        | 67
+        | 69
+        | 72
+        | 73
+        | 78
+        | 79
+        | 80
+        | 85..=87
+        | 90
+        | 93..=96
+        | 98..=103
+        | 107..=111
+        | 113..=115
+        | 122..=124
+        | 129..=139
+        | 160
+        | 163
+        | 165..=169
+        | 172..=179
+        | 198
+        | 199
+        | 201..=212
+        | 214
+        | 216
+        | 233
+        | 242
+        | 260
+        | 261
+        | 278
+        | 279
+        | 283
+        | 291
+        | 293
+        | 436
+        | 439
+        | 441 => true,
+        220 => (a[0] & (libc::CLONE_NEWNS as u64)) == 0,
+        222 => {
+            let prot = a[2] as u32;
+            let flags = a[3] as u32;
+            (prot & (libc::PROT_WRITE as u32)) == 0 || (flags & (libc::MAP_SHARED as u32)) == 0
+        }
+        226 => (a[2] as u32 & (libc::PROT_WRITE as u32)) == 0,
+        56 => {
+            let flags = a[2] as u32;
+            (flags & (libc::O_ACCMODE as u32 | libc::O_CREAT as u32 | libc::O_TRUNC as u32)) == 0
+        }
+        _ => false,
+    }
+}
+
+/// Recorded OverlayFS container root/cwd/cred identity for BKL-free [`OverlayStatCache`] lookup.
+#[derive(Clone, Copy)]
+struct OvlPaths {
+    root_mnt: u64,
+    root_ovl: u64,
+    cwd_ovl: Option<u64>,
+    uid: u32,
+    euid: u32,
+    fsuid: u32,
+    gid: u32,
+    egid: u32,
+    fsgid: u32,
+    groups_hash: u64,
+    caps: u64,
+}
+
+/// Outcome of a BKL-free native path-stat / `fstat` syscall ([`Fast::native_syscall`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeFastOut {
+    /// No output buffer needs copying to guest memory.
+    None,
+    /// Host wrote `len` bytes to the caller's inline output buffer, to be copied to guest `va`.
+    Inline { va: u64, len: usize },
+}
+
 /// The state a thread records for syscalls without the BKL.
 pub(crate) struct Fast {
     /// [`Shared::fast_epoch`] when recorded.
     epoch: u64,
     fd_epoch: Arc<AtomicU64>,
     fd_epoch_seen: u64,
+    ro_reg_epoch: Arc<AtomicU64>,
+    ro_reg_epoch_seen: u64,
     pipes: Vec<Option<FastPipeFd>>,
     ttys: Vec<Option<FastTtyFd>>,
     inets: Vec<Option<FastInetFd>>,
+    ro_regs: Vec<Option<FastRoReg>>,
     /// Soft `RLIMIT_NOFILE` of the thread group, checked by BKL-free `ppoll`; invalidated on
     /// `RLIMIT_NOFILE` updates via [`Shared::fast_epoch`].
     nofile_soft: u64,
@@ -117,6 +398,9 @@ pub(crate) struct Fast {
     /// None when paths cannot be resolved without the BKL (the credentials need search-permission
     /// checks, or the root is not in the store).
     paths: Option<Paths>,
+    /// Present when `fs.root` is an OverlayFS container root (for example, an OCI container) in
+    /// the initial user namespace, enabling BKL-free [`OverlayStatCache`] lookups.
+    ovl: Option<OvlPaths>,
     /// The thread's own tid (execve may take over the main thread's; [`Shared::fast_epoch`] changes
     /// then too).
     tid: Tid,
@@ -191,6 +475,27 @@ impl Fast {
             }
             _ => None,
         };
+        let ovl = match (&t.vfs, &fs.root) {
+            (Some(_), &Node::Overlay(root_mnt, root_ovl)) if cred.in_init_user_ns() => {
+                Some(OvlPaths {
+                    root_mnt: u64::from(root_mnt),
+                    root_ovl,
+                    cwd_ovl: match fs.cwd {
+                        Node::Overlay(m, id) if m == root_mnt => Some(id),
+                        _ => None,
+                    },
+                    uid: cred.ruid,
+                    euid: cred.euid,
+                    fsuid: cred.fsuid,
+                    gid: cred.rgid,
+                    egid: cred.egid,
+                    fsgid: cred.fsgid,
+                    groups_hash: hash_cred_groups(&cred.groups),
+                    caps: cred.cap_effective,
+                })
+            }
+            _ => None,
+        };
         let (pgid, nofile_soft, ns_tgid, ns_ppid, ns_tid) = {
             let group = t.group.borrow();
             (
@@ -206,13 +511,17 @@ impl Fast {
             epoch,
             fd_epoch: fds.pipe_epoch().clone(),
             fd_epoch_seen: fds.pipe_epoch().load(Ordering::Acquire),
+            ro_reg_epoch: fds.ro_reg_epoch().clone(),
+            ro_reg_epoch_seen: fds.ro_reg_epoch().load(Ordering::Acquire),
             pipes: fds.fast_pipes(),
             ttys: fds.fast_ttys(),
             inets: fds.fast_inets(),
+            ro_regs: fds.fast_ro_regs(),
             nofile_soft,
             pgid,
             traced: crate::debug::tracing(),
             paths,
+            ovl,
             tid: task.tid.get(),
             ns_tgid,
             ns_ppid,
@@ -244,6 +553,287 @@ impl Fast {
             self.pipes = fds.fast_pipes();
             self.ttys = fds.fast_ttys();
             self.inets = fds.fast_inets();
+        }
+        let reg_epoch = fds.ro_reg_epoch();
+        let reg_seen = reg_epoch.load(Ordering::Acquire);
+        if reg_seen != self.ro_reg_epoch_seen || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch) {
+            self.ro_reg_epoch = reg_epoch.clone();
+            self.ro_reg_epoch_seen = reg_seen;
+            self.ro_regs = fds.fast_ro_regs();
+        }
+    }
+
+    /// Builds an [`OvlStatKey`] for an OverlayFS container path-stat/readlink/access syscall
+    /// when eligible for [`OverlayStatCache`].
+    pub(crate) fn ovl_cache_key(
+        &self,
+        nr: u64,
+        args: &[u64; 6],
+        inline_path: Option<&[u8]>,
+    ) -> Option<OvlStatKey> {
+        let ovl = self.ovl?;
+        let path = inline_path?;
+        if path.is_empty() || path.len() >= 256 {
+            return None;
+        }
+        let dirfd = args[0] as i32;
+        let cwd_ovl = if path[0] == b'/' {
+            if is_volatile_ovl_path(path) {
+                return None;
+            }
+            0
+        } else if dirfd == AT_FDCWD {
+            if is_volatile_rel_ovl_path(path) {
+                return None;
+            }
+            ovl.cwd_ovl?
+        } else {
+            return None;
+        };
+
+        let (arg2_key, arg3_key) = match nr {
+            48 => (args[2] as u32, 0),
+            439 => (args[2] as u32, args[3] as u32),
+            78 => {
+                if (args[3] as isize) <= 0 {
+                    return None;
+                }
+                (0, 0)
+            }
+            79 => (args[3] as u32, 0),
+            291 => {
+                let mask = args[3] as u32;
+                if mask & super::fs::STATX_MNT_ID_UNIQUE != 0 {
+                    return None;
+                }
+                (args[2] as u32, mask)
+            }
+            _ => return None,
+        };
+
+        Some(OvlStatKey {
+            root_mnt: ovl.root_mnt,
+            root_ovl: ovl.root_ovl,
+            cwd_ovl,
+            uid: ovl.uid,
+            euid: ovl.euid,
+            fsuid: ovl.fsuid,
+            gid: ovl.gid,
+            egid: ovl.egid,
+            fsgid: ovl.fsgid,
+            groups_hash: ovl.groups_hash,
+            caps: ovl.caps,
+            nr: nr as u16,
+            arg2_key,
+            arg3_key,
+            path: path.to_vec().into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn is_traced(&self) -> bool {
+        self.traced
+    }
+
+    pub(crate) fn native_syscall(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        nr: u64,
+        args: &[u64; 6],
+        inline_path: Option<&[u8]>,
+        out_buf: &mut [u8; 512],
+    ) -> Option<(SysResult, NativeFastOut)> {
+        if self.traced
+            || task.syscall_traced.load(Ordering::Relaxed)
+            || task.stepping.load(Ordering::Relaxed)
+            || task.seccomp_on.load(Ordering::Relaxed)
+            || shared.fast_epoch() != self.epoch
+        {
+            return None;
+        }
+        if nr == 80 {
+            if self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen {
+                return None;
+            }
+            let fd = usize::try_from(args[0] as i32).ok()?;
+            return match (*self.ro_regs.get(fd)?)? {
+                FastRoReg::Store(ino) => {
+                    let p = self.paths.as_ref()?;
+                    let st = p.vfs.stat_ino(ino)?;
+                    let enc = encode_stat(&st, ROOT_DEV);
+                    out_buf[..128].copy_from_slice(&enc);
+                    Some((
+                        Ok(0),
+                        NativeFastOut::Inline {
+                            va: args[1],
+                            len: 128,
+                        },
+                    ))
+                }
+                FastRoReg::Overlay { mnt, ovl } if self.ovl.is_some() => {
+                    let enc = shared.ovl_stat().get_fstat(mnt, ovl)?;
+                    out_buf[..128].copy_from_slice(&enc);
+                    Some((
+                        Ok(0),
+                        NativeFastOut::Inline {
+                            va: args[1],
+                            len: 128,
+                        },
+                    ))
+                }
+                FastRoReg::Overlay { .. } => None,
+            };
+        }
+        // OverlayFS container path-stat cache (BKL-free RwLock read).
+        if self.paths.is_none() {
+            let key = self.ovl_cache_key(nr, args, inline_path)?;
+            let val = shared.ovl_stat().get(&key)?;
+            return match val {
+                OvlStatVal::Err(e) => Some((Err(e), NativeFastOut::None)),
+                OvlStatVal::OkNoOut => Some((Ok(0), NativeFastOut::None)),
+                OvlStatVal::OkBytes(bytes) => match nr {
+                    78 => {
+                        let size = args[3] as usize;
+                        let n = bytes.len().min(size).min(out_buf.len());
+                        out_buf[..n].copy_from_slice(&bytes[..n]);
+                        Some((
+                            Ok(n as u64),
+                            NativeFastOut::Inline {
+                                va: args[2],
+                                len: n,
+                            },
+                        ))
+                    }
+                    79 if bytes.len() == 128 => {
+                        out_buf[..128].copy_from_slice(&bytes);
+                        Some((
+                            Ok(0),
+                            NativeFastOut::Inline {
+                                va: args[2],
+                                len: 128,
+                            },
+                        ))
+                    }
+                    291 if bytes.len() == 256 => {
+                        out_buf[..256].copy_from_slice(&bytes);
+                        Some((
+                            Ok(0),
+                            NativeFastOut::Inline {
+                                va: args[4],
+                                len: 256,
+                            },
+                        ))
+                    }
+                    _ => None,
+                },
+            };
+        }
+        let p = self.paths.as_ref()?;
+
+        let path = inline_path?;
+        if path.is_empty() {
+            return None;
+        }
+        let dirfd = args[0] as i32;
+        let cwd = match path[0] {
+            b'/' => p.root,
+            _ if dirfd == AT_FDCWD => p.cwd?,
+            _ => return None,
+        };
+
+        match nr {
+            48 | 439 => {
+                let amode = args[2] as u32;
+                let flags = if nr == 439 { args[3] as u32 } else { 0 };
+                faccessat_flags(amode, flags).ok()?;
+                let cred = if flags & AT_EACCESS != 0 {
+                    p.eaccess_cred
+                } else {
+                    p.access_cred
+                };
+                let res = p.vfs.access(
+                    p.root,
+                    cwd,
+                    path,
+                    amode,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                    cred,
+                )?;
+                Some((res.map(|()| 0), NativeFastOut::None))
+            }
+            78 => {
+                let buf_va = args[2];
+                let size = args[3] as usize;
+                if size as isize <= 0 {
+                    return None;
+                }
+                let cap = size.min(out_buf.len());
+                let n =
+                    match p
+                        .vfs
+                        .readlink(p.root, cwd, path, &mut out_buf[..cap], p.eaccess_cred)?
+                    {
+                        Ok(n) => n,
+                        Err(e) => return Some((Err(e), NativeFastOut::None)),
+                    };
+                if n == out_buf.len() && size > out_buf.len() {
+                    return None;
+                }
+                Some((Ok(n as u64), NativeFastOut::Inline { va: buf_va, len: n }))
+            }
+            79 => {
+                let buf_va = args[2];
+                let flags = args[3] as u32;
+                newfstatat_flags(flags).ok()?;
+                let st = match p.vfs.stat(
+                    p.root,
+                    cwd,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                    p.eaccess_cred,
+                )? {
+                    Ok(st) => st,
+                    Err(e) => return Some((Err(e), NativeFastOut::None)),
+                };
+                let enc = encode_stat(&st, ROOT_DEV);
+                out_buf[..128].copy_from_slice(&enc);
+                Some((
+                    Ok(0),
+                    NativeFastOut::Inline {
+                        va: buf_va,
+                        len: 128,
+                    },
+                ))
+            }
+            291 => {
+                let flags = args[2] as u32;
+                let mask = args[3] as u32;
+                let buf_va = args[4];
+                if mask & super::fs::STATX_MNT_ID_UNIQUE != 0 {
+                    return None;
+                }
+                let flags = statx_flags(flags, mask).ok()?;
+                let st = match p.vfs.stat(
+                    p.root,
+                    cwd,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                    p.eaccess_cred,
+                )? {
+                    Ok(st) => st,
+                    Err(e) => return Some((Err(e), NativeFastOut::None)),
+                };
+                let enc = encode_statx(&encode_stat(&st, ROOT_DEV), ROOT_MOUNT, st.btime_ns);
+                out_buf[..256].copy_from_slice(&enc);
+                Some((
+                    Ok(0),
+                    NativeFastOut::Inline {
+                        va: buf_va,
+                        len: 256,
+                    },
+                ))
+            }
+            _ => None,
         }
     }
 
@@ -4079,5 +4669,343 @@ mod tests {
                 fs::close(cx, fd).unwrap();
             }
         });
+    }
+
+    #[test]
+    fn native_fast_path_syscalls_and_fstat_use_inline_buffers_and_invalidate_cleanly() {
+        use crate::vfs::store::ROOT;
+
+        let fx = VfsFastFixture::new("native-fast-inline");
+        let shared = fx.shared.clone();
+        let path_addr = fx.page;
+        let buf_addr = fx.page + 0x400;
+
+        let (task, mut fast, fd) = {
+            let k = shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+            let vfs = cx.vfs().unwrap();
+            let store = vfs.store();
+            let dir = store.mkdir(ROOT, b"etc", 0o755, 0, 0).unwrap();
+            let (f_ino, _) = store.create_file(dir, b"demo.conf", 0o644, 0, 0).unwrap();
+            let l_ino = store
+                .symlink(dir, b"demo.link", b"/etc/demo.conf", 0, 0)
+                .unwrap();
+            let _ = store.stat(ROOT).unwrap();
+            let _ = store.readdir(ROOT).unwrap();
+            let _ = store.stat(dir).unwrap();
+            let _ = store.readdir(dir).unwrap();
+            let _ = store.stat(f_ino).unwrap();
+            let _ = store.stat(l_ino).unwrap();
+            let _ = store.readlink(l_ino).unwrap();
+
+            write_cstr(&cx, path_addr, b"/etc/demo.conf");
+            let fd = super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, 0, 0).unwrap() as i32;
+            let fast = Fast::new(&shared, cx.task, cx.t);
+            (task.clone(), fast, fd)
+        };
+
+        let mut out = [0u8; 512];
+
+        // 1. faccessat (48) & faccessat2 (439): hit for existing file and ENOENT for missing file
+        let res = fast
+            .native_syscall(
+                &shared,
+                &task,
+                48,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .expect("faccessat fast hit");
+        assert_eq!(res, (Ok(0), NativeFastOut::None));
+
+        let res_missing = fast
+            .native_syscall(
+                &shared,
+                &task,
+                439,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+                Some(b"/etc/does-not-exist"),
+                &mut out,
+            )
+            .expect("faccessat2 negative cache hit");
+        assert_eq!(res_missing, (Err(Errno::ENOENT), NativeFastOut::None));
+
+        // 2. newfstatat (79): writes 128-byte stat inline without BKL
+        let res_stat = fast
+            .native_syscall(
+                &shared,
+                &task,
+                79,
+                &[AT_FDCWD as i64 as u64, path_addr, buf_addr, 0, 0, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .expect("newfstatat fast hit");
+        assert_eq!(
+            res_stat,
+            (
+                Ok(0),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 128
+                }
+            )
+        );
+        let stat_bytes = out[..128].to_vec();
+
+        // 3. statx (291): writes 256-byte statx inline without BKL
+        let res_statx = fast
+            .native_syscall(
+                &shared,
+                &task,
+                291,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0x7ff, buf_addr, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .expect("statx fast hit");
+        assert_eq!(
+            res_statx,
+            (
+                Ok(0),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 256
+                }
+            )
+        );
+
+        // 4. readlinkat (78): writes target bytes inline without BKL
+        let res_rl = fast
+            .native_syscall(
+                &shared,
+                &task,
+                78,
+                &[AT_FDCWD as i64 as u64, path_addr, buf_addr, 256, 0, 0],
+                Some(b"/etc/demo.link"),
+                &mut out,
+            )
+            .expect("readlinkat fast hit");
+        assert_eq!(
+            res_rl,
+            (
+                Ok(14),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 14
+                }
+            )
+        );
+        assert_eq!(&out[..14], b"/etc/demo.conf");
+
+        // 5. fstat (80) on read-only regular fd: writes identical 128-byte stat inline
+        let res_fstat = fast
+            .native_syscall(
+                &shared,
+                &task,
+                80,
+                &[fd as u64, buf_addr, 0, 0, 0, 0],
+                None,
+                &mut out,
+            )
+            .expect("fstat fast hit");
+        assert_eq!(
+            res_fstat,
+            (
+                Ok(0),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 128
+                }
+            )
+        );
+        assert_eq!(&out[..128], stat_bytes.as_slice());
+
+        // 6. Epoch invalidation (e.g. chdir / chroot) forces clean fallback until refresh
+        shared.fast_changed();
+        assert!(
+            fast.native_syscall(
+                &shared,
+                &task,
+                48,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .is_none()
+        );
+
+        // 7. Unlinking /etc/demo.conf invalidates VFS cache cleanly after refresh
+        {
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let _ = super::super::fs::close(&mut cx, fd);
+            let dir = cx
+                .vfs()
+                .unwrap()
+                .store()
+                .lookup(ROOT, b"etc")
+                .unwrap()
+                .unwrap();
+            cx.vfs().unwrap().store().unlink(dir, b"demo.conf").unwrap();
+            fast.refresh(&shared, cx.task, cx.t);
+        }
+        let after_unlink = fast.native_syscall(
+            &shared,
+            &task,
+            48,
+            &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+            Some(b"/etc/demo.conf"),
+            &mut out,
+        );
+        // Must either report ENOENT or fall back (never stale Ok(0)!)
+        assert_ne!(after_unlink, Some((Ok(0), NativeFastOut::None)));
+    }
+
+    #[test]
+    fn overlay_stat_cache_serves_positive_and_negative_entries_and_invalidates_on_mutation() {
+        let cache = OverlayStatCache::new();
+        let key_ok = OvlStatKey {
+            root_mnt: 7,
+            root_ovl: 42,
+            cwd_ovl: 0,
+            uid: 1000,
+            euid: 1000,
+            fsuid: 1000,
+            gid: 1000,
+            egid: 1000,
+            fsgid: 1000,
+            groups_hash: hash_cred_groups(&[44, 107]),
+            caps: 0,
+            nr: 79,
+            arg2_key: 0,
+            arg3_key: 0,
+            path: b"/usr/lib/libQt6Core.so.6".to_vec().into_boxed_slice(),
+        };
+        let key_enoent = OvlStatKey {
+            path: b"/usr/share/icons/missing.svg".to_vec().into_boxed_slice(),
+            nr: 48,
+            ..key_ok.clone()
+        };
+
+        assert!(cache.get(&key_ok).is_none());
+        let stat_bytes = vec![0xABu8; 128];
+        cache.insert(
+            key_ok.clone(),
+            OvlStatVal::OkBytes(stat_bytes.clone().into_boxed_slice()),
+        );
+        cache.insert(key_enoent.clone(), OvlStatVal::Err(Errno::ENOENT));
+
+        match cache.get(&key_ok) {
+            Some(OvlStatVal::OkBytes(b)) => assert_eq!(&*b, stat_bytes.as_slice()),
+            other => panic!("expected OkBytes hit, got {other:?}"),
+        }
+        assert_eq!(cache.get(&key_enoent), Some(OvlStatVal::Err(Errno::ENOENT)));
+
+        // Different supplementary groups or fsuid/fsgid must not hit the same entry
+        let key_diff_groups = OvlStatKey {
+            groups_hash: hash_cred_groups(&[44]),
+            ..key_ok.clone()
+        };
+        assert!(cache.get(&key_diff_groups).is_none());
+        let key_diff_fsuid = OvlStatKey {
+            fsuid: 0,
+            ..key_ok.clone()
+        };
+        assert!(cache.get(&key_diff_fsuid).is_none());
+
+        // Any FS mutation bumps generation and invalidates all cached overlay entries immediately
+        cache.invalidate();
+        assert!(cache.get(&key_ok).is_none());
+        assert!(cache.get(&key_enoent).is_none());
+
+        // Volatile/pseudo paths and unnormalized traversal paths must never be cached
+        assert!(is_volatile_ovl_path(b"/proc/self/exe"));
+        assert!(is_volatile_ovl_path(b"//proc/self/exe"));
+        assert!(is_volatile_ovl_path(b"/./tmp/foo"));
+        assert!(is_volatile_ovl_path(b"/usr/../proc/self/exe"));
+        assert!(is_volatile_ovl_path(b"/etc/mtab"));
+        assert!(is_volatile_ovl_path(b"/var/lock/subsys"));
+        assert!(is_volatile_ovl_path(b"/dev/dri/renderD128"));
+        assert!(is_volatile_ovl_path(b"/run/user/1000/wayland-0"));
+        assert!(is_volatile_ovl_path(b"/tmp/foo"));
+        assert!(!is_volatile_ovl_path(b"/usr/lib/libQt6Core.so.6"));
+        assert!(!is_volatile_ovl_path(b"/home/user/.config/kdeglobals"));
+        assert!(is_volatile_rel_ovl_path(b"proc/self/exe"));
+        assert!(is_volatile_rel_ovl_path(b"tmp/foo"));
+        assert!(is_volatile_rel_ovl_path(b"run/user/1000/wayland-0"));
+        assert!(is_volatile_rel_ovl_path(b"lock/subsys"));
+        assert!(is_volatile_rel_ovl_path(b"usr//lib/libfoo.so"));
+        assert!(is_volatile_rel_ovl_path(b"./foo"));
+        assert!(is_volatile_rel_ovl_path(b"a/../b"));
+        assert!(!is_volatile_rel_ovl_path(b"usr/lib/libQt6Core.so.6"));
+
+        let zero = [0u64; 6];
+        assert!(!is_non_fs_mutating_syscall(200, &zero));
+        assert!(!is_non_fs_mutating_syscall(29, &zero));
+        assert!(!is_non_fs_mutating_syscall(215, &zero));
+        assert!(!is_non_fs_mutating_syscall(280, &zero));
+        assert!(!is_non_fs_mutating_syscall(435, &zero));
+        assert!(is_non_fs_mutating_syscall(17, &zero));
+        assert!(is_non_fs_mutating_syscall(19, &zero));
+        assert!(is_non_fs_mutating_syscall(22, &zero));
+        assert!(is_non_fs_mutating_syscall(279, &zero));
+        assert!(is_non_fs_mutating_syscall(441, &zero));
+        assert!(is_non_fs_mutating_syscall(
+            226,
+            &[0, 4096, (libc::PROT_READ | libc::PROT_EXEC) as u64, 0, 0, 0]
+        ));
+        assert!(!is_non_fs_mutating_syscall(
+            226,
+            &[
+                0,
+                4096,
+                (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                0,
+                0,
+                0
+            ]
+        ));
+        assert!(!is_non_fs_mutating_syscall(
+            220,
+            &[libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0]
+        ));
+        assert!(is_non_fs_mutating_syscall(
+            220,
+            &[libc::CLONE_VM as u64, 0, 0, 0, 0, 0]
+        ));
+
+        let fake_fstat = [0xCDu8; 128];
+        cache.insert_fstat(7, 99, fake_fstat);
+        assert_eq!(cache.get_fstat(7, 99), Some(fake_fstat));
+        cache.invalidate();
+        assert_eq!(cache.get_fstat(7, 99), None);
+        assert!(!is_non_fs_mutating_syscall(
+            222,
+            &[
+                0,
+                4096,
+                libc::PROT_WRITE as u64,
+                libc::MAP_SHARED as u64,
+                3,
+                0
+            ]
+        ));
+        assert!(is_non_fs_mutating_syscall(
+            222,
+            &[
+                0,
+                4096,
+                (libc::PROT_READ | libc::PROT_EXEC) as u64,
+                libc::MAP_PRIVATE as u64,
+                3,
+                0
+            ]
+        ));
     }
 }

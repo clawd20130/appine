@@ -67,6 +67,11 @@ const MAP_FD_FLAG_ACK_VA: u32 = 1 << 9;
 const MAP_FD_FLAG_NO_REWRITE: u32 = 1 << 10;
 const MAP_FD_FLAG_EXEC_MEMFD: u32 = 1 << 11;
 
+const NATIVE_INLINE_PATH_MAX: usize = 256;
+const NATIVE_INLINE_OUT_MAX: usize = 512;
+const INLINE_FLAG_PATH_VALID: u32 = 1 << 0;
+const INLINE_FLAG_OUT_VALID: u32 = 1 << 1;
+
 const BOOT_GO_FLAG_FAST_SVC: u32 = 1 << 0;
 
 const BOOT_CMD_MAP_SEG: u32 = 1;
@@ -193,6 +198,14 @@ struct NativeSlot {
     last_map_va: u64,
     last_map_len: u64,
     _pad2: [u64; 3],
+
+    inline_path_len: u16,
+    inline_out_len: u16,
+    inline_flags: u32,
+    inline_out_va: u64,
+    inline_path: [u8; NATIVE_INLINE_PATH_MAX],
+    inline_out: [u8; NATIVE_INLINE_OUT_MAX],
+    _pad3: [u8; 2048 - 1808],
 }
 
 #[repr(C)]
@@ -202,7 +215,7 @@ struct NativeShm {
 }
 
 const _: () = assert!(std::mem::size_of::<NativeShmHeader>() == 64);
-const _: () = assert!(std::mem::size_of::<NativeSlot>() == 1024);
+const _: () = assert!(std::mem::size_of::<NativeSlot>() == 2048);
 const _: () = assert!(std::mem::size_of::<BootHello>() == 48);
 const _: () = assert!(std::mem::size_of::<BootMsg>() == 56);
 const _: () = assert!(std::mem::size_of::<ZygoteReq>() == 8);
@@ -2369,7 +2382,12 @@ struct MapAck {
 }
 
 /// Runs a native guest thread until it exits or execs back into DBT.
-pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> NativeExit {
+pub(crate) fn run_loop(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    cpu: &mut Cpu,
+    fast: &mut crate::syscall::fast::Fast,
+) -> NativeExit {
     let entry = |doing, pc| Entry {
         tid: task.tid.get(),
         tgid: task.tgid,
@@ -2411,8 +2429,10 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                     c.gid_out(c.rgid),
                     c.gid_out(c.egid),
                 ]);
+                fast.refresh(shared, task, &st);
             }
             let slot = unsafe { proc.shm.slot_mut(slot_idx) };
+            slot.inline_flags = 0;
             slot.action = ACT_RESUME;
             slot.ret = 0;
             wake_guest_slot(slot);
@@ -2459,9 +2479,64 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
             task.sync.set_native_ids(proc.host_pid(), htid);
         }
 
-        let (op, nr, fault_addr, fault_code, fault_esr, kick_restart, old_pc, old_sp) = {
+        // BKL-free fast path for native path-stat and read-only fstat syscalls using inline buffers.
+        {
+            let slot = proc.shm.slot(slot_idx);
+            if slot.op == RPC_SYSCALL
+                && matches!(slot.nr, 48 | 78 | 79 | 80 | 291 | 439)
+                && !task.killed.get()
+            {
+                let args = slot.args;
+                let nr = slot.nr;
+                let inline_path = if (slot.inline_flags & INLINE_FLAG_PATH_VALID) != 0
+                    && (slot.inline_path_len as usize) < NATIVE_INLINE_PATH_MAX
+                {
+                    Some(&slot.inline_path[..slot.inline_path_len as usize])
+                } else {
+                    None
+                };
+                let mut out_buf = [0u8; NATIVE_INLINE_OUT_MAX];
+                if let Some((res, out)) =
+                    fast.native_syscall(shared, task, nr, &args, inline_path, &mut out_buf)
+                {
+                    let slot_mut = unsafe { proc.shm.slot_mut(slot_idx) };
+                    slot_mut.ret = match res {
+                        Ok(v) => v,
+                        Err(e) => e.to_syscall_return(),
+                    };
+                    match out {
+                        crate::syscall::fast::NativeFastOut::Inline { va, len }
+                            if res.is_ok() && len > 0 && len <= NATIVE_INLINE_OUT_MAX =>
+                        {
+                            slot_mut.inline_out[..len].copy_from_slice(&out_buf[..len]);
+                            slot_mut.inline_out_len = len as u16;
+                            slot_mut.inline_out_va = va;
+                            slot_mut.inline_flags = INLINE_FLAG_OUT_VALID;
+                        }
+                        _ => {
+                            slot_mut.inline_out_len = 0;
+                            slot_mut.inline_flags = 0;
+                        }
+                    }
+                    slot_mut.action = ACT_RESUME;
+                    wake_guest_slot(slot_mut);
+                    continue;
+                }
+            }
+        }
+
+        let (op, nr, fault_addr, fault_code, fault_esr, kick_restart, old_pc, old_sp, inline_hint) = {
             let slot = proc.shm.slot(slot_idx);
             load_slot_into_cpu(slot, cpu.state_mut());
+            let hint = if slot.op == RPC_SYSCALL
+                && (slot.inline_flags & INLINE_FLAG_PATH_VALID) != 0
+                && (slot.inline_path_len as usize) < NATIVE_INLINE_PATH_MAX
+                && matches!(slot.nr, 48 | 56 | 78 | 79 | 291 | 439)
+            {
+                Some((slot.args[1], slot.inline_path, slot.inline_path_len))
+            } else {
+                None
+            };
             (
                 slot.op,
                 slot.nr,
@@ -2471,6 +2546,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                 slot.aux0,
                 slot.pc,
                 slot.sp,
+                hint,
             )
         };
 
@@ -2518,7 +2594,81 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
             } else {
                 match op {
                     RPC_SYSCALL => {
+                        *cx.task.native_inline_path.borrow_mut() = inline_hint;
+                        *cx.task.native_last_stat_out.borrow_mut() = None;
+                        cx.task.native_last_stat_ovl_mnt.set(None);
                         let f = syscall::dispatch(&mut cx, cpu);
+                        *cx.task.native_inline_path.borrow_mut() = None;
+                        let stat_out = cx.task.native_last_stat_out.borrow_mut().take();
+                        let stat_ovl_mnt = cx.task.native_last_stat_ovl_mnt.take();
+                        let cache_eligible = !fast.is_traced()
+                            && !cx.task.syscall_traced.load(Ordering::Relaxed)
+                            && !cx.task.stepping.load(Ordering::Relaxed)
+                            && !cx.task.seccomp_on.load(Ordering::Relaxed);
+                        if cache_eligible
+                            && matches!(f, Flow::Continue)
+                            && nr == 80
+                            && cpu.state().x[0] == 0
+                            && cx.cred().in_init_user_ns()
+                            && let Some(bytes) = stat_out.as_deref()
+                            && let Ok(arr) = <[u8; 128]>::try_from(bytes)
+                            && let Ok(file) = cx.fds().get(proc.shm.slot(slot_idx).args[0] as i32)
+                        {
+                            let fb = file.borrow();
+                            if !fb.pseudo
+                                && !fb.writable()
+                                && matches!(fb.kind, crate::fd::FileKind::Regular { .. })
+                                && let Some(ovl) = fb.ovl
+                            {
+                                shared.ovl_stat().insert_fstat(u64::from(fb.mnt), ovl, arr);
+                            }
+                        }
+                        if cache_eligible
+                            && matches!(f, Flow::Continue)
+                            && matches!(nr, 48 | 78 | 79 | 291 | 439)
+                            && let Some((_, ref pbuf, plen)) = inline_hint
+                            && let Some(key) = fast.ovl_cache_key(
+                                nr,
+                                &proc.shm.slot(slot_idx).args,
+                                Some(&pbuf[..plen as usize]),
+                            )
+                        {
+                            let raw_ret = cpu.state().x[0] as i64;
+                            if (-4095..0).contains(&raw_ret) {
+                                let err = Errno((-raw_ret) as i32);
+                                if matches!(
+                                    err,
+                                    Errno::ENOENT
+                                        | Errno::ENOTDIR
+                                        | Errno::EACCES
+                                        | Errno::EINVAL
+                                        | Errno::ELOOP
+                                ) {
+                                    shared
+                                        .ovl_stat()
+                                        .insert(key, crate::syscall::fast::OvlStatVal::Err(err));
+                                }
+                            } else if raw_ret >= 0 && stat_ovl_mnt == Some(key.root_mnt) {
+                                match nr {
+                                    48 | 439 if raw_ret == 0 => {
+                                        shared
+                                            .ovl_stat()
+                                            .insert(key, crate::syscall::fast::OvlStatVal::OkNoOut);
+                                    }
+                                    78 | 79 | 291 => {
+                                        if let Some(bytes) = stat_out {
+                                            shared.ovl_stat().insert(
+                                                key,
+                                                crate::syscall::fast::OvlStatVal::OkBytes(
+                                                    bytes.into_boxed_slice(),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         // Refresh cached credential IDs after any cred/ns-mutating syscall.
                         if matches!(nr, 144..=152 | 97 | 268)
                             && let Some(nt) = cx.task.native.borrow().as_ref()
@@ -2563,10 +2713,13 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         .as_ref()
                         .is_none_or(|n| !n.is_vfork_child);
                 crate::syscall::flush_at_exit(&mut cx);
-            } else if let Flow::Continue = flow
-                && let Some(nt) = cx.task.native.borrow_mut().as_mut()
-            {
-                pending_action = nt.pending_action.take();
+            } else if let Flow::Continue = flow {
+                fast.refresh(shared, cx.task, cx.t);
+                if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
+                    pending_action = nt.pending_action.take();
+                }
+            } else if let Flow::Exec = flow {
+                fast.refresh(shared, cx.task, cx.t);
             }
             flow
         });
@@ -2746,6 +2899,8 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                             let redirected = (op == RPC_SYSCALL && nr == 139)
                                 || cur.pc != old_pc
                                 || cur.sp != old_sp;
+                            slot.inline_flags = 0;
+                            slot.inline_out_len = 0;
                             if redirected {
                                 store_cpu_into_slot(cur, slot);
                                 slot.action = if op == RPC_SYSCALL && nr == 139 {
@@ -2789,6 +2944,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         );
                     }
                     let slot = unsafe { proc.shm.slot_mut(slot_idx) };
+                    slot.inline_flags = 0;
                     slot.action = ACT_RESUME;
                     slot.ret = map_res as u64;
                     wake_guest_slot(slot);
@@ -2828,6 +2984,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         return NativeExit::Exit;
                     }
                     let slot = unsafe { proc.shm.slot_mut(slot_idx) };
+                    slot.inline_flags = 0;
                     slot.action = ACT_RESUME;
                     slot.ret = child_vtid as u64;
                     wake_guest_slot(slot);

@@ -117,7 +117,13 @@ struct NativeShmHeader {
     uint64_t reserved[3];    /* offset 40..64 */
 };
 
-/* Exactly 1024 bytes, 64-byte aligned per thread slot. */
+/* Inline short-path & fast-stat result buffer constants in NativeSlot */
+#define NATIVE_INLINE_PATH_MAX  256u
+#define NATIVE_INLINE_OUT_MAX   512u
+#define INLINE_FLAG_PATH_VALID  (1u << 0)
+#define INLINE_FLAG_OUT_VALID   (1u << 1)
+
+/* Exactly 2048 bytes, 64-byte aligned per thread slot. */
 struct NativeSlot {
     /* Cache line 0 (0..64): hot synchronization & opcode */
     uint32_t state;
@@ -159,6 +165,15 @@ struct NativeSlot {
     uint64_t last_map_va;    /* 984..992: piggybacked VA result */
     uint64_t last_map_len;   /* 992..1000: piggybacked aligned len */
     uint64_t _pad2[3];       /* 1000..1024 */
+
+    /* Inline path & BKL-free fast-stat output buffers (1024..2048) */
+    uint16_t inline_path_len;               /* 1024..1026: 0..=255 bytes excl. NUL */
+    uint16_t inline_out_len;                /* 1026..1028: host -> guest output len */
+    uint32_t inline_flags;                  /* 1028..1032: INLINE_FLAG_* */
+    uint64_t inline_out_va;                 /* 1032..1040: guest dst VA for inline_out */
+    uint8_t  inline_path[NATIVE_INLINE_PATH_MAX]; /* 1040..1296 */
+    uint8_t  inline_out[NATIVE_INLINE_OUT_MAX];   /* 1296..1808 */
+    uint8_t  _pad3[2048 - 1808];            /* 1808..2048 */
 };
 
 struct NativeShm {
@@ -167,7 +182,7 @@ struct NativeShm {
 };
 
 _Static_assert(sizeof(struct NativeShmHeader) == 64, "NativeShmHeader must be 64B");
-_Static_assert(sizeof(struct NativeSlot) == 1024, "NativeSlot must be 1024B");
+_Static_assert(sizeof(struct NativeSlot) == 2048, "NativeSlot must be 2048B");
 _Static_assert(sizeof(struct BootHello) == 48, "BootHello must be 48B");
 _Static_assert(sizeof(struct BootMsg) == 56, "BootMsg must be 56B");
 _Static_assert(sizeof(struct ZygoteReq) == 8, "ZygoteReq must be 8B");

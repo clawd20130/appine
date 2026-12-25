@@ -443,6 +443,8 @@ pub(crate) struct Kernel {
     /// Shared with [`Shared::shutting_down`]: mirrors `self.shutting_down` for lock-free host
     /// console readers.
     shutting_down_flag: Arc<AtomicBool>,
+    /// Shared with [`Shared::ovl_stat`]: generation-invalidated OverlayFS path-stat cache.
+    ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
 }
 
 // SAFETY: Kernel and the Rc/RefCell in it are accessed only while holding the BKL (the
@@ -568,6 +570,7 @@ impl Kernel {
             consoles_out: Arc::new(RwLock::new(BTreeMap::new())),
             console_meta_epoch: Arc::new(AtomicU64::new(1)),
             shutting_down_flag: Arc::new(AtomicBool::new(false)),
+            ovl_stat: Arc::new(crate::syscall::fast::OverlayStatCache::new()),
         }
     }
 
@@ -576,6 +579,7 @@ impl Kernel {
     /// writes).
     pub fn fast_changed(&self) {
         self.fast.fetch_add(1, Ordering::Release);
+        self.ovl_stat.invalidate();
     }
 
     /// Invalidates cached host-console `ConsoleRead` metadata (`password_input`, `fg_pgrp`,
@@ -1087,6 +1091,9 @@ pub(crate) struct Shared {
     /// The sharded futex wait queues. No-BKL futexes (`syscall::fast`) lock only the relevant
     /// bucket; bucket locks may also be taken while holding the BKL, but never the reverse.
     futexes: Futexes,
+    /// Generation-invalidated BKL-free cache for OverlayFS path-stat/readlink/access lookups
+    /// inside container root filesystems.
+    ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
 }
 
 /// Borrowed handle to [`Shared::futexes`]. Implements `Drop` so callers written against the
@@ -1110,6 +1117,7 @@ impl Shared {
         let consoles_out = kernel.consoles_out.clone();
         let console_meta_epoch = kernel.console_meta_epoch.clone();
         let shutting_down = kernel.shutting_down_flag.clone();
+        let ovl_stat = kernel.ovl_stat.clone();
         Shared {
             kernel: Mutex::new(kernel),
             hold: Hold::default(),
@@ -1124,6 +1132,7 @@ impl Shared {
             console_meta_epoch,
             shutting_down,
             futexes: Futexes::new(),
+            ovl_stat,
         }
     }
 
@@ -1230,6 +1239,15 @@ impl Shared {
     /// Called while holding the BKL.
     pub fn fast_changed(&self) {
         self.fast.fetch_add(1, Ordering::Release);
+        self.ovl_stat.invalidate();
+    }
+
+    pub fn ovl_stat(&self) -> &crate::syscall::fast::OverlayStatCache {
+        &self.ovl_stat
+    }
+
+    pub fn invalidate_ovl_stat(&self) {
+        self.ovl_stat.invalidate();
     }
 
     /// The number of [`Shared::fast_changed`] calls.

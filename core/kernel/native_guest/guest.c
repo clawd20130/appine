@@ -17,10 +17,15 @@
 #include <stdint.h>
 
 /* ---- AArch64 Linux syscall numbers ---- */
+#define SYS_faccessat       48
+#define SYS_openat          56
 #define SYS_close           57
 #define SYS_read            63
 #define SYS_write           64
 #define SYS_pread64         67
+#define SYS_readlinkat      78
+#define SYS_newfstatat      79
+#define SYS_fstat           80
 #define SYS_exit            93
 #define SYS_exit_group      94
 #define SYS_set_tid_address 96
@@ -58,10 +63,12 @@
 #define SYS_madvise         233
 #define SYS_seccomp         277
 #define SYS_membarrier      283
+#define SYS_statx           291
 #define SYS_rseq            293
 #define SYS_clone3          435
 #define SYS_dup3            24
 #define SYS_close_range     436
+#define SYS_faccessat2      439
 
 /* ---- Linux ABI constants ---- */
 #define PAGE_SIZE           4096ULL
@@ -302,6 +309,11 @@ extern void enter_guest_initial(uint64_t entry, uint64_t guest_sp) __attribute__
 extern long host_clone_thread(uint64_t flags, void *child_stack_top,
                               void (*fn)(void *), void *arg) __attribute__((visibility("hidden")));
 extern void jump_guest_regs(const struct GuestStartRegs *regs) __attribute__((noreturn, visibility("hidden")));
+extern const uint8_t uaccess_safe_start[] __attribute__((visibility("hidden")));
+extern const uint8_t uaccess_safe_end[] __attribute__((visibility("hidden")));
+extern void uaccess_fault_resume(void) __attribute__((visibility("hidden")));
+extern long safe_copy_cstr_from_guest(uint64_t src_va, uint8_t *dst, size_t max_len) __attribute__((visibility("hidden")));
+extern long safe_copy_to_guest(uint64_t dst_va, const uint8_t *src, size_t len) __attribute__((visibility("hidden")));
 
 /* ---- Raw syscalls ---- */
 static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -1183,6 +1195,23 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     slot->args[4] = a4;
     slot->args[5] = a5;
     slot->aux0 = kick_restart;
+    slot->inline_flags = 0;
+    slot->inline_path_len = 0;
+    slot->inline_out_len = 0;
+    slot->inline_out_va = 0;
+    if (op == RPC_SYSCALL &&
+        (nr == SYS_faccessat || nr == SYS_openat || nr == SYS_readlinkat ||
+         nr == SYS_newfstatat || nr == SYS_statx || nr == SYS_faccessat2)) {
+        if (a1 >= NATIVE_GUEST_VA_MIN && a1 < NATIVE_GUEST_VA_LIMIT) {
+            uint64_t rem = NATIVE_GUEST_VA_LIMIT - a1;
+            size_t avail = (rem < NATIVE_INLINE_PATH_MAX) ? (size_t)rem : (size_t)NATIVE_INLINE_PATH_MAX;
+            long plen = safe_copy_cstr_from_guest(a1, slot->inline_path, avail);
+            if (plen >= 0 && plen < (long)NATIVE_INLINE_PATH_MAX) {
+                slot->inline_path_len = (uint16_t)plen;
+                slot->inline_flags = INLINE_FLAG_PATH_VALID;
+            }
+        }
+    }
     save_regs_to_slot(slot, regs);
 
     for (;;) {
@@ -1199,6 +1228,16 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             if (op == RPC_FORK_DONE && ret == 0) {
                 /* Fork child: refresh guest_tid from shared header */
                 tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
+            }
+            if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) != 0) {
+                uint16_t olen = slot->inline_out_len;
+                uint64_t ova = slot->inline_out_va;
+                if (olen > 0 && olen <= NATIVE_INLINE_OUT_MAX) {
+                    if (!in_guest_va(ova, olen) ||
+                        safe_copy_to_guest(ova, slot->inline_out, olen) != 0) {
+                        ret = (uint64_t)(-EFAULT);
+                    }
+                }
             }
             __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
             if (op == RPC_SYSCALL || op == RPC_FORK_DONE || op == RPC_VFORK_WAIT ||
@@ -1865,6 +1904,13 @@ static void sigusr2_handler(int sig, void *si_ptr, void *uc_ptr) {
 static void fault_handler(int sig, void *si_ptr, void *uc_ptr) {
     struct k_siginfo *si = (struct k_siginfo *)si_ptr;
     struct k_ucontext *uc = (struct k_ucontext *)uc_ptr;
+    /* Recover cleanly from expected guest-pointer faults inside safe_copy_* helpers. */
+    if ((sig == SIGSEGV || sig == SIGBUS) &&
+        uc->mcontext.pc >= (uint64_t)(uintptr_t)&uaccess_safe_start &&
+        uc->mcontext.pc < (uint64_t)(uintptr_t)&uaccess_safe_end) {
+        uc->mcontext.pc = (uint64_t)(uintptr_t)&uaccess_fault_resume;
+        return;
+    }
     if (uc->mcontext.pc >= NATIVE_GUEST_VA_LIMIT) {
         debug_err("appine_native_guest: fatal host fault inside helper\n");
         sc1(SYS_exit_group, 128 + sig);

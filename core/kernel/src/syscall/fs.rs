@@ -8171,6 +8171,11 @@ pub(super) fn faccessat(
         flags,
         flags & AT_SYMLINK_NOFOLLOW == 0,
     )?;
+    if cx.task.native_exec.get()
+        && let Node::Overlay(mnt, _) = node
+    {
+        cx.task.native_last_stat_ovl_mnt.set(Some(u64::from(mnt)));
+    }
     if let Node::Fuse(_, f) = node {
         let vfs = cx.vfs()?;
         let kind = vfs.kind(&cx.view(&vfs), &node)?;
@@ -8357,7 +8362,7 @@ pub(super) fn getcwd(cx: &mut Cx<'_>, buf: u64, size: u64) -> SysResult {
     if (size as usize) < path.len() {
         return Err(Errno::ERANGE);
     }
-    cx.mm().write(UserSlice::new(buf, path.len()), &path)?;
+    cx.write_user(UserSlice::new(buf, path.len()), &path)?;
     Ok(path.len() as u64)
 }
 
@@ -8383,13 +8388,21 @@ pub(super) fn readlinkat(
     } else {
         cx.fds().get(dirfd)?.borrow().node().ok_or(Errno::ENOENT)?
     };
+    if cx.task.native_exec.get()
+        && let Node::Overlay(mnt, _) = node
+    {
+        cx.task.native_last_stat_ovl_mnt.set(Some(u64::from(mnt)));
+    }
     let vfs = cx.vfs()?;
     let target = match vfs.readlink(&cx.view(&vfs), &node) {
         Err(e) if empty && e == Errno::EINVAL => return Err(Errno::ENOENT),
         r => r?,
     };
     let n = target.len().min(size);
-    cx.mm().write(UserSlice::new(buf, n), &target[..n])?;
+    cx.write_user(UserSlice::new(buf, n), &target[..n])?;
+    if cx.task.native_exec.get() && target.len() < 512 {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(target);
+    }
     Ok(n as u64)
 }
 
@@ -8403,7 +8416,11 @@ pub(super) fn newfstatat(
     newfstatat_flags(flags)?;
     let path = read_path(cx, path)?;
     let (st, _) = stat_at(cx, dirfd, &path, flags, &mut StatxExtra::default())?;
-    put(cx, buf, st).map(|()| 0)
+    put(cx, buf, st)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(st.to_vec());
+    }
+    Ok(0)
 }
 
 /// Linux 6.1's vfs_fstatat accepts all sync bits through vfs_statx. Only the statx syscall
@@ -8457,12 +8474,12 @@ pub(super) fn statx(
     } else {
         (u64::from(mnt_id), STATX_MNT_ID)
     };
-    put(
-        cx,
-        buf,
-        encode_statx_attrs(&st, id, bit, extra.inode_flags, extra.btime_ns),
-    )
-    .map(|()| 0)
+    let encoded = encode_statx_attrs(&st, id, bit, extra.inode_flags, extra.btime_ns);
+    put(cx, buf, encoded)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(encoded.to_vec());
+    }
+    Ok(0)
 }
 
 /// The `flags` and `mask` checks of statx; returns the flags for [`stat_at`].
@@ -8556,6 +8573,11 @@ fn stat_at(
                 flags,
                 flags & AT_SYMLINK_NOFOLLOW == 0,
             )?;
+            if cx.task.native_exec.get()
+                && let Node::Overlay(mnt, _) = node
+            {
+                cx.task.native_last_stat_ovl_mnt.set(Some(u64::from(mnt)));
+            }
             let (st, mnt) = node_stat(cx, &node, extra)?;
             Ok((owner_out(cx, st), mnt))
         })
@@ -8564,6 +8586,9 @@ fn stat_at(
 
 pub(super) fn fstat(cx: &mut Cx<'_>, fd: i32, buf: u64) -> SysResult {
     let st = owner_out(cx, file_stat(cx, &cx.fds().get(fd)?)?);
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(st.to_vec());
+    }
     put(cx, buf, st).map(|()| 0)
 }
 

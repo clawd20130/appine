@@ -507,3 +507,68 @@ native_fast_svc_entry:
     ldp  x28, x29, [x17, #224]
     ret                              /* jumps to stub_i + 16 -> restores x17, x16, x30, sp -> b S+4 */
 .size native_fast_svc_entry, . - native_fast_svc_entry
+
+/* ============================================================================
+ * Fault-safe guest memory copy helpers (extable-guarded by fault_handler)
+ * Any SIGSEGV/SIGBUS between uaccess_safe_start and uaccess_safe_end resumes
+ * at uaccess_fault_resume returning -1 instead of crashing the helper.
+ * ============================================================================ */
+.balign 4
+.global uaccess_safe_start
+.hidden uaccess_safe_start
+uaccess_safe_start:
+
+/* long safe_copy_cstr_from_guest(uint64_t src_va, uint8_t *dst, size_t max_len)
+ * Copies NUL-terminated string from guest src_va into dst (strictly < max_len bytes excl. NUL).
+ * Returns length (>= 0) on success, or -1 on fault or if length >= max_len. */
+.global safe_copy_cstr_from_guest
+.hidden safe_copy_cstr_from_guest
+.type safe_copy_cstr_from_guest, %function
+safe_copy_cstr_from_guest:
+    mov  x3, #0
+1:
+    cmp  x3, x2
+    b.hs 2f
+    ldrb w4, [x0, x3]
+    strb w4, [x1, x3]
+    cbz  w4, 3f
+    add  x3, x3, #1
+    b    1b
+2:
+    mov  x0, #-1
+    ret
+3:
+    mov  x0, x3
+    ret
+.size safe_copy_cstr_from_guest, . - safe_copy_cstr_from_guest
+
+/* long safe_copy_to_guest(uint64_t dst_va, const uint8_t *src, size_t len)
+ * Copies len bytes from src into guest dst_va. Returns 0 on success, -1 on fault. */
+.global safe_copy_to_guest
+.hidden safe_copy_to_guest
+.type safe_copy_to_guest, %function
+safe_copy_to_guest:
+    mov  x3, #0
+1:
+    cmp  x3, x2
+    b.hs 2f
+    ldrb w4, [x1, x3]
+    strb w4, [x0, x3]
+    add  x3, x3, #1
+    b    1b
+2:
+    mov  x0, #0
+    ret
+.size safe_copy_to_guest, . - safe_copy_to_guest
+
+.global uaccess_safe_end
+.hidden uaccess_safe_end
+uaccess_safe_end:
+
+.global uaccess_fault_resume
+.hidden uaccess_fault_resume
+.type uaccess_fault_resume, %function
+uaccess_fault_resume:
+    mov  x0, #-1
+    ret
+.size uaccess_fault_resume, . - uaccess_fault_resume

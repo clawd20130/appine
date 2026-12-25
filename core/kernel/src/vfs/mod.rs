@@ -1649,6 +1649,15 @@ impl Cached {
         }
     }
 
+    /// Reads cached metadata for an already-open regular inode in `ROOT_MOUNT` without the BKL.
+    pub(crate) fn stat_ino(&self, ino: Ino) -> Option<Stat> {
+        let r = self.meta.reader()?;
+        if r.attrs(ino)?.flags & store::inode_flags::STATX != 0 {
+            return None;
+        }
+        r.stat(ino)
+    }
+
     /// Resolves `path` without following a trailing symlink and copies up to `buf.len()` bytes of
     /// its target into `buf` (truncated as `readlinkat(2)` does), returning the bytes copied.
     /// Returns `None` on a cache miss, mount crossing, group/ACL directory search check, or empty

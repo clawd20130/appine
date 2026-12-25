@@ -303,6 +303,17 @@ pub(crate) struct Task {
     pub(crate) native_exec: Cell<bool>,
     /// Per-thread native execution handle (accessed only by the owning thread).
     pub(crate) native: std::cell::RefCell<Option<crate::native::NativeThread>>,
+    /// Inline short-path hint copied by `guest.c` into `NativeSlot` for the current RPC syscall
+    /// (`(guest_va, path_bytes, len)`), avoiding `process_vm_readv` on BKL path syscalls (`openat`,
+    /// cache-miss `statx`/`readlinkat`/`faccessat`). Cleared immediately after `syscall::dispatch`.
+    pub(crate) native_inline_path: std::cell::RefCell<Option<(u64, [u8; 256], u16)>>,
+    /// Exact encoded stat/statx/readlink bytes written by the last BKL `fs` syscall on a native
+    /// thread, captured to populate `Shared::ovl_stat` without extra `process_vm_readv`.
+    pub(crate) native_last_stat_out: std::cell::RefCell<Option<Vec<u8>>>,
+    /// OverlayFS mount ID of the final resolved `Node::Overlay` in the last BKL stat/access/readlink
+    /// syscall on a native thread, preventing symlinks or submounts escaping OverlayFS from being
+    /// inserted into `Shared::ovl_stat`.
+    pub(crate) native_last_stat_ovl_mnt: Cell<Option<u64>>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -416,6 +427,9 @@ impl Task {
             last_ro_regular_fd: Cell::new(None),
             native_exec: Cell::new(false),
             native: std::cell::RefCell::new(None),
+            native_inline_path: std::cell::RefCell::new(None),
+            native_last_stat_out: std::cell::RefCell::new(None),
+            native_last_stat_ovl_mnt: Cell::new(None),
             state: std::cell::RefCell::new(state),
         }))
     }
@@ -796,7 +810,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 in_guest = false;
             }
             drop(dbt.take());
-            match crate::native::run_loop(shared, &task, cpu) {
+            match crate::native::run_loop(shared, &task, cpu, &mut fast) {
                 crate::native::NativeExit::Exit => break,
                 crate::native::NativeExit::ToDbt => {
                     let space = {
