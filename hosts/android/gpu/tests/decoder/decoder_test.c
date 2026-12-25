@@ -398,6 +398,37 @@ static void ahb_blob_memory_type_scenarios(void) {
         EXPECT(fake_host_last_memory_type() == 4);
         EXPECT(export_blob(900, 90, 4096, VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE));
 
+        {
+            VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                      .size = 68,
+                                      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+            VkBuffer buf_temp = (VkBuffer)(uintptr_t)92;
+            DISPATCH(vkCreateBuffer, .device = device, .pCreateInfo = &bci, .pBuffer = &buf_temp);
+            EXPECT(last_ret == VK_SUCCESS);
+
+            VkMemoryDedicatedAllocateInfo dedicated_buf = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .buffer = (VkBuffer)object(92),
+            };
+            VkMemoryAllocateInfo alloc_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                               .pNext = &dedicated_buf,
+                                               .allocationSize = 68,
+                                               .memoryTypeIndex = 4};
+            VkDeviceMemory mem_temp = (VkDeviceMemory)(uintptr_t)93;
+            DISPATCH(vkAllocateMemory, .device = device, .pAllocateInfo = &alloc_info, .pMemory = &mem_temp);
+            EXPECT(last_ret == VK_SUCCESS);
+            EXPECT(!fake_host_last_alloc_had_dedicated());
+            if (last_ret == VK_SUCCESS) {
+                struct vkr_device_memory *mem = object(93);
+                EXPECT(mem->android_blob);
+                EXPECT(mem->allocation_size == (uint64_t)getpagesize());
+                EXPECT(export_blob(901, 93, 68, VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE));
+                free_memory(93);
+                vkr_context_destroy_resource(ctx, 901);
+            }
+            DISPATCH_VOID(vkDestroyBuffer, .device = device, .buffer = (VkBuffer)object(92));
+        }
+
         // Defensive vkAllocateMemory guard rejects disallowed types before host allocation.
         const VkMemoryPropertyFlags orig_flags = phys->memory_properties.memoryTypes[5].propertyFlags;
         phys->memory_properties.memoryTypes[5].propertyFlags |=

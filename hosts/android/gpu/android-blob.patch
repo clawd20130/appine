@@ -56,14 +56,21 @@
  
  #include "venus-protocol/vn_protocol_renderer_transport.h"
  
-@@ -281,7 +282,37 @@
+@@ -281,7 +282,53 @@
     int udmabuf_fd = -1;
     void *gbm_bo = NULL;
     VkExportMemoryAllocateInfo local_export_info;
 -   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
++   bool dedicated_image = false;
++   for (const VkBaseInStructure *s = alloc_info->pNext; s; s = s->pNext) {
++      if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO &&
++          ((const VkMemoryDedicatedAllocateInfo *)s)->image != VK_NULL_HANDLE) {
++         dedicated_image = true;
++         break;
++      }
++   }
 +   const bool android_blob = !res_info && !might_export &&
-+      (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-+      !vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++      (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !dedicated_image;
 +   if (ctx->appine_allocator && (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !android_blob) {
 +      /* Only ordinary allocations have coherent CPU backing in this mode. */
 +      if (local_import_info.fd >= 0)
@@ -84,6 +91,15 @@
 +         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +         return;
 +      }
++      /* Unlink buffer-only VkMemoryDedicatedAllocateInfo nodes before page-aligning
++       * allocationSize and exporting as an AHB BLOB (VUID-VkMemoryDedicatedAllocateInfo-buffer-02965). */
++      VkBaseInStructure *prev = (VkBaseInStructure *)alloc_info;
++      while (prev->pNext) {
++         if (prev->pNext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
++            prev->pNext = prev->pNext->pNext;
++         else
++            prev = (VkBaseInStructure *)prev->pNext;
++      }
 +      alloc_info->allocationSize = align(alloc_info->allocationSize, page);
 +      local_export_info = (VkExportMemoryAllocateInfo){
 +         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
@@ -95,7 +111,7 @@
        /* An implementation can support dma_buf import along with opaque fd export/import.
         * If the client driver is using external memory and requesting dma_buf, without
         * dma_buf fd export support, we must use gbm bo import path instead of forcing
-@@ -365,7 +396,40 @@
+@@ -365,7 +412,40 @@
           valid_fd_types |= 1 << VIRGL_RESOURCE_FD_DMABUF;
     }
 
@@ -137,7 +153,7 @@
     if (!mem) {
        if (local_import_info.fd >= 0)
           close(local_import_info.fd);
-@@ -375,6 +439,7 @@
+@@ -375,6 +455,7 @@
     }
  
     mem->device = dev;
@@ -145,7 +161,7 @@
     mem->might_export = might_export;
     mem->property_flags = property_flags;
     mem->valid_fd_types = valid_fd_types;
-@@ -488,6 +553,8 @@
+@@ -488,6 +569,8 @@
  void
  vkr_device_memory_release(struct vkr_device_memory *mem)
  {
@@ -154,7 +170,7 @@
     if (mem->gbm_bo)
        vkr_gbm_bo_destroy(mem->gbm_bo);
     if (mem->udmabuf_fd >= 0)
-@@ -523,6 +590,37 @@
+@@ -523,6 +606,37 @@
        /* XXX guessed */
        map_info = (coherent && cached) ? VIRGL_RENDERER_MAP_CACHE_CACHED
                                        : VIRGL_RENDERER_MAP_CACHE_WC;

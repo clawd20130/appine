@@ -530,6 +530,7 @@ static struct {
     bool live;
 } memories[MAX_MEMORY];
 static uint64_t memory_count;
+static bool last_alloc_had_dedicated;
 
 // An image AHB's allocation size need not be whole pages: this one carries 64
 // bytes past its pixels.
@@ -550,10 +551,19 @@ uint32_t fake_host_last_memory_type(void) {
     return memories[memory_count].type;
 }
 
+bool fake_host_last_alloc_had_dedicated(void) {
+    return last_alloc_had_dedicated;
+}
+
 VkResult VKAPI_CALL vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *alloc,
                                      VkDeviceMemory *out) {
     (void)d;
     (void)alloc;
+    last_alloc_had_dedicated = false;
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+            last_alloc_had_dedicated = true;
+    }
     printf("  host: vkAllocateMemory size=%llu type=%u", (unsigned long long)info->allocationSize,
            info->memoryTypeIndex);
     chain(info->pNext);
