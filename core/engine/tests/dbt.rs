@@ -14719,21 +14719,22 @@ fn direct_arena_fast_loop_and_fault_recovery() {
                 .unwrap();
         }
 
-        // 1. Exact mem_seq_32M_x8 loop shape with stolen GPRs (x20/x21) pinned + shifted ptr x11:
-        //    loop:
-        //      stp q2, q3, [x11, #-0x10]
-        //      add x11, x11, #0x20
-        //      add x20, x20, x21
-        //      subs x12, x12, #4
-        //      b.ne loop
-        //      svc #0
+        // 1. Exact mem_seq_32M_x8 loop shape with 3 STOLEN GPRs (ptr, acc, inc) for BOTH register
+        //    sets so pinning uses T0/T1 + a borrowed non-stolen host reg (fx->borrow_mask != 0)
+        //    AND a stolen shifted pointer + written pinned stolen GPR fault mid-loop!
+        //    Default stolen: {x16, x17, x18, x26, x27, x28} -> ptr=x26, acc=x27, inc=x28
+        //    Go stolen:      {x18, x21, x22, x23, x24, x25} -> ptr=x21, acc=x22, inc=x23
+        let (ptr_reg, acc_reg, inc_reg): (usize, usize, usize) = match regs {
+            DbtRegs::Default => (26, 27, 28),
+            DbtRegs::Go => (21, 22, 23),
+        };
         let fl_prog = CODE;
         g.code(
             fl_prog,
             &[
-                0xad3f_8d62, // stp q2, q3, [x11, #-0x10]
-                0x9100_816b, // add x11, x11, #0x20
-                0x8b15_0294, // add x20, x20, x21
+                0xad3f_8c02 | ((ptr_reg as u32) << 5), // stp q2, q3, [Xptr, #-0x10]
+                0x9100_8000 | ((ptr_reg as u32) << 5) | (ptr_reg as u32), // add Xptr, Xptr, #0x20
+                0x8b00_0000 | ((inc_reg as u32) << 16) | ((acc_reg as u32) << 5) | (acc_reg as u32), // add Xacc, Xacc, Xinc
                 0xf100_118c, // subs x12, x12, #4
                 0x54ff_ff81, // b.ne -16 (fl_prog)
                 SVC,
@@ -14743,10 +14744,13 @@ fn direct_arena_fast_loop_and_fault_recovery() {
             let s = g.cpu.state_mut();
             s.pc = fl_prog;
             s.sp = DATA_GVA + PAGE_SIZE;
-            s.x[11] = DATA_GVA + 0x10;
+            for r in 0..31 {
+                s.x[r] = 0xdead_0000 | (r as u64);
+            }
+            s.x[ptr_reg] = DATA_GVA + 0x10;
             s.x[12] = (data_len as u64) / 8; // 2048 u64s = 512 iterations of 32 bytes
-            s.x[20] = 100;
-            s.x[21] = 3;
+            s.x[acc_reg] = 100;
+            s.x[inc_reg] = 3;
             s.v[2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
             s.v[3] = [0xaaaa_bbbb_cccc_dddd, 0x9999_8888_7777_6666];
         }
@@ -14764,25 +14768,35 @@ fn direct_arena_fast_loop_and_fault_recovery() {
             },
             "{regs:?} mid-fast_loop SIGSEGV must report exact faulting page"
         );
-        // After 256 iterations (8 KiB = 2 pages), x11 must be UNSHIFTED (no +arena_base!),
-        // x12 == 1024 remaining u64s, and pinned x20 == 100 + 256*3 = 868!
+        // After 256 iterations (8 KiB = 2 pages), stolen shifted ptr_reg must be UNSHIFTED,
+        // x12 == 1024 remaining u64s, written stolen acc_reg == 100 + 256*3, and all unrelated
+        // non-stolen GPRs (including the borrowed host reg) must keep their sentinel values!
         assert_eq!(g.cpu.state().pc, fl_prog, "{regs:?} exact faulting pc");
         assert_eq!(
-            g.cpu.state().x[11],
+            g.cpu.state().x[ptr_reg],
             DATA_GVA + 2 * PAGE_SIZE + 0x10,
-            "{regs:?} shifted pointer x11 must be unshifted on SIGSEGV"
+            "{regs:?} stolen shifted pointer x{ptr_reg} must be unshifted on SIGSEGV"
         );
         assert_eq!(g.cpu.state().x[12], 1024, "{regs:?} exact counter x12");
         assert_eq!(
-            g.cpu.state().x[20],
+            g.cpu.state().x[acc_reg],
             100 + 256 * 3,
-            "{regs:?} pinned stolen x20 preserved"
+            "{regs:?} written pinned stolen x{acc_reg} preserved"
         );
         assert_eq!(
-            g.cpu.state().x[21],
+            g.cpu.state().x[inc_reg],
             3,
-            "{regs:?} pinned stolen x21 preserved"
+            "{regs:?} pinned stolen x{inc_reg} preserved"
         );
+        for r in 0..31 {
+            if r != ptr_reg && r != acc_reg && r != inc_reg && r != 12 {
+                assert_eq!(
+                    g.cpu.state().x[r],
+                    0xdead_0000 | (r as u64),
+                    "{regs:?} untouched/borrowed GPR x{r} corrupted on SIGSEGV"
+                );
+            }
+        }
         assert_eq!(
             g.cpu.state().v[2],
             [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
@@ -14810,9 +14824,9 @@ fn direct_arena_fast_loop_and_fault_recovery() {
             (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void
         );
         run_to_svc(&mut dbt, &mut g.cpu);
-        assert_eq!(g.cpu.state().x[11], DATA_GVA + data_len as u64 + 0x10);
+        assert_eq!(g.cpu.state().x[ptr_reg], DATA_GVA + data_len as u64 + 0x10);
         assert_eq!(g.cpu.state().x[12], 0);
-        assert_eq!(g.cpu.state().x[20], 100 + 512 * 3);
+        assert_eq!(g.cpu.state().x[acc_reg], 100 + 512 * 3);
         let words = unsafe { std::slice::from_raw_parts(host_data.cast::<u64>(), data_len / 8) };
         for chunk in words.chunks_exact(4) {
             assert_eq!(
@@ -14909,6 +14923,159 @@ fn direct_arena_fast_loop_and_fault_recovery() {
             dbt.run(&mut g.cpu),
             Exit::Fault {
                 addr: 0x30_0000,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+
+        // 4. Shifted-root alias + SP-based load (bit 31 in shifted_mask) + FL_CMP_INC live NZCV
+        //    on mid-loop SIGSEGV (omit_ctrl must stay false in Direct Arena).
+        //    Remap pages 2..3 back to PROT_NONE first.
+        let m_none = unsafe {
+            libc::mmap(
+                (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void,
+                2 * PAGE_SIZE as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(
+            m_none,
+            (arena_base + DATA_GVA + 2 * PAGE_SIZE) as *mut libc::c_void
+        );
+        let alias_sp_prog = CODE + 0x400;
+        g.code(
+            alias_sp_prog,
+            &[
+                0x9100_2005, // add x5, x0, #8       (shifted alias of x0)
+                0xf940_00a6, // ldr x6, [x5]         (faults on page 2)
+                0xf940_03e8, // ldr x8, [sp]         (uses_sp -> SP shifted by +arena_base)
+                0x8b06_00e7, // add x7, x7, x6
+                0x8b08_00e7, // add x7, x7, x8
+                0x9100_4000, // add x0, x0, #16
+                0x9100_0442, // add x2, x2, #1
+                0xeb04_005f, // cmp x2, x4           (FL_CMP_INC, must keep live NZCV)
+                0x54ff_ff03, // b.lo -32 (alias_sp_prog)
+                SVC,
+            ],
+        );
+        let before_fl = dbt.stats().fast_loops;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = alias_sp_prog;
+            s.sp = DATA_GVA;
+            s.x[0] = DATA_GVA;
+            s.x[2] = 0;
+            s.x[4] = (data_len as u64) / 16;
+            s.x[7] = 0;
+            s.nzcv = 0x6000_0000; // Z=1, C=1 initially; CMP inside loop must clear both (C=0, Z=0)
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + 2 * PAGE_SIZE + 8,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert!(
+            dbt.stats().fast_loops > before_fl,
+            "{regs:?} alias+SP+FL_CMP_INC loop must match fast_loop"
+        );
+        assert_eq!(g.cpu.state().pc, alias_sp_prog + 4);
+        assert_eq!(
+            g.cpu.state().x[0],
+            DATA_GVA + 2 * PAGE_SIZE,
+            "{regs:?} shifted root x0 must be unshifted"
+        );
+        assert_eq!(
+            g.cpu.state().x[5],
+            DATA_GVA + 2 * PAGE_SIZE + 8,
+            "{regs:?} shifted alias x5 must be unshifted"
+        );
+        assert_eq!(
+            g.cpu.state().sp,
+            DATA_GVA,
+            "{regs:?} shifted SP must be unshifted"
+        );
+        assert_eq!(
+            g.cpu.state().nzcv & 0x6000_0000,
+            0,
+            "{regs:?} live NZCV from CMP must reflect x2 < x4 (Z=0, C=0)"
+        );
+
+        // 5. Page-crossing LDP Rt == Rn inside a loop must be rejected by Direct Arena fast_loop
+        //    so the single-block staged LDP path preserves Rn cleanly on mid-LDP page fault!
+        let ldp_prog = CODE + 0x500;
+        g.code(
+            ldp_prog,
+            &[
+                0x9100_0005, // add x5, x0, #0
+                0xa940_18a5, // ldp x5, x6, [x5]     (page-crossing Rt == Rn!)
+                0x8b05_00e7, // add x7, x7, x5
+                0x8b06_00e7, // add x7, x7, x6
+                0x9100_4000, // add x0, x0, #16
+                0xf100_0421, // subs x1, x1, #1
+                0x54ff_ff41, // b.ne -24 (ldp_prog)
+                SVC,
+            ],
+        );
+        let before_fl = dbt.stats().fast_loops;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = ldp_prog;
+            s.sp = DATA_GVA;
+            // Iteration 0 reads [page 1 end - 8, page 2 start + 8): crosses into PROT_NONE page 2!
+            s.x[0] = DATA_GVA + 2 * PAGE_SIZE - 8;
+            s.x[1] = 4;
+            s.x[7] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + 2 * PAGE_SIZE,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(
+            dbt.stats().fast_loops,
+            before_fl,
+            "{regs:?} Direct Arena fast_loop must reject LDP Rt == Rn for page-crossing restartability"
+        );
+        assert_eq!(g.cpu.state().pc, ldp_prog + 4);
+        assert_eq!(
+            g.cpu.state().x[5],
+            DATA_GVA + 2 * PAGE_SIZE - 8,
+            "{regs:?} LDP Rt == Rn base register x5 must remain intact on page-crossing fault"
+        );
+
+        // 6. Switching between two distinct Direct Arena DbtSpaces on the same thread must
+        //    update the cached guard binding cleanly.
+        let space2 =
+            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space2");
+        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        g.cpu.state_mut().pc = fault_prog;
+        g.cpu.state_mut().x[0] = 0x31_0000;
+        assert_eq!(
+            dbt2.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x31_0000,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        drop(dbt2);
+        drop(space2);
+        // Original space must still recover cleanly after space2 detached and freed!
+        g.cpu.state_mut().pc = fault_prog;
+        g.cpu.state_mut().x[0] = 0x32_0000;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x32_0000,
                 access: Access::Read,
                 kind: FaultKind::Page,
             }

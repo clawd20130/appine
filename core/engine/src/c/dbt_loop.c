@@ -60,6 +60,8 @@ static inline bool fetch_guest_fast(struct xlate *x, unsigned idx, uint32_t *out
 #define FAST_LOOP_MAX_BAILS 192
 #define FAST_LOOP_MAX_WORDS 1600
 _Static_assert(FAST_LOOP_MAX_PTRS < GROUP_SLOTS, "dbt_groups[7] holds safe_iters during prologue");
+_Static_assert(FAST_LOOP_MAX_PINS <= ARENA_FAST_FIXUP_MAX_PINS,
+               "FAST_LOOP_MAX_PINS must fit in appine_arena_fast_fixup::pin_reg");
 
 /* ARM64 condition codes used by fast-loop control matching and prologue trip calculation */
 enum {
@@ -2871,7 +2873,7 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
                     emit_load_guest(x, T1, sr);
                     sr = T1;
                 }
-                /* Reject negative or >= 2 MiB stride so (safe_iters - 1) * sr < 24 GiB. */
+                /* Reject negative or >= 2 MiB stride so (safe_iters - 1) * sr < 8 GiB. */
                 emit(x, enc_ubfx(T2, sr, MMU_SUPER_SHIFT, 64 - MMU_SUPER_SHIFT));
                 emit_bail(x, &bails, enc_cbnz_x(T2));
                 emit(x, enc_ldr_x(T2, CTX, iters_off));

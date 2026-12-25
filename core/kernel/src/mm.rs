@@ -1374,6 +1374,10 @@ impl Vma {
 
     fn host_write_observed(&self) -> bool {
         if let Some((fd, fd_off)) = self.region.memfd_backing_at(self.host) {
+            // Note: on Linux shmem (`MAP_SHARED` memfd), `lseek(SEEK_DATA)` sees both written and
+            // read-faulted pages (as well as in-place zeroed retained slab pages). Treating them
+            // conservatively as written preserves CoW safety while allowing eager RW mirroring on
+            // Direct Arena anonymous slabs without write-fault traps.
             return appine_hal::memfd_has_data(fd, fd_off, self.len as usize);
         }
         if self.region.is_memfd() {
@@ -2365,6 +2369,14 @@ impl Mm {
             true
         } else {
             false
+        }
+    }
+
+    fn arena_evict_retained(&mut self, gva: u64, len: u64) {
+        if let Some(arena) = &self.direct_arena
+            && !arena.evict_retained_range(gva, len)
+        {
+            self.demote_direct_arena();
         }
     }
 
@@ -4302,6 +4314,7 @@ impl Mm {
         v.len += grow;
         v.file_len += grow;
         self.put_vma(page, v);
+        self.arena_evict_retained(page, grow);
         if self.direct_arena.is_some() && grow <= EAGER_MAX && prefill_p != 0 {
             let v = &self.vmas[&page];
             self.arena_mirror_vma_range(page, v, page, page + grow, prefill_p);
@@ -5288,7 +5301,7 @@ impl Mm {
                 let (region, host) = if shared || flags & flags::MAP_GROWSDOWN != 0 {
                     self.new_anonymous_for_mm(len, reserve)?
                 } else if !droppable
-                    && mmu_prot(prot) != 0
+                    && prot & (prot::READ | prot::WRITE) != 0
                     && let Some(arena) = &self.direct_arena
                     && let Some(region) = arena.peek_retained_exact::<HostRegion>(start, len)
                 {
@@ -5819,15 +5832,14 @@ impl Mm {
         if is_ro || self.overlaps_group_ro(end, grow) {
             self.ro_changed = true;
         }
-        if !self.demote_if_above_arena(start.saturating_add(len))
-            && self.direct_arena.is_some()
-            && added != 0
-            && added <= EAGER_MAX
-        {
-            let v = &self.vmas[&start];
-            let prefill_p = v.prefill_prot();
-            if prefill_p != 0 {
-                self.arena_mirror_vma_range(start, v, end, end + added, prefill_p);
+        if !self.demote_if_above_arena(start.saturating_add(len)) {
+            self.arena_evict_retained(end, grow);
+            if self.direct_arena.is_some() && added != 0 && added <= EAGER_MAX {
+                let v = &self.vmas[&start];
+                let prefill_p = v.prefill_prot();
+                if prefill_p != 0 {
+                    self.arena_mirror_vma_range(start, v, end, end + added, prefill_p);
+                }
             }
         }
         self.join_anon_vmas_at(end + grow);
@@ -6376,13 +6388,12 @@ impl Mm {
         let v = self.vmas.get_mut(&s).unwrap();
         v.len += grow;
         v.file_len += grow;
-        if !self.demote_if_above_arena(end.saturating_add(grow))
-            && self.direct_arena.is_some()
-            && grow <= EAGER_MAX
-            && prefill_p != 0
-        {
-            let v = &self.vmas[&s];
-            self.arena_mirror_vma_range(s, v, end, end + grow, prefill_p);
+        if !self.demote_if_above_arena(end.saturating_add(grow)) {
+            self.arena_evict_retained(end, grow);
+            if self.direct_arena.is_some() && grow <= EAGER_MAX && prefill_p != 0 {
+                let v = &self.vmas[&s];
+                self.arena_mirror_vma_range(s, v, end, end + grow, prefill_p);
+            }
         }
         self.join_anon_vmas_at(end + grow);
         if heap & prot::EXEC != 0 {
@@ -10201,6 +10212,10 @@ impl Mm {
             v.prefill_prot(),
             file,
         ) {
+            // Evict any retained entry at `[start, start + v.len)` before pushing `v.region` into
+            // `graveyard`, so a subsequent `mmap` cannot reuse it via `peek_retained_exact`.
+            let v_len = v.len;
+            self.arena_evict_retained(start, v_len);
             // Retain the backing until sync has flushed translations of any partial fill.
             if v.prot & prot::EXEC != 0 {
                 self.code_ranges.push((start, v.len));
@@ -10239,18 +10254,20 @@ impl Mm {
             && !v.probe_writes.get()
             && v.prot & prot::WRITE != 0;
         self.put_vma(start, v);
-        if !self.demote_if_above_arena(v_end)
-            && let Some(arena) = &self.direct_arena
-        {
-            if eager != 0 && !skip_eager_ro_anon {
+        if !self.demote_if_above_arena(v_end) && self.direct_arena.is_some() {
+            let mirrored = if eager != 0 && !skip_eager_ro_anon {
                 let v = &self.vmas[&start];
-                self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p);
+                self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p)
             } else {
-                // Ensure a peeked retained entry is not left pinned with strong_count == 2 when
-                // eager mirroring is skipped (e.g. mergeable unwritten neighbor).
-                if !arena.evict_retained_range(start, v_end - start) {
-                    self.demote_direct_arena();
-                }
+                false
+            };
+            if !mirrored {
+                // Ensure a peeked or overlapped retained entry is not left pinned under a live VMA
+                // when eager mirroring is skipped or unmirrorable (e.g. mergeable unwritten
+                // neighbor, PROT_NONE, PROT_EXEC, tmpfs, vvar, or GPU mapping).
+                self.arena_evict_retained(start, v_end - start);
+            } else if eager < v_end - start {
+                self.arena_evict_retained(start + eager, v_end - (start + eager));
             }
         }
         Ok(())
@@ -10299,9 +10316,12 @@ impl Mm {
         let prefill_p = v.prefill_prot();
         let eager = v.arena_eager_len(prefill_p);
         self.put_vma(start, v);
-        if !self.demote_if_above_arena(end) && self.direct_arena.is_some() && eager != 0 {
-            let v = &self.vmas[&start];
-            self.arena_mirror_present_range(start, v, start, start + eager, prefill_p);
+        if !self.demote_if_above_arena(end) {
+            self.arena_evict_retained(start, end - start);
+            if self.direct_arena.is_some() && eager != 0 {
+                let v = &self.vmas[&start];
+                self.arena_mirror_present_range(start, v, start, start + eager, prefill_p);
+            }
         }
         self.join_anon_vmas_at(start);
         self.join_anon_vmas_at(end);

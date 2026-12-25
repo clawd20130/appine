@@ -549,9 +549,13 @@ _Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 
 #define MAX_BLOCK_FAULTS 1024u
 /* Direct Arena fast-loop fixup table: 64K entries = 1.5 MiB virtual (0 B until touched). */
 #define ARENA_FAST_FIXUP_MAX (UINT32_C(1) << 16)
+_Static_assert(ARENA_FAST_FIXUP_MAX <= (UINT32_C(1) << 16),
+               "ARENA_FAST_FIXUP_MAX must fit in appine_arena_fault_entry::borrow_mask (uint16_t)");
 #define ARENA_FAST_FIXUP_BYTES                                                                     \
     ((size_t)ARENA_FAST_FIXUP_MAX * sizeof(struct appine_arena_fast_fixup))
 #define MAX_BLOCK_FAST_FIXUPS 64u
+_Static_assert(MAX_BLOCK_FAST_FIXUPS <= 255u,
+               "MAX_BLOCK_FAST_FIXUPS must fit in uint8_t da_fixup_idx");
 
 struct xlate_fault {
     uint16_t word_off;

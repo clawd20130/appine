@@ -472,23 +472,20 @@ impl ArenaLease {
         }
         let target = (self.base + gva) as *mut libc::c_void;
         if shared {
-            let mut hit_owner: Option<Arc<dyn Any + Send + Sync>> = None;
-            {
-                let mut ret = self.retained.borrow_mut();
-                if let Some(entry) = ret.get(&gva)
-                    && entry.len == len
-                    && entry.fd == fd
-                    && entry.fd_offset == fd_offset
-                {
-                    let removed = ret.remove(&gva).unwrap();
-                    *self.retained_bytes.borrow_mut() -= removed.len;
-                    hit_owner = Some(removed.owner);
-                }
-            }
-            if let Some(owner) = hit_owner {
+            let is_hit = self
+                .retained
+                .borrow()
+                .get(&gva)
+                .is_some_and(|e| e.len == len && e.fd == fd && e.fd_offset == fd_offset);
+            if is_hit {
+                // Keep the entry tracked in `retained` until `mprotect` succeeds; on failure we
+                // fall through to `evict_retained_overlapping` so the mapping is never left
+                // untracked in the arena.
                 let rc = unsafe { libc::mprotect(target, len as usize, hp) };
-                drop(owner);
                 if rc == 0 {
+                    let removed = self.retained.borrow_mut().remove(&gva).unwrap();
+                    *self.retained_bytes.borrow_mut() -= removed.len;
+                    drop(removed.owner);
                     self.note_mirrored(gva, end, hp);
                     return true;
                 }
@@ -583,6 +580,11 @@ impl ArenaLease {
         if end > ARENA_SIZE {
             return Err(owner);
         }
+        // Evict overlapping/budget entries BEFORE mprotect(PROT_NONE) and removing `[gva, end)`
+        // from `mirrored`, so any error returns with `[gva, end)` still tracked for `unmirror`.
+        if !self.evict_retained_overlapping(gva, end) || !self.evict_retained_for_budget(len) {
+            return Err(owner);
+        }
         let rc = unsafe {
             libc::mprotect(
                 (self.base + gva) as *mut libc::c_void,
@@ -613,9 +615,6 @@ impl ArenaLease {
                     map.insert(hi, (e, hp));
                 }
             }
-        }
-        if !self.evict_retained_overlapping(gva, end) || !self.evict_retained_for_budget(len) {
-            return Err(owner);
         }
         // SAFETY: arena PROT_NONE mprotect completed (TLBs flushed) and caller shot down soft-MMU.
         unsafe {
@@ -909,6 +908,12 @@ impl Drop for ArenaLease {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             pool.release(self.slot_idx);
         } else {
+            // Leak retained slab owners along with the poisoned slot so their `MemfdSlabLease`
+            // extents are never returned to `MEMFD_SLAB_POOL` while live `MAP_SHARED` mappings
+            // remain in this slot.
+            let leaked = std::mem::take(&mut *self.retained.borrow_mut());
+            *self.retained_bytes.borrow_mut() = 0;
+            std::mem::forget(leaked);
             crate::debug::log(format_args!(
                 "direct_arena: unmirror_all failed for slot {} ({:#x}); leaking poisoned slot",
                 self.slot_idx, self.base
@@ -2205,7 +2210,7 @@ mod tests {
     #[test]
     fn pooled_memfd_slab_reuses_zeroed_extents_and_preserves_cow() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if appine_hal::page_size() != PAGE_SIZE as usize {
+        if !host_page_eligible() || reserved_slot_count() == 0 {
             return;
         }
         // 1. Direct slab allocation, dirtying, release (hole punch), and exact reuse as zeroed.
@@ -2536,7 +2541,8 @@ mod tests {
                 mm.arena_is_mirrored_with_prot_for_test(a_u, 64 * 1024, rw),
                 "isolated a_u must start RW in Direct Arena"
             );
-            // Direct arena store WITHOUT calling try_fault_in (tests host_write_observed via mincore!).
+            // Direct arena store WITHOUT calling try_fault_in (tests host_write_observed via
+            // lseek(SEEK_DATA)).
             unsafe {
                 ((base + a_w) as *mut u64).write_volatile(0xfeed_face_cafe_beef);
                 ((base + a_w + 15 * PAGE_SIZE) as *mut u64).write_volatile(0x1234_5678_9abc_def0);
@@ -2555,10 +2561,32 @@ mod tests {
                 mm.arena_is_mirrored_with_prot_for_test(addr_written, PAGE_SIZE, prot::READ),
                 "written eager VMA must remain readable in Direct Arena on fork"
             );
-            // Untouched VMA's finish_write_probe must ALSO have demoted Direct Arena to RO!
+            // Untouched VMA's finish_write_probe must ALSO have demoted Direct Arena to RO
+            // without marking it written or attaching an anon_vma!
             assert!(
                 !mm.arena_is_mirrored_with_prot_for_test(addr_untouched, PAGE_SIZE, rw),
                 "untouched probe_writes VMA must be demoted to RO in Direct Arena on fork"
+            );
+        }
+        // Untouched fresh VMA must preserve Linux anon_vma merge parity in the child.
+        {
+            let mut child = child_rc.borrow_mut();
+            child
+                .mprotect(addr_untouched + PAGE_SIZE, PAGE_SIZE, prot::READ)
+                .unwrap();
+            child
+                .mprotect(addr_untouched + PAGE_SIZE, PAGE_SIZE, rw)
+                .unwrap();
+            let ranges: Vec<(u64, u64)> = child
+                .regions()
+                .into_iter()
+                .filter(|r| r.start < addr_untouched + 64 * 1024 && r.end > addr_untouched)
+                .map(|r| (r.start, r.end))
+                .collect();
+            assert_eq!(
+                ranges,
+                vec![(addr_untouched, addr_untouched + 64 * 1024)],
+                "untouched fresh memfd VMA must merge cleanly in forked child"
             );
         }
         // Parent writes to addr_written after fork -> must break CoW without corrupting child.
@@ -2580,6 +2608,157 @@ mod tests {
             assert_eq!(u64::from_le_bytes(buf), 0x1234_5678_9abc_def0);
         }
         drop(child_rc);
+        owners.remove(mm_rc.borrow().id);
+    }
+
+    #[test]
+    fn retained_slab_lru_budget_and_non_eager_eviction() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !host_page_eligible() || reserved_slot_count() == 0 {
+            return;
+        }
+        let rw = prot::READ | prot::WRITE;
+        let mut owners = ArenaOwners::default();
+        let (mm_rc, base) = new_arena_mm(&mut owners);
+        assert_ne!(base, 0);
+
+        {
+            let mut mm = mm_rc.borrow_mut();
+
+            // 1. Entry-count cap (RETAINED_MAX_ENTRIES = 8) using 10 distinct 16 KiB VMAs
+            //    separated by guard pages so each maps at a distinct address.
+            let mut addrs = Vec::new();
+            for _ in 0..10 {
+                let a = mm
+                    .mmap(
+                        0,
+                        16 * 1024,
+                        rw,
+                        flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                        None,
+                    )
+                    .unwrap();
+                let _guard = mm
+                    .mmap(
+                        0,
+                        PAGE_SIZE,
+                        0,
+                        flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                        None,
+                    )
+                    .unwrap();
+                addrs.push(a);
+            }
+            for &a in &addrs {
+                mm.munmap(a, 16 * 1024).unwrap();
+            }
+            assert_eq!(
+                mm.arena_retained_count_for_test(),
+                RETAINED_MAX_ENTRIES,
+                "retained cache must cap entry count at RETAINED_MAX_ENTRIES"
+            );
+
+            // 2. Byte budget cap (RETAINED_MAX_BYTES = 512 KiB): parking three isolated 256 KiB
+            //    slabs at disjoint addresses evicts all smaller entries + the oldest 256 KiB slab,
+            //    leaving exactly 2 entries (512 KiB).
+            let mut big = Vec::new();
+            for i in 0..3u64 {
+                let a = mm
+                    .mmap(
+                        0x4000_0000 + i * 0x10_0000,
+                        RETAINED_MAX_ENTRY_LEN,
+                        rw,
+                        flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                        None,
+                    )
+                    .unwrap();
+                assert!(mm.arena_is_mirrored_with_prot_for_test(a, RETAINED_MAX_ENTRY_LEN, rw));
+                big.push(a);
+            }
+            for &a in &big {
+                mm.munmap(a, RETAINED_MAX_ENTRY_LEN).unwrap();
+            }
+            assert_eq!(
+                mm.arena_retained_count_for_test(),
+                2,
+                "three 256 KiB slabs must evict oldest to stay within 512 KiB byte cap"
+            );
+
+            // 3. PROT_EXEC-only mmap over a retained VA must evict it rather than leaving it pinned.
+            let target = big[2];
+            let exec_addr = mm
+                .mmap(
+                    target,
+                    RETAINED_MAX_ENTRY_LEN,
+                    prot::EXEC,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(exec_addr, target);
+            assert_eq!(
+                mm.arena_retained_count_for_test(),
+                1,
+                "PROT_EXEC-only mmap over retained VA must evict retained entry"
+            );
+
+            // 4. mremap(..., MREMAP_FIXED, retained_va) must evict the retained entry at dst.
+            let src = mm
+                .mmap(
+                    0,
+                    64 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            unsafe { ((base + src) as *mut u64).write_volatile(0x1234_5678_abcd_ef01) };
+            let dst = big[1];
+            let moved = mm
+                .mremap(src, 64 * 1024, 64 * 1024, true, Some(dst))
+                .unwrap();
+            assert_eq!(moved, dst);
+            assert_eq!(
+                mm.arena_retained_count_for_test(),
+                0,
+                "mremap MREMAP_FIXED over retained VA must evict retained entry"
+            );
+            assert_eq!(
+                unsafe { ((base + dst) as *const u64).read_volatile() },
+                0x1234_5678_abcd_ef01
+            );
+
+            // 5. Short file mapping (file_len < v.len) over a retained VA must evict the tail.
+            let short_target = mm
+                .mmap(
+                    0,
+                    64 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            mm.munmap(short_target, 64 * 1024).unwrap();
+            assert_eq!(mm.arena_retained_count_for_test(), 1);
+            let f = appine_hal::memfd(c"short-retained-test").unwrap();
+            let _ = unsafe { libc::ftruncate(f.as_raw_fd(), PAGE_SIZE as libc::off_t) };
+            let mapped = mm
+                .mmap(
+                    short_target,
+                    64 * 1024,
+                    prot::READ,
+                    flags::MAP_PRIVATE | flags::MAP_FIXED,
+                    Some((f.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            assert_eq!(mapped, short_target);
+            assert_eq!(
+                mm.arena_retained_count_for_test(),
+                0,
+                "short file mapping must evict retained entry across full VMA length"
+            );
+        }
+
         owners.remove(mm_rc.borrow().id);
     }
 }

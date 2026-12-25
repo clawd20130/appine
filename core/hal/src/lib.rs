@@ -993,6 +993,11 @@ pub unsafe fn zero_memfd_data_pages(fd: i32, offset: u64, ptr: *mut u8, len: usi
         if data_u >= end {
             return;
         }
+        if data_u < cur {
+            let delta = (cur - offset) as usize;
+            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+            return;
+        }
         let hole_u = match libc::off_t::try_from(data_u)
             .ok()
             .and_then(|off| lseek_raw(fd, off, libc::SEEK_HOLE).ok())
@@ -1000,12 +1005,15 @@ pub unsafe fn zero_memfd_data_pages(fd: i32, offset: u64, ptr: *mut u8, len: usi
             Some(off) => off.min(end),
             None => end,
         };
-        if hole_u > data_u {
-            let delta = (data_u - offset) as usize;
-            let count = (hole_u - data_u) as usize;
-            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, count) };
+        if hole_u <= data_u {
+            let delta = (cur - offset) as usize;
+            unsafe { std::ptr::write_bytes(ptr.add(delta), 0, len - delta) };
+            return;
         }
-        cur = hole_u.max(data_u.saturating_add(1));
+        let delta = (data_u - offset) as usize;
+        let count = (hole_u - data_u) as usize;
+        unsafe { std::ptr::write_bytes(ptr.add(delta), 0, count) };
+        cur = hole_u;
     }
 }
 
@@ -2759,6 +2767,53 @@ mod tests {
         assert_eq!(memfd_touched_pages(-1, 0, total), None);
         // Overflowing address in memfd_resident_pages returns None rather than panicking.
         assert_eq!(memfd_resident_pages(usize::MAX as *const u8, 4096), None);
+
+        unsafe { unmap(ptr, total) };
+    }
+
+    #[test]
+    fn memfd_has_data_and_zero_memfd_data_pages_handle_sparse_extents() {
+        let f = memfd(c"appine-hal-zero").unwrap();
+        let raw = f.as_raw_fd();
+        let host_page = page_size();
+        let total = 4 * host_page;
+        let ptr = map_memfd(raw, total).unwrap();
+
+        assert!(!memfd_has_data(raw, 0, total));
+        assert!(!memfd_has_data(raw, 0, 0));
+        assert!(memfd_has_data(-1, 0, total));
+
+        // Dirty host pages 0 and 2, leaving host pages 1 and 3 as sparse holes.
+        unsafe {
+            ptr.as_ptr().write_volatile(0xaa);
+            ptr.as_ptr().add(2 * host_page).write_volatile(0xbb);
+        }
+        assert!(memfd_has_data(raw, 0, host_page));
+        assert!(!memfd_has_data(raw, host_page as u64, host_page));
+        assert!(memfd_has_data(raw, host_page as u64, 2 * host_page));
+        assert!(!memfd_has_data(raw, (3 * host_page) as u64, host_page));
+
+        // Zero only [host_page, 3 * host_page): page 2 must be zeroed, page 0 stays untouched,
+        // and sparse holes (pages 1 and 3) remain unallocated.
+        unsafe {
+            zero_memfd_data_pages(
+                raw,
+                host_page as u64,
+                ptr.as_ptr().add(host_page),
+                2 * host_page,
+            );
+        }
+        assert_eq!(unsafe { ptr.as_ptr().read_volatile() }, 0xaa);
+        assert_eq!(
+            unsafe { ptr.as_ptr().add(2 * host_page).read_volatile() },
+            0
+        );
+        assert!(!memfd_has_data(raw, host_page as u64, host_page));
+        assert!(!memfd_has_data(raw, (3 * host_page) as u64, host_page));
+
+        // After punching page 2, it returns to a hole and memfd_has_data reports false.
+        punch_hole(raw, (2 * host_page) as u64, host_page as u64).unwrap();
+        assert!(!memfd_has_data(raw, host_page as u64, 3 * host_page));
 
         unsafe { unmap(ptr, total) };
     }
