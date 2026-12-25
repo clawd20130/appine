@@ -35,8 +35,8 @@ use appine_kernel::{
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{
-    jboolean, jbooleanArray, jbyteArray, jfloat, jint, jlong, jlongArray, jobject, jobjectArray,
-    jstring,
+    jboolean, jbooleanArray, jbyteArray, jfloat, jint, jintArray, jlong, jlongArray, jobject,
+    jobjectArray, jstring,
 };
 
 /// Runs the body of a JNI function. A panic in it (a kernel-layer bug outside the calls the kernel
@@ -1266,6 +1266,43 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsync<'l>(
         if let Some(d) = display_of(handle) {
             d.on_vsync(timestamp_ms);
         }
+    })
+}
+
+/// Phase-aligned VSync tick carrying Choreographer `frame_time_ns`; returns true while
+/// Choreographer should stay self-armed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsyncNanos<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    frame_time_ns: jlong,
+) -> jboolean {
+    guarded!("Native.displayVsyncNanos", 0, {
+        display_of(handle)
+            .map(|d| jboolean::from(d.on_vsync_ns(frame_time_ns)))
+            .unwrap_or(0)
+    })
+}
+
+/// Returns active Linux thread IDs (`appine-gles`, `appine-wayland`) for ADPF hint sessions.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPerfThreadIds<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jintArray {
+    guarded!("Native.displayPerfThreadIds", std::ptr::null_mut(), {
+        let tids = display_of(handle)
+            .map(|d| d.perf_thread_ids())
+            .unwrap_or_default();
+        let Ok(arr) = env.new_int_array(tids.len() as jint) else {
+            return std::ptr::null_mut();
+        };
+        if !tids.is_empty() && env.set_int_array_region(&arr, 0, &tids).is_err() {
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
     })
 }
 

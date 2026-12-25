@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -34,6 +34,7 @@ use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
 
 mod import;
+mod vsync_phase;
 
 // ---- NDK ANativeWindow, EGL 1.4, and GLES 3.0 FFI ----
 
@@ -363,10 +364,17 @@ struct PendingAttach {
     height_px: u32,
 }
 
+#[derive(Clone, Copy)]
+struct PendingVsync {
+    timestamp_ms: u32,
+    frame_time_ns: i64,
+}
+
 #[derive(Default)]
 struct RenderState {
     pending_attach: Option<PendingAttach>,
-    pending_vsync_ms: Option<u32>,
+    pending_vsync: Option<PendingVsync>,
+    vsync_phase: vsync_phase::VsyncPhaseTracker,
     dirty: bool,
     surface_attached: bool,
     stop: bool,
@@ -386,6 +394,7 @@ struct DisplayShared {
     options: RenderOptions,
     listener: Mutex<Option<GlobalRef>>,
     frame_requested: AtomicBool,
+    gles_tid: AtomicI32,
     metrics: Mutex<SurfaceMetrics>,
     render: Mutex<RenderState>,
     render_cv: Condvar,
@@ -539,6 +548,7 @@ impl AndroidDisplay {
             options,
             listener: Mutex::new(None),
             frame_requested: AtomicBool::new(false),
+            gles_tid: AtomicI32::new(0),
             metrics: Mutex::new(SurfaceMetrics::default()),
             render: Mutex::new(RenderState::default()),
             render_cv: Condvar::new(),
@@ -640,12 +650,57 @@ impl AndroidDisplay {
     /// Called by Android's `Choreographer.FrameCallback` on each scheduled VSync tick while
     /// `DisplayActivity` is visible and unlocked. Non-blocking.
     pub fn on_vsync(&self, timestamp_ms: i64) {
-        self.shared.frame_requested.store(false, Ordering::Release);
+        let _ = self.on_vsync_inner(timestamp_ms.saturating_mul(1_000_000), false);
+    }
+
+    /// Called by Android's `Choreographer` with exact `CLOCK_MONOTONIC` nanosecond `frame_time_ns`.
+    /// Returns `true` when Choreographer should stay armed directly for the next VSync.
+    pub fn on_vsync_ns(&self, frame_time_ns: i64) -> bool {
+        self.on_vsync_inner(frame_time_ns, true)
+    }
+
+    fn on_vsync_inner(&self, frame_time_ns: i64, allow_keepalive: bool) -> bool {
+        let has_wayland_work = allow_keepalive
+            && (self.compositor.presentation_pending()
+                || self.compositor.has_pending_frame_callbacks());
         let mut st = lock_unpoisoned(&self.shared.render);
-        if st.surface_attached && !st.stop {
-            st.pending_vsync_ms = Some((timestamp_ms as u64) as u32);
-            self.shared.render_cv.notify_one();
+        if !st.surface_attached || st.stop {
+            st.vsync_phase.reset_keepalive();
+            self.shared.frame_requested.store(false, Ordering::Release);
+            return false;
         }
+        let keep_armed = if allow_keepalive {
+            let active = st.dirty || has_wayland_work;
+            st.vsync_phase.should_keep_armed(active)
+        } else {
+            st.vsync_phase.reset_keepalive();
+            false
+        };
+        self.shared
+            .frame_requested
+            .store(keep_armed, Ordering::Release);
+        st.pending_vsync = Some(PendingVsync {
+            timestamp_ms: ((frame_time_ns / 1_000_000) as u64) as u32,
+            frame_time_ns,
+        });
+        self.shared.render_cv.notify_one();
+        keep_armed
+    }
+
+    /// Returns the Linux thread IDs (`gettid`) of `appine-gles` and `appine-wayland` for Android
+    /// ADPF `PerformanceHintManager.Session` registration.
+    pub fn perf_thread_ids(&self) -> Vec<i32> {
+        let mut tids = Vec::with_capacity(2);
+        let gles = self.shared.gles_tid.load(Ordering::Acquire);
+        if gles > 0 {
+            tids.push(gles);
+        }
+        if let Some(wl) = self.compositor.worker_tid()
+            && !tids.contains(&wl)
+        {
+            tids.push(wl);
+        }
+        tids
     }
 
     /// Updates manual scale override (`<= 0.0` = Auto) and reconfigures output & toplevels.
@@ -793,7 +848,8 @@ impl AndroidDisplay {
                 let mut st = lock_unpoisoned(&self.shared.render);
                 st.surface_attached = false;
                 st.stop = true;
-                st.pending_vsync_ms = None;
+                st.pending_vsync = None;
+                st.vsync_phase.reset_keepalive();
                 st.pending_attach = None;
                 self.shared.render_cv.notify_all();
             }
@@ -1872,16 +1928,21 @@ unsafe fn create_fallback_cursor_texture() -> GLuint {
 }
 
 fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
+    // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    if tid > 0 {
+        shared.gles_tid.store(tid, Ordering::Release);
+    }
     let mut renderer: Option<GlRenderer> = None;
 
     loop {
         // Pending dma-buf fences or copies: wake on our own to release or retry them.
         let poll = renderer.as_ref().is_some_and(GlRenderer::imports_pending);
-        let (attach, vsync_ms, dirty, stop) = {
+        let (attach, vsync, dirty, stop) = {
             let mut st = lock_unpoisoned(&shared.render);
             while !st.stop
                 && st.pending_attach.is_none()
-                && st.pending_vsync_ms.is_none()
+                && st.pending_vsync.is_none()
                 && !(st.dirty && renderer.is_some())
             {
                 if poll {
@@ -1904,7 +1965,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                 (None, None, false, true)
             } else {
                 let attach = st.pending_attach.take();
-                let vsync = st.pending_vsync_ms.take();
+                let vsync = st.pending_vsync.take();
                 let dirty = st.dirty;
                 st.dirty = false;
                 (attach, vsync, dirty, false)
@@ -1930,6 +1991,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             }
         }
 
+        let vsync_ms = vsync.map(|v| v.timestamp_ms);
         let Some(r) = &mut renderer else {
             if let Some(ts) = vsync_ms {
                 compositor.on_vsync(ts);
@@ -1951,7 +2013,22 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                 let snapshot = compositor.snapshot();
                 let shown = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
                 if !r.imports_retrying() {
-                    compositor.frame_presented(snapshot.commit_seq, shown.then(PresentTime::now));
+                    let present_time = shown.then(|| {
+                        let candidate_ns = vsync
+                            .map(|v| v.frame_time_ns)
+                            .filter(|&ns| ns > 0)
+                            .unwrap_or_else(|| {
+                                let now = PresentTime::now();
+                                (now.sec as i64)
+                                    .saturating_mul(1_000_000_000)
+                                    .saturating_add(now.nsec as i64)
+                            });
+                        let (ns, seq) = lock_unpoisoned(&shared.render)
+                            .vsync_phase
+                            .next_presentation(candidate_ns);
+                        PresentTime::from_nanos(ns, seq)
+                    });
+                    compositor.frame_presented(snapshot.commit_seq, present_time);
                 }
             } else if let Some(ts) = vsync_ms {
                 // Pure callback-only VSync with no visual changes: flush any completed copy acks
@@ -1977,6 +2054,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
         r.finish_imports(&compositor);
     }
     drop(renderer);
+    shared.gles_tid.store(0, Ordering::Release);
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
