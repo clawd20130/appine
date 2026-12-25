@@ -484,7 +484,7 @@ pub struct SharedRing {
     base: NonNull<u8>,
     mapped_len: usize,
     buffer_bytes: usize,
-    fd: Option<std::os::fd::OwnedFd>,
+    fd: Option<OwnedFd>,
     params: StreamParams,
     state: RingState,
 }

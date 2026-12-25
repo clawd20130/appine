@@ -358,6 +358,18 @@ pub(crate) struct TaskState {
 }
 
 impl Task {
+    /// Attaches a freshly spawned native helper process as this main thread's execution backend.
+    pub(crate) fn attach_native_main(
+        &self,
+        proc: Arc<crate::native::NativeProc>,
+        host_pid: i32,
+        host_tid: i32,
+    ) {
+        *self.native.borrow_mut() = Some(crate::native::NativeThread::new_main(proc));
+        self.native_exec.set(true);
+        self.sync.set_native_ids(host_pid, host_tid);
+    }
+
     /// Creates a thread for `cpu`, with its thread group's credentials.
     pub fn new(
         tid: Tid,
@@ -800,11 +812,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     };
     let mut seen = load(&generations);
     drop(k);
-    let mut dbt = if task.native_exec.get() {
-        None
-    } else {
-        attach(space)
-    };
+    let mut dbt = attach(space);
     let mut in_guest = false;
     let mut arena_step_once = false;
     loop {

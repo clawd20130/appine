@@ -43,7 +43,6 @@
 #define RPC_FAULT               3u
 #define RPC_FORK_DONE           4u
 #define RPC_VFORK_WAIT          5u
-#define RPC_CLONE_CHILD_READY   6u
 #define RPC_MAP_DONE            7u
 
 /* Host -> Guest actions */

@@ -251,25 +251,21 @@ native_fast_svc_entry:
     ldar w16, [x16]
     cbz  w16, .Lfast_slow
 
-    sub  x16, x8, #172               /* 0..6 */
-    sub  x17, x16, #6
-    cbz  x17, .Lfast_gettid
+    sub  x16, x8, #178               /* 0 iff SYS_gettid */
+    cbz  x16, .Lfast_gettid
 
-    /* 172..177: pid, ppid, uid, euid, gid, egid */
-    adrp x17, g_shm
-    ldr  x17, [x17, :lo12:g_shm]
+    /* 172..177: pid, ppid, uid, euid, gid, egid (x17 still holds g_shm) */
+    sub  x16, x8, #172               /* 0..5 */
     add  x17, x17, #16               /* &g_shm->hdr.ids[0] */
     ldr  w0, [x17, x16, lsl #2]
     ret
 
 .Lfast_gettid:
     /* Monotonic single-threaded fast path: tid == pid iff no thread was ever cloned */
-    adrp x17, g_ever_multithreaded
-    add  x17, x17, :lo12:g_ever_multithreaded
-    ldar w16, [x17]
+    adrp x16, g_ever_multithreaded
+    add  x16, x16, :lo12:g_ever_multithreaded
+    ldar w16, [x16]
     cbnz w16, .Lfast_slow
-    adrp x17, g_shm
-    ldr  x17, [x17, :lo12:g_shm]
     ldr  w0, [x17, #16]
     ret
 
@@ -366,12 +362,10 @@ native_fast_svc_entry:
     str  x1,  [x17, #240]            /* frame->regs.x[30] */
     str  x3,  [x17, #256]            /* frame->regs.pc = ret_pc */
 
-    /* Save original guest_sp = sp + 32, stub_ret_lr = x30, orig_x0 */
+    /* Save original guest_sp = sp + 32 and stub_ret_lr = x30 */
     add  x4,  sp,  #32
     str  x4,  [x17, #248]            /* frame->regs.sp */
     str  x30, [x17, #800]            /* frame->stub_ret_lr */
-    ldr  x5,  [x17, #0]
-    str  x5,  [x17, #808]            /* frame->orig_x0 */
 
     /* Save NZCV, TPIDR_EL0, FPCR, FPSR */
     mrs  x0, nzcv
@@ -422,7 +416,8 @@ native_fast_svc_entry:
     mov  x29, #0
     bl   fast_svc_dispatch
 
-    /* If non-zero (ACT_DELIVER_SIG / ACT_SIGRETURN / vfork parent), jump_guest_regs(&frame->regs) */
+    /* If non-zero (ACT_DELIVER_SIG / ACT_SIGRETURN / vfork parent / stack-unmapping munmap),
+     * jump_guest_regs(&frame->regs) */
     cbz  x0, .Lfast_ret_normal
     mov  x0, x19
     bl   jump_guest_regs

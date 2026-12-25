@@ -10,11 +10,11 @@ use std::cell::Cell;
 use std::ffi::{CStr, CString, OsStr};
 use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 
 use appine_engine::{Cpu, CpuState, PAGE_SIZE};
 use appine_hal::Event;
@@ -31,16 +31,19 @@ use crate::task::{Task, TaskSync};
 
 const NATIVE_SHM_MAGIC: u32 = 0x4150_4E56;
 const NATIVE_SHM_VERSION: u32 = 1;
-pub(crate) const NATIVE_MAX_SLOTS: usize = 128;
+const NATIVE_MAX_SLOTS: usize = 128;
 
 pub(crate) const GUEST_VA_LIMIT: u64 = 0x40_0000_0000;
 pub(crate) const ET_DYN_BASE: u64 = 0x04_0000_0000;
 pub(crate) const MMAP_FLOOR: u64 = 0x10_0000_0000;
-pub(crate) const MMAP_TOP: u64 = 0x37_0000_0000;
+const MMAP_TOP: u64 = 0x37_0000_0000;
 pub(crate) const INTERP_BASE: u64 = 0x38_0000_0000;
 pub(crate) const STACK_TOP: u64 = 0x3f_f000_0000;
 pub(crate) const STACK_SIZE: u64 = 8 << 20;
 pub(crate) const SIGRET_STUB_VA: u64 = 0x3f_f800_0000;
+
+const SYS_RT_SIGRETURN: u64 = 139;
+const HELPER_SO: &str = "libappine_native_guest.so";
 
 const NATIVE_FD_SHM: RawFd = 3;
 const NATIVE_FD_CTRL: RawFd = 4;
@@ -89,11 +92,42 @@ pub(crate) fn host_page_size() -> u64 {
     }
 }
 
-// Mask out BTI (bit 17) and MTE (bit 18) from guest AT_HWCAP2 while preserving SME1 and all other
-// hardware capabilities natively.
+// Mask out BTI (bit 17), MTE (bit 18), and MTE3 (bit 22) from guest AT_HWCAP2 while preserving
+// SME1 and all other hardware capabilities natively.
 const HWCAP2_BTI: u64 = 1 << 17;
 const HWCAP2_MTE: u64 = 1 << 18;
 const HWCAP2_MTE3: u64 = 1 << 22;
+const HWCAP2_MASK: u64 = HWCAP2_BTI | HWCAP2_MTE | HWCAP2_MTE3;
+
+#[inline]
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[inline]
+fn last_errno(fallback: i32) -> Errno {
+    Errno(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(fallback),
+    )
+}
+
+fn create_ctrl_socketpair() -> Result<(OwnedFd, OwnedFd), Errno> {
+    let mut pair = [-1i32; 2];
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            pair.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(Errno::EAGAIN);
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) })
+}
 
 const AT_SYSINFO_EHDR: u64 = 33;
 const AT_MINSIGSTKSZ: u64 = 51;
@@ -232,8 +266,7 @@ pub(crate) fn host_hwcap2() -> u64 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let v =
-            unsafe { libc::getauxval(libc::AT_HWCAP2) } & !(HWCAP2_BTI | HWCAP2_MTE | HWCAP2_MTE3);
+        let v = unsafe { libc::getauxval(libc::AT_HWCAP2) } & !HWCAP2_MASK;
         if v != 0 {
             HOST_HWCAP2.store(v, Ordering::Relaxed);
             return v;
@@ -250,10 +283,49 @@ pub(crate) fn host_hwcap2() -> u64 {
 ///   `APPINE_NATIVE_MAX_PROCS`.
 /// - `Disabled` (`0`, `false`, `off`, `disabled`): force pure DBT execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NativeMode {
+enum NativeMode {
     Disabled,
     Always,
     Auto,
+}
+
+fn resolve_env_with_host<T>(
+    envp: &[Vec<u8>],
+    prefix: &[u8],
+    host_val: Option<&[u8]>,
+    parse: fn(&[u8]) -> Option<T>,
+    default: T,
+) -> T {
+    let mut found = None;
+    for entry in envp {
+        if let Some(val) = entry.strip_prefix(prefix) {
+            found = parse(val);
+        }
+    }
+    if let Some(v) = found {
+        return v;
+    }
+    if let Some(v) = host_val.and_then(parse) {
+        return v;
+    }
+    default
+}
+
+fn resolve_env<T>(
+    envp: &[Vec<u8>],
+    var_name: &str,
+    prefix: &[u8],
+    parse: fn(&[u8]) -> Option<T>,
+    default: T,
+) -> T {
+    let host = std::env::var_os(var_name);
+    resolve_env_with_host(
+        envp,
+        prefix,
+        host.as_deref().map(OsStr::as_encoded_bytes),
+        parse,
+        default,
+    )
 }
 
 fn parse_mode(val: &[u8]) -> Option<NativeMode> {
@@ -285,60 +357,56 @@ fn parse_toggle(val: &[u8]) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
 fn mode_for_envp_with_host(envp: &[Vec<u8>], host_val: Option<&[u8]>) -> NativeMode {
-    let mut found = None;
-    for entry in envp {
-        if let Some(val) = entry.strip_prefix(b"APPINE_NATIVE_EXEC=") {
-            found = parse_mode(val);
-        }
-    }
-    if let Some(m) = found {
-        return m;
-    }
-    if let Some(val) = host_val
-        && let Some(m) = parse_mode(val)
-    {
-        return m;
-    }
-    NativeMode::Auto
+    resolve_env_with_host(
+        envp,
+        b"APPINE_NATIVE_EXEC=",
+        host_val,
+        parse_mode,
+        NativeMode::Auto,
+    )
 }
 
 /// Resolves `APPINE_NATIVE_EXEC` from guest `envp` (or host env override when guest `envp` does
 /// not explicitly set a non-empty value). Defaults to `NativeMode::Auto`.
-pub(crate) fn mode_for_envp(envp: &[Vec<u8>]) -> NativeMode {
-    let host = std::env::var_os("APPINE_NATIVE_EXEC");
-    mode_for_envp_with_host(envp, host.as_deref().map(OsStr::as_encoded_bytes))
+fn mode_for_envp(envp: &[Vec<u8>]) -> NativeMode {
+    resolve_env(
+        envp,
+        "APPINE_NATIVE_EXEC",
+        b"APPINE_NATIVE_EXEC=",
+        parse_mode,
+        NativeMode::Auto,
+    )
 }
 
+#[cfg(test)]
 fn fast_svc_enabled_with_host(envp: &[Vec<u8>], host_val: Option<&[u8]>) -> bool {
-    let mut found = None;
-    for entry in envp {
-        if let Some(val) = entry.strip_prefix(b"APPINE_NATIVE_FAST_SVC=") {
-            found = parse_toggle(val);
-        }
-    }
-    if let Some(b) = found {
-        return b;
-    }
-    if let Some(val) = host_val
-        && let Some(b) = parse_toggle(val)
-    {
-        return b;
-    }
-    true
+    resolve_env_with_host(
+        envp,
+        b"APPINE_NATIVE_FAST_SVC=",
+        host_val,
+        parse_toggle,
+        true,
+    )
 }
 
 /// Whether Phase 2 Fast-SVC load-time ELF `.text` rewriting is enabled (default `true`; set
 /// `APPINE_NATIVE_FAST_SVC=0` to force `SIGSYS`-only mode for A/B benchmarking or debugging).
 pub(crate) fn fast_svc_enabled(envp: &[Vec<u8>]) -> bool {
-    let host = std::env::var_os("APPINE_NATIVE_FAST_SVC");
-    fast_svc_enabled_with_host(envp, host.as_deref().map(OsStr::as_encoded_bytes))
+    resolve_env(
+        envp,
+        "APPINE_NATIVE_FAST_SVC",
+        b"APPINE_NATIVE_FAST_SVC=",
+        parse_toggle,
+        true,
+    )
 }
 
 /// In `APPINE_NATIVE_EXEC=auto`, keep tiny shells, short-lived coreutils, and background
 /// init/container/session plumbing daemons in DBT so the `APPINE_NATIVE_MAX_PROCS` helper pool is
 /// reserved for compilers, language runtimes, benchmarks, and Wayland/Vulkan/GUI applications.
-pub(crate) fn is_auto_eligible(exe_path: &[u8]) -> bool {
+fn is_auto_eligible(exe_path: &[u8]) -> bool {
     let base = exe_path.rsplit(|&b| b == b'/').next().unwrap_or(exe_path);
     if base.is_empty() {
         return false;
@@ -582,27 +650,25 @@ fn parse_max_procs(val: &[u8]) -> Option<usize> {
     std::str::from_utf8(val).ok()?.parse::<usize>().ok()
 }
 
+#[cfg(test)]
 fn max_native_procs_with_host(envp: &[Vec<u8>], host_val: Option<&[u8]>) -> usize {
-    let mut found = None;
-    for entry in envp {
-        if let Some(val) = entry.strip_prefix(b"APPINE_NATIVE_MAX_PROCS=") {
-            found = parse_max_procs(val);
-        }
-    }
-    if let Some(n) = found {
-        return n;
-    }
-    if let Some(val) = host_val
-        && let Some(n) = parse_max_procs(val)
-    {
-        return n;
-    }
-    DEFAULT_MAX_NATIVE_PROCS
+    resolve_env_with_host(
+        envp,
+        b"APPINE_NATIVE_MAX_PROCS=",
+        host_val,
+        parse_max_procs,
+        DEFAULT_MAX_NATIVE_PROCS,
+    )
 }
 
 fn max_native_procs(envp: &[Vec<u8>]) -> usize {
-    let host = std::env::var_os("APPINE_NATIVE_MAX_PROCS");
-    max_native_procs_with_host(envp, host.as_deref().map(OsStr::as_encoded_bytes))
+    resolve_env(
+        envp,
+        "APPINE_NATIVE_MAX_PROCS",
+        b"APPINE_NATIVE_MAX_PROCS=",
+        parse_max_procs,
+        DEFAULT_MAX_NATIVE_PROCS,
+    )
 }
 
 /// Race-free reservation of one active native helper slot against `APPINE_NATIVE_MAX_PROCS`.
@@ -682,19 +748,16 @@ fn sibling_helper_spec(so_path: &str) -> Option<String> {
             return None;
         }
         return match entry.rsplit_once('/') {
-            Some((dir, _)) if !dir.is_empty() => {
-                Some(format!("{apk}!/{dir}/libappine_native_guest.so"))
-            }
-            _ => Some(format!("{apk}!/libappine_native_guest.so")),
+            Some((dir, _)) if !dir.is_empty() => Some(format!("{apk}!/{dir}/{HELPER_SO}")),
+            _ => Some(format!("{apk}!/{HELPER_SO}")),
         };
     }
     if so_path.ends_with(".apk") {
-        return Some(format!(
-            "{so_path}!/lib/arm64-v8a/libappine_native_guest.so"
-        ));
+        return Some(format!("{so_path}!/lib/arm64-v8a/{HELPER_SO}"));
     }
-    let dir = PathBuf::from(so_path).parent()?.to_path_buf();
-    dir.join("libappine_native_guest.so")
+    Path::new(so_path)
+        .parent()?
+        .join(HELPER_SO)
         .to_str()
         .map(str::to_owned)
 }
@@ -867,80 +930,67 @@ pub(crate) fn vm_write(host_pid: i32, addr: u64, data: &[u8]) -> Result<(), Errn
     Ok(())
 }
 
+fn vm_read_cstr_chunks(
+    host_pid: i32,
+    addr: u64,
+    max: usize,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<bool, Errno>,
+) -> Result<bool, Errno> {
+    let mut total = 0usize;
+    let mut cur = addr;
+    let mut page_buf = [0u8; PAGE_SIZE as usize];
+    loop {
+        if cur >= GUEST_VA_LIMIT {
+            return Err(Errno::EFAULT);
+        }
+        let avail = (GUEST_VA_LIMIT - cur) as usize;
+        let chunk = ((PAGE_SIZE - cur % PAGE_SIZE) as usize).min(avail);
+        vm_read(host_pid, cur, &mut page_buf[..chunk])?;
+        let bytes = &page_buf[..chunk];
+        if let Some(n) = bytes.iter().position(|&b| b == 0) {
+            total += n;
+            if total > max {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            return on_chunk(&bytes[..n]);
+        }
+        total += chunk;
+        if total > max {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        if !on_chunk(bytes)? {
+            return Ok(false);
+        }
+        cur = cur.checked_add(chunk as u64).ok_or(Errno::EFAULT)?;
+    }
+}
+
 pub(crate) fn vm_read_cstr_into(
     host_pid: i32,
     addr: u64,
     buf: &mut [u8],
     max: usize,
 ) -> Result<Option<usize>, Errno> {
-    if addr >= GUEST_VA_LIMIT {
-        return Err(Errno::EFAULT);
-    }
-    let cap = buf.len().min(max);
     let mut out_len = 0usize;
-    let mut cur = addr;
-    let mut page_buf = [0u8; PAGE_SIZE as usize];
-    loop {
-        if cur >= GUEST_VA_LIMIT {
-            return Err(Errno::EFAULT);
+    let fitted = vm_read_cstr_chunks(host_pid, addr, max, |bytes| {
+        let next = out_len + bytes.len();
+        if next > buf.len() {
+            return Ok(false);
         }
-        let avail = (GUEST_VA_LIMIT - cur) as usize;
-        let chunk = ((PAGE_SIZE - cur % PAGE_SIZE) as usize).min(avail);
-        vm_read(host_pid, cur, &mut page_buf[..chunk])?;
-        let bytes = &page_buf[..chunk];
-        if let Some(n) = bytes.iter().position(|&b| b == 0) {
-            let total = out_len + n;
-            if total > max {
-                return Err(Errno::ENAMETOOLONG);
-            }
-            if total > buf.len() {
-                return Ok(None);
-            }
-            buf[out_len..total].copy_from_slice(&bytes[..n]);
-            return Ok(Some(total));
-        }
-        let total = out_len + chunk;
-        if total > max {
-            return Err(Errno::ENAMETOOLONG);
-        }
-        if total > cap {
-            return Ok(None);
-        }
-        buf[out_len..total].copy_from_slice(bytes);
-        out_len = total;
-        cur = cur.checked_add(chunk as u64).ok_or(Errno::EFAULT)?;
-    }
+        buf[out_len..next].copy_from_slice(bytes);
+        out_len = next;
+        Ok(true)
+    })?;
+    Ok(fitted.then_some(out_len))
 }
 
 pub(crate) fn vm_read_cstr(host_pid: i32, addr: u64, max: usize) -> Result<Vec<u8>, Errno> {
-    if addr >= GUEST_VA_LIMIT {
-        return Err(Errno::EFAULT);
-    }
     let mut out = Vec::new();
-    let mut cur = addr;
-    let mut page_buf = [0u8; PAGE_SIZE as usize];
-    loop {
-        if cur >= GUEST_VA_LIMIT {
-            return Err(Errno::EFAULT);
-        }
-        let avail = (GUEST_VA_LIMIT - cur) as usize;
-        let chunk = ((PAGE_SIZE - cur % PAGE_SIZE) as usize).min(avail);
-        vm_read(host_pid, cur, &mut page_buf[..chunk])?;
-        let bytes = &page_buf[..chunk];
-        if let Some(n) = bytes.iter().position(|&b| b == 0) {
-            out.extend_from_slice(&bytes[..n]);
-            return if out.len() > max {
-                Err(Errno::ENAMETOOLONG)
-            } else {
-                Ok(out)
-            };
-        }
+    vm_read_cstr_chunks(host_pid, addr, max, |bytes| {
         out.extend_from_slice(bytes);
-        if out.len() > max {
-            return Err(Errno::ENAMETOOLONG);
-        }
-        cur = cur.checked_add(chunk as u64).ok_or(Errno::EFAULT)?;
-    }
+        Ok(true)
+    })?;
+    Ok(out)
 }
 
 // ---- Low-level futex & SCM_RIGHTS helpers ----
@@ -993,13 +1043,11 @@ fn send_ctrl_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> Result<(), Errno
             return Ok(());
         }
         if n < 0 {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if err == libc::EINTR {
+            let err = last_errno(libc::EIO);
+            if err == Errno::EINTR {
                 continue;
             }
-            return Err(Errno(err));
+            return Err(err);
         }
         return Err(Errno::EIO);
     }
@@ -1026,10 +1074,7 @@ fn dup_for_map(host_fd: RawFd, readonly_only: bool) -> Result<OwnedFd, Errno> {
     }
     let duped = unsafe { libc::fcntl(host_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
-        let err = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EMFILE);
-        return Err(Errno(err));
+        return Err(last_errno(libc::EMFILE));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
@@ -1048,13 +1093,11 @@ fn recv_ctrl_exact(sock: RawFd, dst: &mut [u8]) -> Result<(), Errno> {
             return Ok(());
         }
         if n < 0 {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if err == libc::EINTR {
+            let err = last_errno(libc::EIO);
+            if err == Errno::EINTR {
                 continue;
             }
-            return Err(Errno(err));
+            return Err(err);
         }
         return Err(Errno::EIO);
     }
@@ -1199,6 +1242,11 @@ impl<'a> SlotRef<'a> {
             std::ptr::addr_of_mut!((*self.ptr).aux3).write(aux3);
         }
     }
+
+    #[inline]
+    fn write_simple_reply(self, action: u32, ret: u64, aux0: u64) {
+        self.write_reply(action, ret, 0, aux0, 0, 0, 0);
+    }
 }
 
 impl ShmMapping {
@@ -1212,11 +1260,9 @@ impl ShmMapping {
             if unsafe { libc::ftruncate(fd.as_raw_fd(), size) } == 0 {
                 break;
             }
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::ENOMEM);
-            if err != libc::EINTR {
-                return Err(Errno(err));
+            let err = last_errno(libc::ENOMEM);
+            if err != Errno::EINTR {
+                return Err(err);
             }
         }
         let raw = unsafe {
@@ -1230,10 +1276,7 @@ impl ShmMapping {
             )
         };
         if raw == libc::MAP_FAILED {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::ENOMEM);
-            return Err(Errno(err));
+            return Err(last_errno(libc::ENOMEM));
         }
         let ptr = NonNull::new(raw.cast::<NativeShm>()).ok_or(Errno::ENOMEM)?;
         unsafe {
@@ -1259,7 +1302,8 @@ impl ShmMapping {
             idx < NATIVE_MAX_SLOTS,
             "native slot index {idx} out of bounds"
         );
-        let slots = unsafe { std::ptr::addr_of_mut!((*self.ptr.as_ptr()).slots) as *mut NativeSlot };
+        let slots =
+            unsafe { std::ptr::addr_of_mut!((*self.ptr.as_ptr()).slots) as *mut NativeSlot };
         SlotRef {
             ptr: unsafe { slots.add(idx) },
             _shm: PhantomData,
@@ -1339,7 +1383,7 @@ impl NativeProc {
     /// Populates the shared immutable ID cache (`[pid, ppid, uid, euid, gid, egid]`) and enables
     /// lock-free userspace Fast-SVC reads when no foreign thread group is sharing this helper.
     pub(crate) fn set_ids(&self, ids: [u32; 6]) {
-        let mut st = self.id_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = lock_unpoison(&self.id_state);
         let hdr = self.shm.hdr();
         hdr.id_valid.store(0, Ordering::Release);
         for (slot, val) in hdr.ids.iter().zip(ids) {
@@ -1353,13 +1397,13 @@ impl NativeProc {
 
     /// Updates cached `ppid` (e.g. when the parent exits and the process is reparented).
     pub(crate) fn update_ppid(&self, ppid: u32) {
-        let _st = self.id_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _st = lock_unpoison(&self.id_state);
         self.shm.hdr().ids[1].store(ppid, Ordering::Release);
     }
 
     /// Updates cached credential IDs (`uid`, `euid`, `gid`, `egid`) after a cred-mutating syscall.
     pub(crate) fn update_creds(&self, uid: u32, euid: u32, gid: u32, egid: u32) {
-        let _st = self.id_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _st = lock_unpoison(&self.id_state);
         let hdr = self.shm.hdr();
         hdr.ids[2].store(uid, Ordering::Release);
         hdr.ids[3].store(euid, Ordering::Release);
@@ -1370,23 +1414,23 @@ impl NativeProc {
     /// Permanently disables the process-global Fast-SVC ID cache (used when per-thread credentials
     /// diverge in a multi-threaded process).
     pub(crate) fn disable_id_cache(&self) {
-        let mut st = self.id_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = lock_unpoison(&self.id_state);
         st.disabled = true;
         self.shm.hdr().id_valid.store(0, Ordering::Release);
     }
 
     /// Increments the count of foreign thread groups sharing this helper (`CLONE_VFORK` /
     /// non-thread `CLONE_VM`), disabling `id_valid` until all of them detach.
-    pub(crate) fn acquire_shared_tg(&self) {
-        let mut st = self.id_state.lock().unwrap_or_else(PoisonError::into_inner);
+    fn acquire_shared_tg(&self) {
+        let mut st = lock_unpoison(&self.id_state);
         st.shared_tg_count = st.shared_tg_count.saturating_add(1);
         self.shm.hdr().id_valid.store(0, Ordering::Release);
     }
 
     /// Decrements the foreign thread-group share count and re-enables `id_valid` once no foreign
     /// thread group remains (unless permanently disabled).
-    pub(crate) fn release_shared_tg(&self) {
-        let mut st = self.id_state.lock().unwrap_or_else(PoisonError::into_inner);
+    fn release_shared_tg(&self) {
+        let mut st = lock_unpoison(&self.id_state);
         st.shared_tg_count = st.shared_tg_count.saturating_sub(1);
         if st.shared_tg_count == 0 && !st.disabled && st.populated {
             self.shm.hdr().id_valid.store(1, Ordering::Release);
@@ -1401,10 +1445,7 @@ impl NativeProc {
         for attempt in 0..64 {
             let mut draining = false;
             {
-                let mut slots = self
-                    .slot_alloc
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut slots = lock_unpoison(&self.slot_alloc);
                 for (i, used) in slots.iter_mut().enumerate() {
                     if !*used {
                         let slot = self.shm.slot(i);
@@ -1431,10 +1472,7 @@ impl NativeProc {
     }
 
     fn free_slot(&self, idx: usize, reset_to_free: bool) {
-        let mut slots = self
-            .slot_alloc
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut slots = lock_unpoison(&self.slot_alloc);
         if let Some(used) = slots.get_mut(idx) {
             if reset_to_free {
                 let slot = self.shm.slot(idx);
@@ -1471,8 +1509,7 @@ impl Drop for NativeProc {
                 let mut status: libc::c_int = 0;
                 loop {
                     let r = unsafe { libc::waitpid(self.host_pid, &mut status, 0) };
-                    if r < 0
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                    if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
                     {
                         continue;
                     }
@@ -1505,7 +1542,7 @@ pub(crate) fn abort_unstarted_clone_child(
 
 /// Pending specialized reply queued by a syscall handler (`mmap`, `clone`) to be delivered to the
 /// helper by `run_loop`.
-pub(crate) enum PendingAction {
+enum PendingAction {
     MapFd {
         fd: OwnedFd,
         addr: u64,
@@ -1557,35 +1594,13 @@ pub(crate) struct NativeThread {
 }
 
 impl NativeThread {
-    pub(crate) fn new_main(proc: Arc<NativeProc>) -> Self {
-        proc.active_threads.fetch_add(1, Ordering::AcqRel);
-        Self {
-            proc,
-            slot_idx: 0,
-            shared_tg: false,
-            counted_exit: false,
-            reset_slot_on_drop: false,
-            pending_fork_resume: false,
-            in_rpc: false,
-            pending_action: None,
-        }
-    }
-
-    pub(crate) fn new_fork_child(proc: Arc<NativeProc>) -> Self {
-        proc.active_threads.fetch_add(1, Ordering::AcqRel);
-        Self {
-            proc,
-            slot_idx: 0,
-            shared_tg: false,
-            counted_exit: false,
-            reset_slot_on_drop: false,
-            pending_fork_resume: true,
-            in_rpc: false,
-            pending_action: None,
-        }
-    }
-
-    pub(crate) fn new_clone_child(proc: Arc<NativeProc>, slot_idx: usize, shared_tg: bool) -> Self {
+    fn new(
+        proc: Arc<NativeProc>,
+        slot_idx: usize,
+        shared_tg: bool,
+        reset_slot_on_drop: bool,
+        pending_fork_resume: bool,
+    ) -> Self {
         proc.active_threads.fetch_add(1, Ordering::AcqRel);
         if shared_tg {
             proc.acquire_shared_tg();
@@ -1595,11 +1610,23 @@ impl NativeThread {
             slot_idx,
             shared_tg,
             counted_exit: false,
-            reset_slot_on_drop: true,
-            pending_fork_resume: false,
+            reset_slot_on_drop,
+            pending_fork_resume,
             in_rpc: false,
             pending_action: None,
         }
+    }
+
+    pub(crate) fn new_main(proc: Arc<NativeProc>) -> Self {
+        Self::new(proc, 0, false, false, false)
+    }
+
+    pub(crate) fn new_fork_child(proc: Arc<NativeProc>) -> Self {
+        Self::new(proc, 0, false, false, true)
+    }
+
+    pub(crate) fn new_clone_child(proc: Arc<NativeProc>, slot_idx: usize, shared_tg: bool) -> Self {
+        Self::new(proc, slot_idx, shared_tg, true, false)
     }
 
     pub(crate) fn proc(&self) -> &Arc<NativeProc> {
@@ -1693,21 +1720,28 @@ impl NativeThread {
         }
     }
 
-    /// Terminates the old helper cleanly when `execve` replaces this task's address space,
-    /// returning the `Send` `Arc<NativeProc>` so the caller can drop the last reference (and any
-    /// blocking `waitpid`) outside the BKL.
-    pub(crate) fn finish_for_exec_into_proc(mut self) -> Arc<NativeProc> {
+    fn reply_exit(&mut self, allow_group_exit: bool, clear_tid: u64) {
         if self.in_rpc {
-            let act = if self.proc.active_threads.load(Ordering::Acquire) <= 1 && !self.shared_tg {
+            let act = if allow_group_exit
+                && self.proc.active_threads.load(Ordering::Acquire) <= 1
+                && !self.shared_tg
+            {
                 self.proc.mark_clean_exit();
                 ACT_EXIT_GROUP
             } else {
                 ACT_EXIT_THREAD
             };
             self.reset_slot_on_drop = false;
-            self.reply_simple(act, 0, 0);
+            self.reply_simple(act, 0, clear_tid);
             self.in_rpc = false;
         }
+    }
+
+    /// Terminates the old helper cleanly when `execve` replaces this task's address space,
+    /// returning the `Send` `Arc<NativeProc>` so the caller can drop the last reference (and any
+    /// blocking `waitpid`) outside the BKL.
+    pub(crate) fn finish_for_exec_into_proc(mut self) -> Arc<NativeProc> {
+        self.reply_exit(true, 0);
         self.pending_action = None;
         self.release_accounting();
         let proc = self.proc.clone();
@@ -1717,7 +1751,7 @@ impl NativeThread {
 
     fn reply_simple(&self, action: u32, ret: u64, aux0: u64) {
         let slot = self.proc.shm.slot(self.slot_idx);
-        slot.write_reply(action, ret, 0, aux0, 0, 0, 0);
+        slot.write_simple_reply(action, ret, aux0);
         wake_guest_slot(slot);
     }
 }
@@ -1731,23 +1765,10 @@ pub(crate) fn execute_fork(
 ) -> Result<(Arc<NativeProc>, i32), Errno> {
     let reservation = ProcReservation::try_acquire(proc.max_procs).ok_or(Errno::EAGAIN)?;
     let child_shm = ShmMapping::create()?;
-    let mut pair = [-1i32; 2];
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            0,
-            pair.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return Err(Errno::EAGAIN);
-    }
-    let child_host_ctrl = unsafe { OwnedFd::from_raw_fd(pair[0]) };
-    let child_guest_ctrl = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+    let (child_host_ctrl, child_guest_ctrl) = create_ctrl_socketpair()?;
 
     let child_host_pid = {
-        let sock = proc.ctrl_op.lock().unwrap_or_else(PoisonError::into_inner);
+        let sock = lock_unpoison(&proc.ctrl_op);
         send_ctrl_fds(
             sock.as_raw_fd(),
             &[0u8],
@@ -1756,7 +1777,7 @@ pub(crate) fn execute_fork(
         drop(child_guest_ctrl);
 
         let slot = proc.shm.slot(slot_idx);
-        slot.write_reply(ACT_FORK_PROC, 0, 0, 0, 0, 0, 0);
+        slot.write_simple_reply(ACT_FORK_PROC, 0, 0);
         wake_guest_slot(slot);
 
         // Wait for parent helper's RPC_FORK_DONE while holding `ctrl_op` so no concurrent thread
@@ -1786,11 +1807,7 @@ pub(crate) fn execute_fork(
 
 impl Drop for NativeThread {
     fn drop(&mut self) {
-        if self.in_rpc {
-            self.reset_slot_on_drop = false;
-            self.reply_simple(ACT_EXIT_THREAD, 0, 0);
-            self.in_rpc = false;
-        }
+        self.reply_exit(false, 0);
         self.release_accounting();
         self.proc.free_slot(self.slot_idx, self.reset_slot_on_drop);
     }
@@ -1874,6 +1891,45 @@ fn host_spin_ticks_us(us: u64) -> u64 {
         .max(16)
 }
 
+#[inline]
+fn slot_ready_result(slot: SlotRef<'_>) -> WaitResult {
+    if slot.host_tid().load(Ordering::Acquire) < 0 {
+        WaitResult::Aborted
+    } else {
+        WaitResult::Ready
+    }
+}
+
+#[inline]
+fn poll_slot_req(
+    proc: &NativeProc,
+    slot: SlotRef<'_>,
+    sync: Option<&TaskSync>,
+    event: Option<&Event>,
+) -> Option<WaitResult> {
+    if !refresh_slot_host_tid(proc, slot, sync, event) {
+        return Some(WaitResult::Aborted);
+    }
+    if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
+        return Some(slot_ready_result(slot));
+    }
+    None
+}
+
+fn helper_exited(proc: &NativeProc) -> bool {
+    if proc.direct_child && !proc.reaped.load(Ordering::Acquire) {
+        let mut st: libc::c_int = 0;
+        let wr = unsafe { libc::waitpid(proc.host_pid, &mut st, libc::WNOHANG) };
+        if wr == proc.host_pid {
+            proc.exit_status.store(st, Ordering::Release);
+            proc.reaped.store(true, Ordering::Release);
+            return true;
+        }
+        return false;
+    }
+    proc.reaped.load(Ordering::Acquire) || unsafe { libc::kill(proc.host_pid, 0) } != 0
+}
+
 /// Adaptive time-bounded short-spin-then-futex wait for the helper thread to post `SLOT_REQ_READY`.
 fn wait_slot_req(
     proc: &NativeProc,
@@ -1885,30 +1941,16 @@ fn wait_slot_req(
     #[cfg(target_arch = "aarch64")]
     let mut spin_ticks = host_spin_ticks_us(40);
     loop {
-        if !refresh_slot_host_tid(proc, slot, sync, event) {
-            return WaitResult::Aborted;
-        }
-        if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
-            return if slot.host_tid().load(Ordering::Acquire) < 0 {
-                WaitResult::Aborted
-            } else {
-                WaitResult::Ready
-            };
+        if let Some(res) = poll_slot_req(proc, slot, sync, event) {
+            return res;
         }
         #[cfg(target_arch = "aarch64")]
         {
             let deadline = host_cntvct().wrapping_add(spin_ticks);
             loop {
                 for _ in 0..16 {
-                    if !refresh_slot_host_tid(proc, slot, sync, event) {
-                        return WaitResult::Aborted;
-                    }
-                    if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
-                        return if slot.host_tid().load(Ordering::Acquire) < 0 {
-                            WaitResult::Aborted
-                        } else {
-                            WaitResult::Ready
-                        };
+                    if let Some(res) = poll_slot_req(proc, slot, sync, event) {
+                        return res;
                     }
                     std::hint::spin_loop();
                 }
@@ -1920,15 +1962,8 @@ fn wait_slot_req(
         #[cfg(not(target_arch = "aarch64"))]
         {
             for _ in 0..2000 {
-                if !refresh_slot_host_tid(proc, slot, sync, event) {
-                    return WaitResult::Aborted;
-                }
-                if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
-                    return if slot.host_tid().load(Ordering::Acquire) < 0 {
-                        WaitResult::Aborted
-                    } else {
-                        WaitResult::Ready
-                    };
+                if let Some(res) = poll_slot_req(proc, slot, sync, event) {
+                    return res;
                 }
                 std::hint::spin_loop();
             }
@@ -1937,44 +1972,17 @@ fn wait_slot_req(
         let cur = slot.state().load(Ordering::SeqCst);
         if cur == SLOT_REQ_READY {
             slot.host_wait().store(0, Ordering::Relaxed);
-            return if slot.host_tid().load(Ordering::Acquire) < 0 {
-                WaitResult::Aborted
-            } else {
-                WaitResult::Ready
-            };
+            return slot_ready_result(slot);
         }
         if !refresh_slot_host_tid(proc, slot, sync, event) {
             slot.host_wait().store(0, Ordering::Relaxed);
             return WaitResult::Aborted;
         }
         // Check if helper process is still alive before sleeping.
-        if proc.direct_child && !proc.reaped.load(Ordering::Acquire) {
-            let mut st: libc::c_int = 0;
-            let wr = unsafe { libc::waitpid(proc.host_pid, &mut st, libc::WNOHANG) };
-            if wr == proc.host_pid {
-                proc.exit_status.store(st, Ordering::Release);
-                proc.reaped.store(true, Ordering::Release);
-                slot.host_wait().store(0, Ordering::Relaxed);
-                return if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
-                    if slot.host_tid().load(Ordering::Acquire) < 0 {
-                        WaitResult::Aborted
-                    } else {
-                        WaitResult::Ready
-                    }
-                } else {
-                    WaitResult::HelperDead
-                };
-            }
-        } else if proc.reaped.load(Ordering::Acquire)
-            || unsafe { libc::kill(proc.host_pid, 0) } != 0
-        {
+        if helper_exited(proc) {
             slot.host_wait().store(0, Ordering::Relaxed);
             return if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
-                if slot.host_tid().load(Ordering::Acquire) < 0 {
-                    WaitResult::Aborted
-                } else {
-                    WaitResult::Ready
-                }
+                slot_ready_result(slot)
             } else {
                 WaitResult::HelperDead
             };
@@ -2043,9 +2051,7 @@ fn spawn_helper_process(
         gctrl_raw,
         reply: reply_tx,
     };
-    tx_lock
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    lock_unpoison(tx_lock)
         .send(req)
         .map_err(|_| Errno::EAGAIN)?;
     reply_rx.recv().map_err(|_| Errno::EAGAIN)?
@@ -2078,10 +2084,7 @@ fn fork_and_exec_helper(
 
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        let err = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EAGAIN);
-        return Err(Errno(err));
+        return Err(last_errno(libc::EAGAIN));
     }
     if pid == 0 {
         // Async-signal-safe child path ONLY!
@@ -2144,48 +2147,7 @@ pub(crate) struct SpawnedNative {
     pub auxv: Rc<[u64]>,
 }
 
-/// Spawns `libappine_native_guest.so`, maps ELF + interpreter segments, builds and writes the
-/// initial stack with real host `AT_HWCAP`/`AT_HWCAP2` (including SME1!), populates the immutable
-/// ID cache, and arms seccomp (plus Fast-SVC load-time ELF `.text` rewriting when enabled).
-/// Called OUTSIDE the BKL.
-pub(crate) fn spawn_and_load(
-    prepared: &Prepared<'_>,
-    args: &Args<'_>,
-    guest_tid: i32,
-    initial_ids: [u32; 6],
-    fast_svc: bool,
-    reservation: ProcReservation,
-    helper: &HelperLaunch,
-) -> Result<SpawnedNative, LoadError> {
-    let host_page = host_page_size();
-    let plan: NativeElfPlan = prepared.plan_native_with_page_size(host_page)?;
-
-    let shm = ShmMapping::create().map_err(LoadError::Memory)?;
-    let mut pair = [-1i32; 2];
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            0,
-            pair.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return Err(LoadError::Memory(Errno::EAGAIN));
-    }
-    let host_ctrl = unsafe { OwnedFd::from_raw_fd(pair[0]) };
-    let guest_ctrl = unsafe { OwnedFd::from_raw_fd(pair[1]) };
-
-    let pid = spawn_helper_process(helper, shm.fd.as_raw_fd(), guest_ctrl.as_raw_fd())
-        .map_err(LoadError::Memory)?;
-    drop(guest_ctrl);
-
-    // Wrap immediately in NativeProc so any early error reaps `pid` and releases the reservation!
-    let proc = NativeProc::new_with_reservation(pid, true, shm, host_ctrl, reservation);
-    proc.set_ids(initial_ids);
-    let fast_flag = u64::from(fast_svc) * u64::from(BOOT_GO_FLAG_FAST_SVC);
-
-    // 1. Receive BootHello from helper
+fn recv_boot_hello(proc: &NativeProc) -> Result<BootHello, LoadError> {
     let mut hello = BootHello::default();
     let hello_bytes = unsafe {
         std::slice::from_raw_parts_mut(
@@ -2194,7 +2156,7 @@ pub(crate) fn spawn_and_load(
         )
     };
     {
-        let sock = proc.ctrl_op.lock().unwrap_or_else(PoisonError::into_inner);
+        let sock = lock_unpoison(&proc.ctrl_op);
         recv_ctrl_exact(sock.as_raw_fd(), hello_bytes).map_err(LoadError::Memory)?;
     }
     if hello.magic != NATIVE_SHM_MAGIC
@@ -2207,13 +2169,14 @@ pub(crate) fn spawn_and_load(
         ));
         return Err(LoadError::Memory(Errno::EINVAL));
     }
+    Ok(hello)
+}
 
-    let guest_hwcap = hello.hwcap;
-    let guest_hwcap2 = hello.hwcap2 & !(HWCAP2_BTI | HWCAP2_MTE | HWCAP2_MTE3);
-    HOST_HWCAP.store(guest_hwcap, Ordering::Relaxed);
-    HOST_HWCAP2.store(guest_hwcap2, Ordering::Relaxed);
-
-    // 2. Map every PT_LOAD segment of main ELF and interpreter ELF.
+fn map_plan_segments(
+    proc: &NativeProc,
+    plan: &NativeElfPlan,
+    fast_flag: u64,
+) -> Result<(), LoadError> {
     // Always scan the dynamic linker and static binaries; for dynamically linked mains only scan
     // segments <= 4 MiB so large C++/Qt/LLVM executables skip pointless `.text` scanning (seccomp
     // stays 100% armed as fallback).
@@ -2259,28 +2222,39 @@ pub(crate) fn spawn_and_load(
             aux0: if scan_seg { fast_flag } else { 0 },
             aux1: 0,
         };
-        send_boot_cmd(&proc, &msg, send_fd).map_err(LoadError::Memory)?;
+        send_boot_cmd(proc, &msg, send_fd).map_err(LoadError::Memory)?;
         drop(temp_memfd);
     }
+    Ok(())
+}
 
-    // 3. Map main guest stack [STACK_TOP - STACK_SIZE, STACK_TOP)
+#[allow(clippy::too_many_arguments)]
+fn setup_initial_stack(
+    proc: &NativeProc,
+    pid: i32,
+    plan: &NativeElfPlan,
+    args: &Args<'_>,
+    host_page: u64,
+    host_vdso: u64,
+    guest_hwcap: u64,
+    guest_hwcap2: u64,
+) -> Result<loader::NativeStackImage, LoadError> {
     let stack_base = STACK_TOP - STACK_SIZE;
     let stack_msg = BootMsg {
         cmd: BOOT_CMD_MAP_STACK,
-        prot: 3, // RW
+        prot: (libc::PROT_READ | libc::PROT_WRITE) as u32,
         vaddr: stack_base,
         memsz: STACK_SIZE,
         ..BootMsg::default()
     };
-    send_boot_cmd(&proc, &stack_msg, None).map_err(LoadError::Memory)?;
+    send_boot_cmd(proc, &stack_msg, None).map_err(LoadError::Memory)?;
 
-    // 4. Build initial stack + auxv with REAL host AT_HWCAP / AT_HWCAP2 (SME1!) & host vDSO
     let mut random = [0u8; 16];
     appine_hal::fill_random(&mut random).map_err(|e| LoadError::Memory(Errno(e)))?;
 
     let mut auxv = Vec::with_capacity(21);
-    if hello.host_vdso != 0 {
-        auxv.push((AT_SYSINFO_EHDR, hello.host_vdso));
+    if host_vdso != 0 {
+        auxv.push((AT_SYSINFO_EHDR, host_vdso));
     }
     auxv.extend_from_slice(&[
         (AT_MINSIGSTKSZ, crate::signal::MIN_SIGSTKSZ),
@@ -2309,6 +2283,62 @@ pub(crate) fn spawn_and_load(
         return Err(LoadError::ArgumentsTooLong);
     }
     vm_write(pid, stack_img.sp, &stack_img.bytes).map_err(LoadError::Memory)?;
+    Ok(stack_img)
+}
+
+/// Spawns `libappine_native_guest.so`, maps ELF + interpreter segments, builds and writes the
+/// initial stack with real host `AT_HWCAP`/`AT_HWCAP2` (including SME1!), populates the immutable
+/// ID cache, and arms seccomp (plus Fast-SVC load-time ELF `.text` rewriting when enabled).
+/// Called OUTSIDE the BKL.
+pub(crate) fn spawn_and_load(
+    prepared: &Prepared<'_>,
+    args: &Args<'_>,
+    guest_tid: i32,
+    initial_ids: [u32; 6],
+    fast_svc: bool,
+    reservation: ProcReservation,
+    helper: &HelperLaunch,
+) -> Result<SpawnedNative, LoadError> {
+    let host_page = host_page_size();
+    let plan: NativeElfPlan = prepared.plan_native_with_page_size(host_page)?;
+
+    let shm = ShmMapping::create().map_err(LoadError::Memory)?;
+    let (host_ctrl, guest_ctrl) = create_ctrl_socketpair().map_err(LoadError::Memory)?;
+
+    let pid = spawn_helper_process(helper, shm.fd.as_raw_fd(), guest_ctrl.as_raw_fd())
+        .map_err(LoadError::Memory)?;
+    drop(guest_ctrl);
+
+    // Wrap immediately in NativeProc so any early error reaps `pid` and releases the reservation!
+    let proc = NativeProc::new_with_reservation(pid, true, shm, host_ctrl, reservation);
+    proc.set_ids(initial_ids);
+    let fast_flag = if fast_svc {
+        u64::from(BOOT_GO_FLAG_FAST_SVC)
+    } else {
+        0
+    };
+
+    // 1. Receive BootHello from helper and cache real host HWCAP/HWCAP2.
+    let hello = recv_boot_hello(&proc)?;
+    let guest_hwcap = hello.hwcap;
+    let guest_hwcap2 = hello.hwcap2 & !HWCAP2_MASK;
+    HOST_HWCAP.store(guest_hwcap, Ordering::Relaxed);
+    HOST_HWCAP2.store(guest_hwcap2, Ordering::Relaxed);
+
+    // 2. Map every PT_LOAD segment of main ELF and interpreter ELF.
+    map_plan_segments(&proc, &plan, fast_flag)?;
+
+    // 3–4. Map and populate the initial guest stack + auxv.
+    let stack_img = setup_initial_stack(
+        &proc,
+        pid,
+        &plan,
+        args,
+        host_page,
+        hello.host_vdso,
+        guest_hwcap,
+        guest_hwcap2,
+    )?;
 
     // 5. Send BOOT_CMD_GO -> helper arms sigaltstack, signal handlers, seccomp, and jumps to guest!
     let go_msg = BootMsg {
@@ -2349,16 +2379,11 @@ fn send_boot_cmd(proc: &NativeProc, msg: &BootMsg, fd: Option<RawFd>) -> Result<
             std::mem::size_of::<BootMsg>(),
         )
     };
-    let sock = proc.ctrl_op.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(f) = fd {
-        send_ctrl_fds(sock.as_raw_fd(), bytes, &[f])?;
-    } else {
-        send_ctrl_fds(sock.as_raw_fd(), bytes, &[])?;
-    }
-    let mut status = 0i32;
-    let st_bytes =
-        unsafe { std::slice::from_raw_parts_mut((&mut status as *mut i32).cast::<u8>(), 4) };
-    recv_ctrl_exact(sock.as_raw_fd(), st_bytes)?;
+    let sock = lock_unpoison(&proc.ctrl_op);
+    send_ctrl_fds(sock.as_raw_fd(), bytes, fd.as_slice())?;
+    let mut st_bytes = [0u8; 4];
+    recv_ctrl_exact(sock.as_raw_fd(), &mut st_bytes)?;
+    let status = i32::from_ne_bytes(st_bytes);
     if status < 0 {
         return Err(Errno(-status));
     }
@@ -2396,7 +2421,12 @@ fn handle_helper_death(
 ) -> NativeExit {
     let wstatus = proc.exit_status.load(Ordering::Acquire);
     let slot = proc.shm.slot(slot_idx);
-    let (op, nr, pc, sp) = (slot.read_op(), slot.read_nr(), slot.read_pc(), slot.read_sp());
+    let (op, nr, pc, sp) = (
+        slot.read_op(),
+        slot.read_nr(),
+        slot.read_pc(),
+        slot.read_sp(),
+    );
     {
         let _k = shared.lock();
         if !task.killed.get() {
@@ -2423,9 +2453,13 @@ fn handle_helper_death(
             });
         }
     }
+    detach_native_thread(task, false)
+}
+
+fn detach_native_thread(task: &Rc<Task>, reset_slot_on_drop: bool) -> NativeExit {
     if let Some(nt) = task.native.borrow_mut().as_mut() {
         nt.in_rpc = false;
-        nt.reset_slot_on_drop = false;
+        nt.reset_slot_on_drop = reset_slot_on_drop;
         nt.release_accounting();
     }
     task.sync.clear_native_ids();
@@ -2433,40 +2467,66 @@ fn handle_helper_death(
 }
 
 fn handle_slot_aborted(task: &Rc<Task>) -> NativeExit {
+    detach_native_thread(task, true)
+}
+
+fn reply_exit_for_task(
+    task: &Rc<Task>,
+    exit_is_group: bool,
+    clear_tid_for_exit: u64,
+) -> NativeExit {
     if let Some(nt) = task.native.borrow_mut().as_mut() {
-        nt.in_rpc = false;
-        nt.reset_slot_on_drop = true;
+        nt.reply_exit(exit_is_group, clear_tid_for_exit);
         nt.release_accounting();
     }
     task.sync.clear_native_ids();
     NativeExit::Exit
 }
 
-fn reply_exit_for_task(
+fn prepare_exit(cx: &mut Cx<'_>) -> (bool, u64) {
+    let clear_tid = cx.t.clear_child_tid;
+    let exit_is_group = cx.t.group.borrow().threads.len() <= 1;
+    crate::syscall::flush_at_exit(cx);
+    (exit_is_group, clear_tid)
+}
+
+fn reply_cpu_state(
+    slot: SlotRef<'_>,
+    cur: &CpuState,
+    old_pc: u64,
+    old_sp: u64,
+    is_sigreturn: bool,
+) {
+    if is_sigreturn || cur.pc != old_pc || cur.sp != old_sp {
+        slot.store_cpu(cur);
+        let act = if is_sigreturn {
+            ACT_SIGRETURN
+        } else {
+            ACT_DELIVER_SIG
+        };
+        slot.write_simple_reply(act, 0, 0);
+    } else {
+        slot.write_simple_reply(ACT_RESUME, cur.x[0], 0);
+    }
+    wake_guest_slot(slot);
+}
+
+#[inline]
+fn mutates_creds_or_ns(nr: u64) -> bool {
+    matches!(nr, 143..=152 | 97 | 268)
+}
+
+fn wait_slot_or_exit(
+    shared: &Arc<Shared>,
     task: &Rc<Task>,
     proc: &NativeProc,
-    exit_is_group: bool,
-    clear_tid_for_exit: u64,
-) -> NativeExit {
-    if let Some(nt) = task.native.borrow_mut().as_mut() {
-        if nt.in_rpc {
-            let act = if exit_is_group
-                && proc.active_threads.load(Ordering::Acquire) <= 1
-                && !nt.shared_tg
-            {
-                proc.mark_clean_exit();
-                ACT_EXIT_GROUP
-            } else {
-                ACT_EXIT_THREAD
-            };
-            nt.reset_slot_on_drop = false;
-            nt.reply_simple(act, 0, clear_tid_for_exit);
-            nt.in_rpc = false;
-        }
-        nt.release_accounting();
+    slot_idx: usize,
+) -> Result<(), NativeExit> {
+    match wait_slot_req(proc, slot_idx, Some(&task.sync), Some(&task.event)) {
+        WaitResult::Ready => Ok(()),
+        WaitResult::Aborted => Err(handle_slot_aborted(task)),
+        WaitResult::HelperDead => Err(handle_helper_death(shared, task, proc, slot_idx)),
     }
-    task.sync.clear_native_ids();
-    NativeExit::Exit
 }
 
 /// Runs deferred `signal::deliver` under the BKL after a multi-step helper action (`ACT_MAP_FD`
@@ -2498,9 +2558,7 @@ fn finish_deferred_reply(
         cx.task.sync.entry.forget_syscall(cpu.state());
         let flow = signal::deliver(&mut cx, cpu, false);
         if let Flow::Exit = flow {
-            clear_tid_for_exit = cx.t.clear_child_tid;
-            exit_is_group = cx.t.group.borrow().threads.len() <= 1;
-            crate::syscall::flush_at_exit(&mut cx);
+            (exit_is_group, clear_tid_for_exit) = prepare_exit(&mut cx);
         }
         flow
     });
@@ -2515,26 +2573,250 @@ fn finish_deferred_reply(
         Flow::Exit
     });
     if let Flow::Exit = flow {
-        return Some(reply_exit_for_task(
-            task,
-            proc,
-            exit_is_group,
-            clear_tid_for_exit,
-        ));
+        return Some(reply_exit_for_task(task, exit_is_group, clear_tid_for_exit));
     }
     if let Some(nt) = task.native.borrow_mut().as_mut() {
         nt.in_rpc = false;
     }
-    let slot = proc.shm.slot(slot_idx);
-    let cur = cpu.state();
-    if cur.pc != old_pc || cur.sp != old_sp {
-        slot.store_cpu(cur);
-        slot.write_reply(ACT_DELIVER_SIG, 0, 0, 0, 0, 0, 0);
-    } else {
-        slot.write_reply(ACT_RESUME, cur.x[0], 0, 0, 0, 0, 0);
-    }
-    wake_guest_slot(slot);
+    reply_cpu_state(proc.shm.slot(slot_idx), cpu.state(), old_pc, old_sp, false);
     None
+}
+
+fn complete_fork_child_handshake(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    proc: &NativeProc,
+    slot_idx: usize,
+) -> Result<(), NativeExit> {
+    wait_slot_or_exit(shared, task, proc, slot_idx)?;
+    let htid = proc.shm.slot(slot_idx).host_tid().load(Ordering::Acquire);
+    if htid > 0 {
+        task.sync.set_native_ids(proc.host_pid(), htid);
+    }
+    {
+        let _k = shared.lock();
+        let st = task.state.borrow();
+        let g = st.group.borrow();
+        let pid = g.pid_ns.vnr(g.tgid).unwrap_or(g.tgid) as u32;
+        let ppid = g.pid_ns.vnr(g.ppid).unwrap_or(0) as u32;
+        let c = &g.cred;
+        proc.set_ids([
+            pid,
+            ppid,
+            c.uid_out(c.ruid),
+            c.uid_out(c.euid),
+            c.gid_out(c.rgid),
+            c.gid_out(c.egid),
+        ]);
+    }
+    let slot = proc.shm.slot(slot_idx);
+    slot.write_simple_reply(ACT_RESUME, 0, 0);
+    wake_guest_slot(slot);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pending_map_fd(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    cpu: &mut Cpu,
+    proc: &NativeProc,
+    slot_idx: usize,
+    old_pc: u64,
+    old_sp: u64,
+    fd: OwnedFd,
+    addr: u64,
+    len: u64,
+    prot: u32,
+    flags: u32,
+    offset: u64,
+    label: Option<(Option<Vec<u8>>, u64)>,
+    pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+    scan_fast_svc: bool,
+) -> Result<(), NativeExit> {
+    // Always request MAP_FD_FLAG_ACK_VA and hold `proc.ctrl_op` across the entire
+    // `send_ctrl -> wake_guest_slot -> wait_slot_req(RPC_MAP_DONE)` handshake so concurrent
+    // threads never interleave SCM_RIGHTS FDs.
+    let mut aux_flags = (prot & 7) | MAP_FD_FLAG_ACK_VA;
+    if pinned.is_some() {
+        aux_flags |= MAP_FD_FLAG_PINNED | MAP_FD_FLAG_NO_REWRITE;
+    } else if !scan_fast_svc {
+        aux_flags |= MAP_FD_FLAG_NO_REWRITE;
+    }
+    let wait_res = {
+        let ctrl = lock_unpoison(&proc.ctrl_op);
+        if send_ctrl_fds(ctrl.as_raw_fd(), &[0u8], &[fd.as_raw_fd()]).is_err() {
+            drop(ctrl);
+            return Err(handle_helper_death(shared, task, proc, slot_idx));
+        }
+        drop(fd);
+        let slot = proc.shm.slot(slot_idx);
+        slot.write_reply(ACT_MAP_FD, 0, aux_flags, addr, len, offset, flags as u64);
+        wake_guest_slot(slot);
+        wait_slot_req(proc, slot_idx, Some(&task.sync), Some(&task.event))
+    };
+    match wait_res {
+        WaitResult::Ready => {}
+        WaitResult::Aborted => return Err(handle_slot_aborted(task)),
+        WaitResult::HelperDead => return Err(handle_helper_death(shared, task, proc, slot_idx)),
+    }
+    let slot = proc.shm.slot(slot_idx);
+    let (map_op, map_res, map_len) = (slot.read_op(), slot.read_aux0() as i64, slot.read_aux1());
+    if let Some(exit) = finish_deferred_reply(
+        shared,
+        task,
+        cpu,
+        proc,
+        slot_idx,
+        old_pc,
+        old_sp,
+        map_res as u64,
+        |cx| {
+            if map_op == RPC_MAP_DONE && map_res >= 0 && (label.is_some() || pinned.is_some()) {
+                let (name, ino) = label.unwrap_or((None, 0));
+                cx.mm_mut()
+                    .native_record_map(map_res as u64, map_len, offset, name, ino, pinned);
+            }
+        },
+    ) {
+        return Err(exit);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pending_clone_thread(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    cpu: &mut Cpu,
+    proc: &NativeProc,
+    slot_idx: usize,
+    old_pc: u64,
+    old_sp: u64,
+    kick_after_pending: bool,
+    child_slot: usize,
+    stack: u64,
+    tls: u64,
+    flags: u64,
+    parent_vtid: i32,
+    child_vtid: i32,
+    child_tid: Tid,
+    child_sync: Arc<TaskSync>,
+    vfork_done: Option<Rc<Cell<bool>>>,
+) -> Result<bool, NativeExit> {
+    let is_vfork = vfork_done.is_some();
+    let slot = proc.shm.slot(slot_idx);
+    slot.write_reply(
+        ACT_CLONE_THREAD,
+        child_vtid as u64,
+        child_slot as u32,
+        stack,
+        tls,
+        flags,
+        u64::from(is_vfork),
+    );
+    wake_guest_slot(slot);
+
+    let Some(done) = vfork_done else {
+        if kick_after_pending {
+            task.sync.kick_native();
+        }
+        return Ok(false);
+    };
+
+    let wait_res = wait_slot_req(proc, slot_idx, Some(&task.sync), Some(&task.event));
+    if wait_res != WaitResult::Ready {
+        let k = shared.lock();
+        abort_unstarted_clone_child(&k, proc, child_slot, child_tid, Some(done));
+        drop(k);
+        return Err(match wait_res {
+            WaitResult::Aborted => handle_slot_aborted(task),
+            WaitResult::HelperDead => handle_helper_death(shared, task, proc, slot_idx),
+            WaitResult::Ready => unreachable!(),
+        });
+    }
+    let slot = proc.shm.slot(slot_idx);
+    let vop = slot.read_op();
+    let vaux0 = slot.read_aux0() as i64;
+    if vop != RPC_VFORK_WAIT {
+        // Helper returned an error directly to the parent guest without sending RPC_VFORK_WAIT;
+        // abort the unstarted child task and process this next guest RPC on the next iteration.
+        let k = shared.lock();
+        abort_unstarted_clone_child(&k, proc, child_slot, child_tid, Some(done));
+        drop(k);
+        return Ok(true);
+    }
+    if vaux0 <= 0 {
+        // Helper reported ACT_CLONE_THREAD failure via RPC_VFORK_WAIT.
+        let err_ret = if vaux0 < 0 {
+            vaux0 as u64
+        } else {
+            Errno::EAGAIN.to_syscall_return()
+        };
+        if let Some(exit) = finish_deferred_reply(
+            shared,
+            task,
+            cpu,
+            proc,
+            slot_idx,
+            old_pc,
+            old_sp,
+            err_ret,
+            |cx| {
+                abort_unstarted_clone_child(cx.kr(), proc, child_slot, child_tid, Some(done));
+            },
+        ) {
+            return Err(exit);
+        }
+        return Ok(false);
+    }
+    // Child host thread is running: populate its host_tid immediately.
+    child_sync.set_native_ids(proc.host_pid(), vaux0 as i32);
+
+    // Sleep under BKL until the vfork child calls execve or exits.
+    let mut clear_tid = 0u64;
+    let mut is_group_exit = false;
+    let waited = {
+        let k = shared.lock();
+        if let Some(nt) = task.native.borrow_mut().as_mut() {
+            nt.in_rpc = true;
+        }
+        let mut state = task.state.borrow_mut();
+        let mut cx = Cx::new(shared, k, task, &mut state);
+        crate::cgroup::enter_frozen(&cx);
+        let r = loop {
+            if done.get() || cx.task.killed.get() {
+                break Ok(());
+            }
+            if let Err(e) = cx.wait_alone(None) {
+                break Err(e);
+            }
+        };
+        if !cx.t.group.borrow().frozen {
+            cx.task.frozen.set(false);
+        }
+        if cx.task.killed.get() || r.is_err() {
+            (is_group_exit, clear_tid) = prepare_exit(&mut cx);
+        }
+        r
+    };
+    if task.killed.get() || waited.is_err() {
+        return Err(reply_exit_for_task(task, is_group_exit, clear_tid));
+    }
+    if let Some(exit) = finish_deferred_reply(
+        shared,
+        task,
+        cpu,
+        proc,
+        slot_idx,
+        old_pc,
+        old_sp,
+        parent_vtid as u64,
+        |_| {},
+    ) {
+        return Err(exit);
+    }
+    Ok(false)
 }
 
 /// Runs a native guest thread until it exits or execs back into DBT.
@@ -2562,49 +2844,18 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
 
         // If this is a newly forked child, wait for its RPC_FORK_DONE, populate its immutable ID
         // cache, and reply ACT_RESUME(0).
-        if pending_fork {
-            match wait_slot_req(&proc, slot_idx, Some(&task.sync), Some(&task.event)) {
-                WaitResult::Ready => {}
-                WaitResult::Aborted => return handle_slot_aborted(task),
-                WaitResult::HelperDead => {
-                    return handle_helper_death(shared, task, &proc, slot_idx);
-                }
-            }
-            let htid = proc.shm.slot(slot_idx).host_tid().load(Ordering::Acquire);
-            if htid > 0 {
-                task.sync.set_native_ids(proc.host_pid(), htid);
-            }
-            {
-                let _k = shared.lock();
-                let st = task.state.borrow();
-                let g = st.group.borrow();
-                let pid = g.pid_ns.vnr(g.tgid).unwrap_or(g.tgid) as u32;
-                let ppid = g.pid_ns.vnr(g.ppid).unwrap_or(0) as u32;
-                let c = &g.cred;
-                proc.set_ids([
-                    pid,
-                    ppid,
-                    c.uid_out(c.ruid),
-                    c.uid_out(c.euid),
-                    c.gid_out(c.rgid),
-                    c.gid_out(c.egid),
-                ]);
-            }
-            let slot = proc.shm.slot(slot_idx);
-            slot.write_reply(ACT_RESUME, 0, 0, 0, 0, 0, 0);
-            wake_guest_slot(slot);
+        if pending_fork
+            && let Err(exit) = complete_fork_child_handshake(shared, task, &proc, slot_idx)
+        {
+            return exit;
         }
 
         // Wait outside the BKL for the helper thread to trap a syscall / kick / fault.
         if !preloaded_rpc {
             shared.resume_checks();
             task.sync.entry.leave();
-            match wait_slot_req(&proc, slot_idx, Some(&task.sync), Some(&task.event)) {
-                WaitResult::Ready => {}
-                WaitResult::Aborted => return handle_slot_aborted(task),
-                WaitResult::HelperDead => {
-                    return handle_helper_death(shared, task, &proc, slot_idx);
-                }
+            if let Err(exit) = wait_slot_or_exit(shared, task, &proc, slot_idx) {
+                return exit;
             }
         } else {
             preloaded_rpc = false;
@@ -2666,7 +2917,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         // Refresh cached credential IDs after any cred/ns-mutating syscall
                         // (including SYS_setregid = 143). In multi-threaded processes, per-thread
                         // creds can diverge, so disable the process-wide Fast-SVC cache instead.
-                        if matches!(nr, 143..=152 | 97 | 268)
+                        if mutates_creds_or_ns(nr)
                             && let Some(nt) = cx.task.native.borrow().as_ref()
                         {
                             if cx.t.group.borrow().threads.len() == 1 {
@@ -2722,9 +2973,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                 }
             }
             if let Flow::Exit = flow {
-                clear_tid_for_exit = cx.t.clear_child_tid;
-                exit_is_group = cx.t.group.borrow().threads.len() <= 1;
-                crate::syscall::flush_at_exit(&mut cx);
+                (exit_is_group, clear_tid_for_exit) = prepare_exit(&mut cx);
             }
             flow
         });
@@ -2742,7 +2991,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
 
         match flow {
             Flow::Exit => {
-                return reply_exit_for_task(task, &proc, exit_is_group, clear_tid_for_exit);
+                return reply_exit_for_task(task, exit_is_group, clear_tid_for_exit);
             }
             Flow::Exec => {
                 // `execve` already replied ACT_EXIT_* to the old helper and installed the new one
@@ -2769,49 +3018,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         pinned,
                         scan_fast_svc,
                     }) => {
-                        // Always request MAP_FD_FLAG_ACK_VA and hold `proc.ctrl_op` across the
-                        // entire `send_ctrl -> wake_guest_slot -> wait_slot_req(RPC_MAP_DONE)`
-                        // handshake so concurrent threads never interleave SCM_RIGHTS FDs.
-                        let mut aux_flags = (prot & 7) | MAP_FD_FLAG_ACK_VA;
-                        if pinned.is_some() {
-                            aux_flags |= MAP_FD_FLAG_PINNED | MAP_FD_FLAG_NO_REWRITE;
-                        } else if !scan_fast_svc {
-                            aux_flags |= MAP_FD_FLAG_NO_REWRITE;
-                        }
-                        let wait_res = {
-                            let ctrl = proc
-                                .ctrl_op
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if send_ctrl_fds(ctrl.as_raw_fd(), &[0u8], &[fd.as_raw_fd()]).is_err() {
-                                drop(ctrl);
-                                return handle_helper_death(shared, task, &proc, slot_idx);
-                            }
-                            drop(fd);
-                            let slot = proc.shm.slot(slot_idx);
-                            slot.write_reply(
-                                ACT_MAP_FD,
-                                0,
-                                aux_flags,
-                                addr,
-                                len,
-                                offset,
-                                flags as u64,
-                            );
-                            wake_guest_slot(slot);
-                            wait_slot_req(&proc, slot_idx, Some(&task.sync), Some(&task.event))
-                        };
-                        match wait_res {
-                            WaitResult::Ready => {}
-                            WaitResult::Aborted => return handle_slot_aborted(task),
-                            WaitResult::HelperDead => {
-                                return handle_helper_death(shared, task, &proc, slot_idx);
-                            }
-                        }
-                        let slot = proc.shm.slot(slot_idx);
-                        let (map_op, map_res, map_len) =
-                            (slot.read_op(), slot.read_aux0() as i64, slot.read_aux1());
-                        if let Some(exit) = finish_deferred_reply(
+                        if let Err(exit) = handle_pending_map_fd(
                             shared,
                             task,
                             cpu,
@@ -2819,23 +3026,15 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                             slot_idx,
                             old_pc,
                             old_sp,
-                            map_res as u64,
-                            |cx| {
-                                if map_op == RPC_MAP_DONE
-                                    && map_res >= 0
-                                    && (label.is_some() || pinned.is_some())
-                                {
-                                    let (name, ino) = label.unwrap_or((None, 0));
-                                    cx.mm_mut().native_record_map(
-                                        map_res as u64,
-                                        map_len,
-                                        offset,
-                                        name,
-                                        ino,
-                                        pinned,
-                                    );
-                                }
-                            },
+                            fd,
+                            addr,
+                            len,
+                            prot,
+                            flags,
+                            offset,
+                            label,
+                            pinned,
+                            scan_fast_svc,
                         ) {
                             return exit;
                         }
@@ -2864,171 +3063,38 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         child_sync,
                         vfork_done,
                     }) => {
-                        let is_vfork = vfork_done.is_some();
-                        let slot = proc.shm.slot(slot_idx);
-                        slot.write_reply(
-                            ACT_CLONE_THREAD,
-                            child_vtid as u64,
-                            child_slot as u32,
+                        match handle_pending_clone_thread(
+                            shared,
+                            task,
+                            cpu,
+                            &proc,
+                            slot_idx,
+                            old_pc,
+                            old_sp,
+                            kick_after_pending,
+                            child_slot,
                             stack,
                             tls,
                             flags,
-                            u64::from(is_vfork),
-                        );
-                        wake_guest_slot(slot);
-
-                        if let Some(done) = vfork_done {
-                            match wait_slot_req(
-                                &proc,
-                                slot_idx,
-                                Some(&task.sync),
-                                Some(&task.event),
-                            ) {
-                                WaitResult::Ready => {}
-                                WaitResult::Aborted => {
-                                    let k = shared.lock();
-                                    abort_unstarted_clone_child(
-                                        &k,
-                                        &proc,
-                                        child_slot,
-                                        child_tid,
-                                        Some(done),
-                                    );
-                                    drop(k);
-                                    return handle_slot_aborted(task);
-                                }
-                                WaitResult::HelperDead => {
-                                    let k = shared.lock();
-                                    abort_unstarted_clone_child(
-                                        &k,
-                                        &proc,
-                                        child_slot,
-                                        child_tid,
-                                        Some(done),
-                                    );
-                                    drop(k);
-                                    return handle_helper_death(shared, task, &proc, slot_idx);
-                                }
-                            }
-                            let slot = proc.shm.slot(slot_idx);
-                            let vop = slot.read_op();
-                            let vaux0 = slot.read_aux0() as i64;
-                            if vop != RPC_VFORK_WAIT {
-                                // Helper returned an error directly to the parent guest without
-                                // sending RPC_VFORK_WAIT; abort the unstarted child task and
-                                // process this next guest RPC on the next loop iteration.
-                                let k = shared.lock();
-                                abort_unstarted_clone_child(
-                                    &k,
-                                    &proc,
-                                    child_slot,
-                                    child_tid,
-                                    Some(done),
-                                );
-                                drop(k);
-                                preloaded_rpc = true;
-                                continue;
-                            }
-                            if vaux0 <= 0 {
-                                // Helper reported ACT_CLONE_THREAD failure via RPC_VFORK_WAIT.
-                                let err_ret = if vaux0 < 0 {
-                                    vaux0 as u64
-                                } else {
-                                    Errno::EAGAIN.to_syscall_return()
-                                };
-                                if let Some(exit) = finish_deferred_reply(
-                                    shared,
-                                    task,
-                                    cpu,
-                                    &proc,
-                                    slot_idx,
-                                    old_pc,
-                                    old_sp,
-                                    err_ret,
-                                    |cx| {
-                                        abort_unstarted_clone_child(
-                                            cx.kr(),
-                                            &proc,
-                                            child_slot,
-                                            child_tid,
-                                            Some(done),
-                                        );
-                                    },
-                                ) {
-                                    return exit;
-                                }
-                                continue;
-                            }
-                            // Child host thread is running: populate its host_tid immediately.
-                            child_sync.set_native_ids(proc.host_pid(), vaux0 as i32);
-
-                            // Sleep under BKL until the vfork child calls execve or exits.
-                            let mut clear_tid = 0u64;
-                            let mut is_group_exit = false;
-                            let waited = {
-                                let k = shared.lock();
-                                if let Some(nt) = task.native.borrow_mut().as_mut() {
-                                    nt.in_rpc = true;
-                                }
-                                let mut state = task.state.borrow_mut();
-                                let mut cx = Cx::new(shared, k, task, &mut state);
-                                crate::cgroup::enter_frozen(&cx);
-                                let r = loop {
-                                    if done.get() || cx.task.killed.get() {
-                                        break Ok(());
-                                    }
-                                    if let Err(e) = cx.wait_alone(None) {
-                                        break Err(e);
-                                    }
-                                };
-                                if !cx.t.group.borrow().frozen {
-                                    cx.task.frozen.set(false);
-                                }
-                                if cx.task.killed.get() || r.is_err() {
-                                    clear_tid = cx.t.clear_child_tid;
-                                    is_group_exit = cx.t.group.borrow().threads.len() <= 1;
-                                    crate::syscall::flush_at_exit(&mut cx);
-                                }
-                                r
-                            };
-                            if task.killed.get() || waited.is_err() {
-                                return reply_exit_for_task(task, &proc, is_group_exit, clear_tid);
-                            }
-                            if let Some(exit) = finish_deferred_reply(
-                                shared,
-                                task,
-                                cpu,
-                                &proc,
-                                slot_idx,
-                                old_pc,
-                                old_sp,
-                                parent_vtid as u64,
-                                |_| {},
-                            ) {
-                                return exit;
-                            }
-                        } else if kick_after_pending {
-                            task.sync.kick_native();
+                            parent_vtid,
+                            child_vtid,
+                            child_tid,
+                            child_sync,
+                            vfork_done,
+                        ) {
+                            Ok(preloaded) => preloaded_rpc = preloaded,
+                            Err(exit) => return exit,
                         }
                     }
                     None => {
-                        let slot = proc.shm.slot(slot_idx);
-                        let cur = cpu.state();
-                        let redirected = (op == RPC_SYSCALL && nr == 139)
-                            || cur.pc != old_pc
-                            || cur.sp != old_sp;
-                        if redirected {
-                            slot.store_cpu(cur);
-                            let act = if op == RPC_SYSCALL && nr == 139 {
-                                ACT_SIGRETURN
-                            } else {
-                                ACT_DELIVER_SIG
-                            };
-                            slot.write_reply(act, 0, 0, 0, 0, 0, 0);
-                        } else {
-                            slot.write_reply(ACT_RESUME, cur.x[0], 0, 0, 0, 0, 0);
-                        }
-                        wake_guest_slot(slot);
+                        let is_sigreturn = op == RPC_SYSCALL && nr == SYS_RT_SIGRETURN;
+                        reply_cpu_state(
+                            proc.shm.slot(slot_idx),
+                            cpu.state(),
+                            old_pc,
+                            old_sp,
+                            is_sigreturn,
+                        );
                     }
                 }
             }
@@ -3053,19 +3119,13 @@ fn filter_and_overlay_proc_maps(raw: &str, mm: &crate::mm::Mm, host_page: u64) -
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
-        let Some(range) = parts.next() else {
-            continue;
-        };
-        let Some(perms) = parts.next() else {
-            continue;
-        };
-        let Some(_host_off) = parts.next() else {
-            continue;
-        };
-        let Some(_host_dev) = parts.next() else {
-            continue;
-        };
-        let Some(_host_ino) = parts.next() else {
+        let (Some(range), Some(perms), Some(_), Some(_), Some(_)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             continue;
         };
         let Some((s_str, e_str)) = range.split_once('-') else {
@@ -3142,17 +3202,14 @@ mod tests {
     static ACTIVE_PROCS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn native_exec_defaults_auto_and_honors_envp_overrides() {
+    fn native_exec_mode_parsing() {
         // Test against an explicit `None` host env so live developer shell vars never perturb tests.
         assert_eq!(mode_for_envp_with_host(&[], None), NativeMode::Auto);
         assert_eq!(
             mode_for_envp_with_host(&[b"APPINE_NATIVE_EXEC=".to_vec()], None),
             NativeMode::Auto
         );
-        assert_eq!(
-            mode_for_envp_with_host(&[], Some(b"1")),
-            NativeMode::Always
-        );
+        assert_eq!(mode_for_envp_with_host(&[], Some(b"1")), NativeMode::Always);
         assert_eq!(
             mode_for_envp_with_host(&[b"APPINE_NATIVE_EXEC=0".to_vec()], Some(b"1")),
             NativeMode::Disabled
@@ -3201,7 +3258,10 @@ mod tests {
             ),
             NativeMode::Auto
         );
+    }
 
+    #[test]
+    fn fast_svc_toggle_and_lib_filter() {
         // Fast-SVC defaults on, honors explicit disable and host fallback
         assert!(fast_svc_enabled_with_host(&[], None));
         assert!(!fast_svc_enabled_with_host(
@@ -3213,6 +3273,37 @@ mod tests {
             Some(b"0")
         ));
 
+        // Fast-SVC library scanning targets only libc and dynamic-linker shared objects.
+        for scanned in [
+            b"/lib/aarch64-linux-gnu/libc.so.6".as_slice(),
+            b"/lib/aarch64-linux-gnu/libc-2.31.so",
+            b"/lib/ld-linux-aarch64.so.1",
+            b"/lib/ld-musl-aarch64.so.1",
+            b"/lib/aarch64-linux-gnu/libpthread.so.0",
+        ] {
+            assert!(
+                should_scan_fast_svc_lib(Some(scanned)),
+                "expected Fast-SVC scan for {}",
+                String::from_utf8_lossy(scanned)
+            );
+        }
+        assert!(!should_scan_fast_svc_lib(None));
+        for skipped_lib in [
+            b"/usr/lib/aarch64-linux-gnu/libQt6Core.so.6".as_slice(),
+            b"/usr/lib/aarch64-linux-gnu/libLLVM-19.so.1",
+            b"/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so",
+            b"/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
+        ] {
+            assert!(
+                !should_scan_fast_svc_lib(Some(skipped_lib)),
+                "expected Fast-SVC skip for {}",
+                String::from_utf8_lossy(skipped_lib)
+            );
+        }
+    }
+
+    #[test]
+    fn auto_eligible_exe_filter() {
         // Auto mode keeps tiny shells, coreutils, and system/session plumbing in DBT
         for skipped in [
             b"/bin/sh".as_slice(),
@@ -3245,34 +3336,6 @@ mod tests {
             );
         }
 
-        // Fast-SVC library scanning targets only libc and dynamic-linker shared objects.
-        for scanned in [
-            b"/lib/aarch64-linux-gnu/libc.so.6".as_slice(),
-            b"/lib/aarch64-linux-gnu/libc-2.31.so",
-            b"/lib/ld-linux-aarch64.so.1",
-            b"/lib/ld-musl-aarch64.so.1",
-            b"/lib/aarch64-linux-gnu/libpthread.so.0",
-        ] {
-            assert!(
-                should_scan_fast_svc_lib(Some(scanned)),
-                "expected Fast-SVC scan for {}",
-                String::from_utf8_lossy(scanned)
-            );
-        }
-        assert!(!should_scan_fast_svc_lib(None));
-        for skipped_lib in [
-            b"/usr/lib/aarch64-linux-gnu/libQt6Core.so.6".as_slice(),
-            b"/usr/lib/aarch64-linux-gnu/libLLVM-19.so.1",
-            b"/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so",
-            b"/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
-        ] {
-            assert!(
-                !should_scan_fast_svc_lib(Some(skipped_lib)),
-                "expected Fast-SVC skip for {}",
-                String::from_utf8_lossy(skipped_lib)
-            );
-        }
-
         // Auto mode runs compilers, runtimes, benchmarks, and GUI/Wayland/Vulkan/KDE apps natively
         for native in [
             b"/usr/bin/gcc".as_slice(),
@@ -3299,7 +3362,10 @@ mod tests {
                 String::from_utf8_lossy(native)
             );
         }
+    }
 
+    #[test]
+    fn max_native_procs_parsing() {
         // Max procs default is 16, 0 means unlimited, last-entry-wins, strips trailing NUL.
         assert_eq!(max_native_procs_with_host(&[], None), 16);
         assert_eq!(
@@ -3329,9 +3395,7 @@ mod tests {
 
     #[test]
     fn proc_reservation_enforces_cap_and_releases_on_drop() {
-        let _guard = ACTIVE_PROCS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
         let base = ACTIVE_PROCS.load(Ordering::Acquire);
         let cap = base + 2;
         let r1 = ProcReservation::try_acquire(cap).expect("slot 1");
@@ -3352,9 +3416,7 @@ mod tests {
 
     #[test]
     fn shm_id_cache_updates_shared_tg_refcount_and_slot_reuse() {
-        let _guard = ACTIVE_PROCS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
         let shm = ShmMapping::create().expect("memfd shm");
         assert_eq!(shm.hdr().id_valid.load(Ordering::Acquire), 0);
         assert_eq!(shm.slot(0).state().load(Ordering::Acquire), SLOT_IDLE);
@@ -3362,16 +3424,7 @@ mod tests {
         // Simulate a forked child helper posting RPC_FORK_DONE before NativeProc wraps `shm`:
         // `new_with_reservation` must preserve `SLOT_REQ_READY` on slot 0.
         shm.slot(0).state().store(SLOT_REQ_READY, Ordering::Release);
-        let pair = {
-            let mut fds = [-1i32; 2];
-            assert_eq!(
-                unsafe {
-                    libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr())
-                },
-                0
-            );
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
-        };
+        let pair = create_ctrl_socketpair().unwrap();
         let res = ProcReservation::try_acquire(0).unwrap();
         let proc = NativeProc::new_with_reservation(0, false, shm, pair.0, res);
         assert_eq!(
@@ -3411,7 +3464,10 @@ mod tests {
         proc.free_slot(s1, false);
         let s2 = proc.alloc_slot().expect("slot 2 while slot 1 draining");
         assert_eq!(s2, 2);
-        proc.shm.slot(s1).state().store(SLOT_FREE, Ordering::Release);
+        proc.shm
+            .slot(s1)
+            .state()
+            .store(SLOT_FREE, Ordering::Release);
         let s1_reused = proc.alloc_slot().expect("slot 1 reusable once SLOT_FREE");
         assert_eq!(s1_reused, 1);
         proc.free_slot(s1_reused, true);
@@ -3434,7 +3490,7 @@ mod tests {
                 self.base
             }
             fn size(&self) -> usize {
-                4096
+                PAGE_SIZE as usize
             }
         }
         impl Drop for DropTracker {
@@ -3560,7 +3616,10 @@ mod tests {
             vm_read(pid, GUEST_VA_LIMIT - 4, &mut dst[..8]),
             Err(Errno::EFAULT)
         );
-        assert_eq!(vm_read(pid, u64::MAX - 2, &mut dst[..8]), Err(Errno::EFAULT));
+        assert_eq!(
+            vm_read(pid, u64::MAX - 2, &mut dst[..8]),
+            Err(Errno::EFAULT)
+        );
         assert_eq!(vm_read(pid, GUEST_VA_LIMIT, &mut []), Err(Errno::EFAULT));
         assert_eq!(vm_write(pid, GUEST_VA_LIMIT, b"hello"), Err(Errno::EFAULT));
         assert_eq!(
@@ -3694,16 +3753,16 @@ mod tests {
 
         // Explicit missing override must return None rather than falling back to dladdr
         assert_eq!(
-            resolve_helper_launch(Some(Path::new("/nonexistent/appine_native_guest_missing.so"))),
+            resolve_helper_launch(Some(Path::new(
+                "/nonexistent/appine_native_guest_missing.so"
+            ))),
             None
         );
     }
 
     #[test]
     fn reserve_for_exec_only_activates_on_tier_3() {
-        let _guard = ACTIVE_PROCS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
         let helper = Arc::new(HelperLaunch::Direct {
             exe: CString::new("/tmp/libappine_native_guest.so").unwrap(),
         });
@@ -3713,8 +3772,14 @@ mod tests {
         ];
         for non_native in [Tier::Interpreter, Tier::Dbt, Tier::DirectArena] {
             assert!(
-                reserve_for_exec(non_native, Some(&helper), &force_env, b"/usr/bin/python3", None)
-                    .is_none(),
+                reserve_for_exec(
+                    non_native,
+                    Some(&helper),
+                    &force_env,
+                    b"/usr/bin/python3",
+                    None
+                )
+                .is_none(),
                 "{non_native:?} must never enter native execution"
             );
         }
@@ -3729,7 +3794,10 @@ mod tests {
             b"/bin/busybox",
             None,
         );
-        assert!(reserved.is_some(), "Tier::Native with APPINE_NATIVE_EXEC=1 should reserve");
+        assert!(
+            reserved.is_some(),
+            "Tier::Native with APPINE_NATIVE_EXEC=1 should reserve"
+        );
         drop(reserved);
 
         // Tier::Native in explicit auto mode still filters lightweight commands to Tier 1 DBT.
@@ -3738,11 +3806,22 @@ mod tests {
             b"APPINE_NATIVE_MAX_PROCS=16".to_vec(),
         ];
         assert!(
-            reserve_for_exec(Tier::Native, Some(&helper), &auto_env, b"/bin/busybox", None)
-                .is_none()
+            reserve_for_exec(
+                Tier::Native,
+                Some(&helper),
+                &auto_env,
+                b"/bin/busybox",
+                None
+            )
+            .is_none()
         );
-        let auto_reserved =
-            reserve_for_exec(Tier::Native, Some(&helper), &auto_env, b"/usr/bin/python3", None);
+        let auto_reserved = reserve_for_exec(
+            Tier::Native,
+            Some(&helper),
+            &auto_env,
+            b"/usr/bin/python3",
+            None,
+        );
         assert!(auto_reserved.is_some());
         drop(auto_reserved);
     }

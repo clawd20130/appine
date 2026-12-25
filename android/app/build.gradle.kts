@@ -211,50 +211,77 @@ abstract class BuildNativeGuestTask : DefaultTask() {
     }
 
     private fun verifyNativeGuestElf(elfFile: File) {
+        fun fail(msg: String): Nothing = throw GradleException("${elfFile.name}: $msg")
+        fun requireElf(cond: Boolean, msg: () -> String) {
+            if (!cond) fail(msg())
+        }
+
+        class RelocSection(val name: String, val hasCount: Boolean = false) {
+            var present = false
+            var size: Long? = null
+            var count = 0L
+
+            fun error(): String? {
+                val bad = (size != null && size != 0L) ||
+                    (hasCount && count != 0L) ||
+                    (present && size == null)
+                if (!bad) return null
+                return if (hasCount) "$name(sz=$size, count=$count)" else "$name(sz=$size)"
+            }
+        }
+
+        val etDyn = 3
+        val emAarch64 = 183
+        val ptLoad = 1
+        val ptDynamic = 2
+        val ptInterp = 3
+        val dtNull = 0L
+        val dtNeeded = 1L
+        val dtPltRelSz = 2L
+        val dtRela = 7L
+        val dtRelaSz = 8L
+        val dtRel = 17L
+        val dtRelSz = 18L
+        val dtJmpRel = 23L
+        val dtRelrSz = 35L
+        val dtRelr = 36L
+        val dtAndroidRel = 0x6000000fL
+        val dtAndroidRelSz = 0x60000010L
+        val dtAndroidRela = 0x60000011L
+        val dtAndroidRelaSz = 0x60000012L
+        val dtAndroidRelr = 0x6fffe000L
+        val dtAndroidRelrSz = 0x6fffe001L
+        val dtRelaCount = 0x6ffffff9L
+        val dtRelCount = 0x6ffffffaL
+        val dtFlags1 = 0x6ffffffbL
+        val df1Pie = 0x08000000L
+
         val bytes = elfFile.readBytes()
-        if (bytes.size < 64) {
-            throw GradleException("${elfFile.name}: truncated ELF64 header (${bytes.size} bytes)")
-        }
+        requireElf(bytes.size >= 64) { "truncated ELF64 header (${bytes.size} bytes)" }
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        if (bytes[0] != 0x7f.toByte() || bytes[1] != 'E'.code.toByte() ||
-            bytes[2] != 'L'.code.toByte() || bytes[3] != 'F'.code.toByte()
-        ) {
-            throw GradleException("${elfFile.name}: invalid ELF magic")
-        }
-        if (bytes[4].toInt() != 2) {
-            throw GradleException("${elfFile.name}: expected ELFCLASS64 (2), got ${bytes[4].toInt() and 0xff}")
-        }
-        if (bytes[5].toInt() != 1) {
-            throw GradleException("${elfFile.name}: expected ELFDATA2LSB (1), got ${bytes[5].toInt() and 0xff}")
-        }
-        if (bytes[6].toInt() != 1) {
-            throw GradleException("${elfFile.name}: expected EV_CURRENT (1), got ${bytes[6].toInt() and 0xff}")
-        }
+        requireElf(
+            bytes[0] == 0x7f.toByte() && bytes[1] == 'E'.code.toByte() &&
+                bytes[2] == 'L'.code.toByte() && bytes[3] == 'F'.code.toByte(),
+        ) { "invalid ELF magic" }
+        requireElf(bytes[4].toInt() == 2) { "expected ELFCLASS64 (2), got ${bytes[4].toInt() and 0xff}" }
+        requireElf(bytes[5].toInt() == 1) { "expected ELFDATA2LSB (1), got ${bytes[5].toInt() and 0xff}" }
+        requireElf(bytes[6].toInt() == 1) { "expected EV_CURRENT (1), got ${bytes[6].toInt() and 0xff}" }
+
         val eType = buf.getShort(16).toInt() and 0xffff
         val eMachine = buf.getShort(18).toInt() and 0xffff
         val eVersion = buf.getInt(20)
         val ePhoff = buf.getLong(32)
         val ePhentsize = buf.getShort(54).toInt() and 0xffff
         val ePhnum = buf.getShort(56).toInt() and 0xffff
-        if (eType != 3) {
-            throw GradleException("${elfFile.name}: expected ET_DYN (3), got $eType")
-        }
-        if (eMachine != 183) {
-            throw GradleException("${elfFile.name}: expected EM_AARCH64 (183), got $eMachine")
-        }
-        if (eVersion != 1) {
-            throw GradleException("${elfFile.name}: expected ELF version 1, got $eVersion")
-        }
-        if (ePhentsize < 56 || ePhnum == 0 || ePhnum == 0xffff) {
-            throw GradleException(
-                "${elfFile.name}: invalid program header table (e_phentsize=$ePhentsize, e_phnum=$ePhnum)",
-            )
+        requireElf(eType == etDyn) { "expected ET_DYN ($etDyn), got $eType" }
+        requireElf(eMachine == emAarch64) { "expected EM_AARCH64 ($emAarch64), got $eMachine" }
+        requireElf(eVersion == 1) { "expected ELF version 1, got $eVersion" }
+        requireElf(ePhentsize >= 56 && ePhnum != 0 && ePhnum != 0xffff) {
+            "invalid program header table (e_phentsize=$ePhentsize, e_phnum=$ePhnum)"
         }
         val phTableSize = ePhnum.toLong() * ePhentsize.toLong()
-        if (ePhoff < 0 || phTableSize < 0 || ePhoff > bytes.size.toLong() - phTableSize) {
-            throw GradleException(
-                "${elfFile.name}: program header table out of bounds (off=$ePhoff, size=$phTableSize, file=${bytes.size})",
-            )
+        requireElf(ePhoff >= 0 && phTableSize >= 0 && ePhoff <= bytes.size.toLong() - phTableSize) {
+            "program header table out of bounds (off=$ePhoff, size=$phTableSize, file=${bytes.size})"
         }
 
         var loadCount = 0
@@ -263,55 +290,35 @@ abstract class BuildNativeGuestTask : DefaultTask() {
         var dynFilesz = 0L
         for (i in 0 until ePhnum) {
             val phOff = (ePhoff + i.toLong() * ePhentsize.toLong()).toInt()
-            val pType = buf.getInt(phOff)
-            when (pType) {
-                3 -> throw GradleException("${elfFile.name}: must not contain PT_INTERP (phdr #$i)")
-                1 -> {
+            when (buf.getInt(phOff)) {
+                ptInterp -> fail("must not contain PT_INTERP (phdr #$i)")
+                ptLoad -> {
                     loadCount++
                     val pAlign = buf.getLong(phOff + 48).toULong()
-                    if (pAlign < 16384uL) {
-                        throw GradleException(
-                            "${elfFile.name}: PT_LOAD #$i has p_align=$pAlign (< 16384)",
-                        )
-                    }
+                    requireElf(pAlign >= 16384uL) { "PT_LOAD #$i has p_align=$pAlign (< 16384)" }
                 }
-                2 -> {
+                ptDynamic -> {
                     hasDynamic = true
                     dynOffset = buf.getLong(phOff + 8)
                     dynFilesz = buf.getLong(phOff + 32)
                 }
             }
         }
-        if (loadCount == 0) {
-            throw GradleException("${elfFile.name}: expected at least one PT_LOAD segment")
-        }
-        if (!hasDynamic) {
-            throw GradleException("${elfFile.name}: missing PT_DYNAMIC segment (needed to verify DF_1_PIE)")
-        }
-        if (dynOffset < 0 || dynFilesz < 16 || dynOffset > bytes.size.toLong() - dynFilesz) {
-            throw GradleException(
-                "${elfFile.name}: PT_DYNAMIC out of bounds (off=$dynOffset, filesz=$dynFilesz, file=${bytes.size})",
-            )
+        requireElf(loadCount > 0) { "expected at least one PT_LOAD segment" }
+        requireElf(hasDynamic) { "missing PT_DYNAMIC segment (needed to verify DF_1_PIE)" }
+        requireElf(dynOffset >= 0 && dynFilesz >= 16 && dynOffset <= bytes.size.toLong() - dynFilesz) {
+            "PT_DYNAMIC out of bounds (off=$dynOffset, filesz=$dynFilesz, file=${bytes.size})"
         }
 
         var flags1 = 0L
         var neededCount = 0
-        var hasRela = false
-        var relaSz: Long? = null
-        var relaCount = 0L
-        var hasRel = false
-        var relSz: Long? = null
-        var relCount = 0L
-        var hasRelr = false
-        var relrSz: Long? = null
-        var hasJmpRel = false
-        var pltRelSz: Long? = null
-        var hasAndroidRel = false
-        var androidRelSz: Long? = null
-        var hasAndroidRela = false
-        var androidRelaSz: Long? = null
-        var hasAndroidRelr = false
-        var androidRelrSz: Long? = null
+        val rela = RelocSection("DT_RELA", hasCount = true)
+        val rel = RelocSection("DT_REL", hasCount = true)
+        val relr = RelocSection("DT_RELR")
+        val jmpRel = RelocSection("DT_JMPREL")
+        val androidRel = RelocSection("DT_ANDROID_REL")
+        val androidRela = RelocSection("DT_ANDROID_RELA")
+        val androidRelr = RelocSection("DT_ANDROID_RELR")
 
         var pos = dynOffset
         val dynEnd = dynOffset + dynFilesz
@@ -320,82 +327,55 @@ abstract class BuildNativeGuestTask : DefaultTask() {
             val value = buf.getLong((pos + 8).toInt())
             pos += 16
             when (tag) {
-                0L -> break // DT_NULL
-                1L -> neededCount++ // DT_NEEDED
-                2L -> pltRelSz = value // DT_PLTRELSZ
-                7L -> hasRela = true // DT_RELA
-                8L -> relaSz = value // DT_RELASZ
-                17L -> hasRel = true // DT_REL
-                18L -> relSz = value // DT_RELSZ
-                23L -> hasJmpRel = true // DT_JMPREL
-                35L -> relrSz = value // DT_RELRSZ
-                36L -> hasRelr = true // DT_RELR
-                0x6000000fL -> hasAndroidRel = true // DT_ANDROID_REL
-                0x60000010L -> androidRelSz = value // DT_ANDROID_RELSZ
-                0x60000011L -> hasAndroidRela = true // DT_ANDROID_RELA
-                0x60000012L -> androidRelaSz = value // DT_ANDROID_RELASZ
-                0x6fffe000L -> hasAndroidRelr = true // DT_ANDROID_RELR
-                0x6fffe001L -> androidRelrSz = value // DT_ANDROID_RELRSZ
-                0x6ffffff9L -> relaCount = value // DT_RELACOUNT
-                0x6ffffffaL -> relCount = value // DT_RELCOUNT
-                0x6ffffffbL -> flags1 = value // DT_FLAGS_1
+                dtNull -> break
+                dtNeeded -> neededCount++
+                dtPltRelSz -> jmpRel.size = value
+                dtRela -> rela.present = true
+                dtRelaSz -> rela.size = value
+                dtRel -> rel.present = true
+                dtRelSz -> rel.size = value
+                dtJmpRel -> jmpRel.present = true
+                dtRelrSz -> relr.size = value
+                dtRelr -> relr.present = true
+                dtAndroidRel -> androidRel.present = true
+                dtAndroidRelSz -> androidRel.size = value
+                dtAndroidRela -> androidRela.present = true
+                dtAndroidRelaSz -> androidRela.size = value
+                dtAndroidRelr -> androidRelr.present = true
+                dtAndroidRelrSz -> androidRelr.size = value
+                dtRelaCount -> rela.count = value
+                dtRelCount -> rel.count = value
+                dtFlags1 -> flags1 = value
             }
         }
 
-        val df1Pie = 0x08000000L
-        if ((flags1 and df1Pie) == 0L) {
-            throw GradleException(
-                "${elfFile.name}: missing DF_1_PIE in DT_FLAGS_1 (got 0x${flags1.toULong().toString(16)})",
-            )
+        requireElf((flags1 and df1Pie) != 0L) {
+            "missing DF_1_PIE in DT_FLAGS_1 (got 0x${flags1.toULong().toString(16)})"
         }
-        if (neededCount != 0) {
-            throw GradleException("${elfFile.name}: expected 0 DT_NEEDED entries, found $neededCount")
-        }
-        val relocErrors = buildList {
-            if ((relaSz != null && relaSz != 0L) || relaCount != 0L || (hasRela && relaSz == null)) {
-                add("DT_RELA(sz=$relaSz, count=$relaCount)")
-            }
-            if ((relSz != null && relSz != 0L) || relCount != 0L || (hasRel && relSz == null)) {
-                add("DT_REL(sz=$relSz, count=$relCount)")
-            }
-            if ((relrSz != null && relrSz != 0L) || (hasRelr && relrSz == null)) {
-                add("DT_RELR(sz=$relrSz)")
-            }
-            if ((pltRelSz != null && pltRelSz != 0L) || (hasJmpRel && pltRelSz == null)) {
-                add("DT_JMPREL(sz=$pltRelSz)")
-            }
-            if ((androidRelSz != null && androidRelSz != 0L) || (hasAndroidRel && androidRelSz == null)) {
-                add("DT_ANDROID_REL(sz=$androidRelSz)")
-            }
-            if ((androidRelaSz != null && androidRelaSz != 0L) || (hasAndroidRela && androidRelaSz == null)) {
-                add("DT_ANDROID_RELA(sz=$androidRelaSz)")
-            }
-            if ((androidRelrSz != null && androidRelrSz != 0L) || (hasAndroidRelr && androidRelrSz == null)) {
-                add("DT_ANDROID_RELR(sz=$androidRelrSz)")
-            }
-        }
-        if (relocErrors.isNotEmpty()) {
-            throw GradleException(
-                "${elfFile.name}: expected 0 dynamic relocations, found ${relocErrors.joinToString(", ")}",
-            )
+        requireElf(neededCount == 0) { "expected 0 DT_NEEDED entries, found $neededCount" }
+        val relocErrors = listOf(rela, rel, relr, jmpRel, androidRel, androidRela, androidRelr)
+            .mapNotNull { it.error() }
+        requireElf(relocErrors.isEmpty()) {
+            "expected 0 dynamic relocations, found ${relocErrors.joinToString(", ")}"
         }
     }
 
     private fun findClangCommand(ndkDir: File): List<String> {
+        val target = "aarch64-linux-android30"
         val osName = System.getProperty("os.name").lowercase(Locale.ROOT)
         val prebuiltDir = File(ndkDir, "toolchains/llvm/prebuilt")
         if (osName.contains("win")) {
             val binDir = File(prebuiltDir, "windows-x86_64/bin")
             val clangExe = File(binDir, "clang.exe")
             if (clangExe.isFile) {
-                return listOf(clangExe.path, "--target=aarch64-linux-android30")
+                return listOf(clangExe.path, "--target=$target")
             }
-            val clangCmd = File(binDir, "aarch64-linux-android30-clang.cmd")
+            val clangCmd = File(binDir, "$target-clang.cmd")
             if (clangCmd.isFile) {
                 return listOf(clangCmd.path)
             }
             throw GradleException(
-                "Missing NDK clang compiler (clang.exe or aarch64-linux-android30-clang.cmd) under ${binDir.path}",
+                "Missing NDK clang compiler (clang.exe or $target-clang.cmd) under ${binDir.path}",
             )
         }
         val tags = when {
@@ -404,7 +384,7 @@ abstract class BuildNativeGuestTask : DefaultTask() {
             else ->
                 listOf("linux-x86_64", "linux-aarch64")
         }
-        val clangName = "aarch64-linux-android30-clang"
+        val clangName = "$target-clang"
         val clang = tags
             .map { File(prebuiltDir, "$it/bin/$clangName") }
             .firstOrNull { it.isFile }

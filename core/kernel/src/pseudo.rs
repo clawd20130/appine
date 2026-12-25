@@ -6550,9 +6550,11 @@ fn write_id_map(
             continue;
         };
         let in_ns = g.cred.user_ns.id == ns.id
-            || g.threads
-                .iter()
-                .any(|tid| k.tasks.get(tid).is_some_and(|t| t.cred.borrow().user_ns.id == ns.id));
+            || g.threads.iter().any(|tid| {
+                k.tasks
+                    .get(tid)
+                    .is_some_and(|t| t.cred.borrow().user_ns.id == ns.id)
+            });
         if in_ns {
             if g.threads.len() == 1 && g.cred.user_ns.id == ns.id {
                 let c = &g.cred;

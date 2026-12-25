@@ -1667,19 +1667,20 @@ fn setup_frame(
     }
     let record = top.checked_sub(FRAME_RECORD as u64).ok_or(Errno::EFAULT)? & !15;
     let frame = record.checked_sub(FRAME_SIZE as u64).ok_or(Errno::EFAULT)?;
+    let is_native = cx.mm().is_native();
     let restorer = if act.flags & sa::RESTORER != 0 {
         act.restorer
-    } else if cx.mm().is_native() {
+    } else if is_native {
         crate::native::SIGRET_STUB_VA
     } else {
         cx.mm().vdso + crate::vdso::sigreturn_offset()
     };
-    if cx.mm().is_native() {
+    if is_native {
         let limit = crate::native::GUEST_VA_LIMIT;
         let frame_end = frame
             .checked_add((FRAME_SIZE + FRAME_RECORD) as u64)
             .ok_or(Errno::EFAULT)?;
-        if act.handler >= limit || restorer >= limit || frame >= limit || frame_end > limit {
+        if act.handler >= limit || restorer >= limit || frame_end > limit {
             return Err(Errno::EFAULT);
         }
     }
@@ -2412,7 +2413,16 @@ mod tests {
                 0,
             )
         };
+        struct UnmapGuard(*mut libc::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.0, self.1);
+                }
+            }
+        }
         assert_ne!(ptr, libc::MAP_FAILED);
+        let _unmap = UnmapGuard(ptr, map_len);
         let base = ptr as u64;
         assert!(base + (map_len as u64) <= limit);
 
@@ -2429,7 +2439,14 @@ mod tests {
             immutable: false,
         };
         assert_eq!(
-            setup_frame(&mut cx, &mut cpu, Signal::USR1, &SigInfo::kernel(), &bad_handler, 0),
+            setup_frame(
+                &mut cx,
+                &mut cpu,
+                Signal::USR1,
+                &SigInfo::kernel(),
+                &bad_handler,
+                0
+            ),
             Err(Errno::EFAULT)
         );
 
@@ -2442,7 +2459,14 @@ mod tests {
             immutable: false,
         };
         assert_eq!(
-            setup_frame(&mut cx, &mut cpu, Signal::USR1, &SigInfo::kernel(), &bad_restorer, 0),
+            setup_frame(
+                &mut cx,
+                &mut cpu,
+                Signal::USR1,
+                &SigInfo::kernel(),
+                &bad_restorer,
+                0
+            ),
             Err(Errno::EFAULT)
         );
 
@@ -2456,13 +2480,28 @@ mod tests {
             immutable: false,
         };
         assert_eq!(
-            setup_frame(&mut cx, &mut cpu, Signal::USR1, &SigInfo::kernel(), &good_act, 0),
+            setup_frame(
+                &mut cx,
+                &mut cpu,
+                Signal::USR1,
+                &SigInfo::kernel(),
+                &good_act,
+                0
+            ),
             Err(Errno::EFAULT)
         );
 
         // 4. Valid setup_frame succeeds below GUEST_VA_LIMIT.
         cpu.state_mut().sp = base + map_len as u64;
-        setup_frame(&mut cx, &mut cpu, Signal::USR1, &SigInfo::kernel(), &good_act, 0).unwrap();
+        setup_frame(
+            &mut cx,
+            &mut cpu,
+            Signal::USR1,
+            &SigInfo::kernel(),
+            &good_act,
+            0,
+        )
+        .unwrap();
         assert_eq!(cpu.state().pc, base + 0x20);
         assert_eq!(cpu.state().x[30], base + 0x40);
 
@@ -2499,10 +2538,6 @@ mod tests {
         restore_frame(&mut cx, &mut cpu).unwrap();
         assert_eq!(cpu.state().pc, base + 0x10);
         assert_eq!(cpu.state().sp, base + 0x2000);
-
-        unsafe {
-            libc::munmap(ptr, map_len);
-        }
     }
 
     #[test]

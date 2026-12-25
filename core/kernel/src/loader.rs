@@ -616,56 +616,65 @@ impl<'a> Elf<'a> {
     /// unpreservable segment overlaps, or misaligned file/RELRO boundaries; callers fall back to
     /// DBT (4 KiB soft-MMU) when this fails.
     fn check_native_page_size(&self, host_page: u64, bias: u64) -> Result<(), LoadError> {
+        struct SegRange {
+            vaddr: u64,
+            byte_end: u64,
+            start: u64,
+            end: u64,
+            prot: u32,
+        }
+
         let relros = self
             .relros
             .as_ref()
             .map_err(|()| LoadError::Unsupported("native ELF PT_GNU_RELRO overflow"))?;
         let mask = host_page - 1;
+        let mut ranges = Vec::with_capacity(self.segments.len());
         let mut prev_end = 0u64;
-        for (i, a) in self.segments.iter().enumerate() {
-            let a_vaddr = bias
-                .checked_add(a.vaddr)
+        for seg in &self.segments {
+            let vaddr = bias
+                .checked_add(seg.vaddr)
                 .ok_or(LoadError::Unsupported("native segment overflow"))?;
-            let a_byte_end = a_vaddr
-                .checked_add(a.memsz)
+            let byte_end = vaddr
+                .checked_add(seg.memsz)
                 .ok_or(LoadError::Unsupported("native segment end overflow"))?;
-            if host_page > PAGE_SIZE && a.filesz > 0 && ((a_vaddr ^ a.offset as u64) & mask) != 0 {
+            if host_page > PAGE_SIZE && seg.filesz > 0 && ((vaddr ^ seg.offset as u64) & mask) != 0
+            {
                 return Err(LoadError::Unsupported(
                     "native ELF segment misaligned for host page size",
                 ));
             }
-            let a_start = a_vaddr & !mask;
-            let a_end = a_byte_end
+            let start = vaddr & !mask;
+            let end = byte_end
                 .checked_next_multiple_of(host_page)
                 .ok_or(LoadError::Unsupported("native segment end overflow"))?;
             // `guest.c` BOOT_CMD_MAP_SEG can only preserve an immediately preceding segment's last
             // host page when `seg_start + host_page == prev_seg_end` (sorted boundary-page share).
-            if a_start < prev_end && a_start.checked_add(host_page) != Some(prev_end) {
+            if start < prev_end && start.checked_add(host_page) != Some(prev_end) {
                 return Err(LoadError::Unsupported(
                     "native ELF segment overlap cannot be preserved by helper",
                 ));
             }
-            prev_end = a_end;
-            for b in &self.segments[i + 1..] {
-                let b_vaddr = bias
-                    .checked_add(b.vaddr)
-                    .ok_or(LoadError::Unsupported("native segment overflow"))?;
-                let b_byte_end = b_vaddr
-                    .checked_add(b.memsz)
-                    .ok_or(LoadError::Unsupported("native segment end overflow"))?;
-                let b_start = b_vaddr & !mask;
-                let b_end = b_byte_end
-                    .checked_next_multiple_of(host_page)
-                    .ok_or(LoadError::Unsupported("native segment end overflow"))?;
-                if a_start < b_end && b_start < a_end {
+            prev_end = end;
+            ranges.push(SegRange {
+                vaddr,
+                byte_end,
+                start,
+                end,
+                prot: seg.prot,
+            });
+        }
+        for (i, a) in ranges.iter().enumerate() {
+            for b in &ranges[i + 1..] {
+                if a.start < b.end && b.start < a.end {
                     if a.prot != b.prot {
                         return Err(LoadError::Unsupported(
                             "native ELF segments share host page with different protections",
                         ));
                     }
                     // Same-prot overlap is only preservable if byte ranges are disjoint in order
-                    // and they share only the single boundary host page (`b_start + host_page == a_end`).
-                    if a_byte_end > b_vaddr || b_start.checked_add(host_page) != Some(a_end) {
+                    // and they share only the single boundary host page (`b.start + host_page == a.end`).
+                    if a.byte_end > b.vaddr || b.start.checked_add(host_page) != Some(a.end) {
                         return Err(LoadError::Unsupported(
                             "native ELF same-prot segment overlap cannot be preserved",
                         ));
@@ -692,14 +701,13 @@ impl<'a> Elf<'a> {
                     // Reject whenever any PT_LOAD segment has bytes in [r_page_start, r_start),
                     // since ld.so rounding r_start down to r_page_start would mprotect them RO.
                     let r_page_start = r_start & !mask;
-                    for s in &self.segments {
-                        let s_vaddr = bias.checked_add(s.vaddr).unwrap();
-                        let s_end = s_vaddr.checked_add(s.memsz).unwrap();
-                        if s_vaddr < r_start && s_end > r_page_start {
-                            return Err(LoadError::Unsupported(
-                                "native ELF PT_GNU_RELRO start misaligned for host page size",
-                            ));
-                        }
+                    if ranges
+                        .iter()
+                        .any(|s| s.vaddr < r_start && s.byte_end > r_page_start)
+                    {
+                        return Err(LoadError::Unsupported(
+                            "native ELF PT_GNU_RELRO start misaligned for host page size",
+                        ));
                     }
                 }
             }
@@ -906,9 +914,7 @@ impl<'a> Prepared<'a> {
         let main_end = main_bias
             .checked_add(hi)
             .filter(|&e| e <= crate::native::MMAP_FLOOR)
-            .ok_or(LoadError::Unsupported(
-                "native main ELF exceeds brk floor",
-            ))?;
+            .ok_or(LoadError::Unsupported("native main ELF exceeds brk floor"))?;
         exe.check_native_page_size(host_page, main_bias)?;
 
         let mut segments = Vec::new();
@@ -952,7 +958,9 @@ impl<'a> Prepared<'a> {
         let main_entry = main_bias
             .checked_add(exe.entry)
             .filter(|&e| e < crate::native::GUEST_VA_LIMIT)
-            .ok_or(LoadError::Unsupported("native main entry outside guest window"))?;
+            .ok_or(LoadError::Unsupported(
+                "native main entry outside guest window",
+            ))?;
         let main_phdr = if exe.phdr_addr != 0 {
             main_bias
                 .checked_add(exe.phdr_addr)
@@ -1329,71 +1337,21 @@ fn build_stack(
     auxv: &[(u64, u64)],
     random: &[u8; 16],
 ) -> Result<StackLayout, LoadError> {
-    const PLATFORM: &[u8] = b"aarch64";
-    let (argv, envp) = (args.argv, args.envp);
-    let extra = [args.execfn, PLATFORM];
-    let strings: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>()
-        + extra.iter().map(|s| s.len() + 1).sum::<usize>()
-        + random.len();
-    let words = 1 + argv.len() + 1 + envp.len() + 1 + 2 * (auxv.len() + 1);
-    if strings + words * 8 > args.arg_limit {
-        return Err(LoadError::ArgumentsTooLong);
-    }
-
     let stack_top = mm.stack_top();
-    let strings_start = (stack_top - 16 - strings as u64) & !15;
-    let sp = (strings_start - words as u64 * 8) & !15;
-    let used = stack_top - (sp & !(PAGE_SIZE - 1));
+    let img = build_native_stack(stack_top, args, auxv, random)?;
+    let used = stack_top - (img.sp & !(PAGE_SIZE - 1));
     let limit = args.stack_limit & !(PAGE_SIZE - 1);
     let len = (used + STACK_EXPAND).min(limit).max(used);
     mm.map_stack(len, limit.min(STACK_SIZE))
         .map_err(LoadError::Memory)?;
-    mm.set_start_stack(sp);
-    let mut cursor = strings_start;
-    let mut put = |data: &[u8], nul: bool| -> Result<u64, LoadError> {
-        let at = cursor;
-        mm.write_kernel(at, data).map_err(LoadError::Memory)?;
-        cursor += data.len() as u64;
-        if nul {
-            mm.write_kernel(cursor, &[0]).map_err(LoadError::Memory)?;
-            cursor += 1;
-        }
-        Ok(at)
-    };
-    let random_at = put(random, false)?;
-    let mut table = vec![argv.len() as u64];
-    let args_start = random_at + random.len() as u64;
-    for s in argv {
-        table.push(put(s, true)?);
-    }
-    table.push(0);
-    let env_start = args_start + argv.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
-    for s in envp {
-        table.push(put(s, true)?);
-    }
-    table.push(0);
-    let env_end = env_start + envp.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
-    let execfn_at = put(args.execfn, true)?;
-    let platform_at = put(PLATFORM, true)?;
-    for &(key, value) in auxv {
-        let value = match key {
-            AT_RANDOM => random_at,
-            AT_EXECFN => execfn_at,
-            AT_PLATFORM => platform_at,
-            _ => value,
-        };
-        table.extend([key, value]);
-    }
-    table.extend([AT_NULL, 0]);
-
-    debug_assert_eq!(table.len(), words);
-    let bytes: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
-    mm.write_kernel(sp, &bytes).map_err(LoadError::Memory)?;
+    mm.set_start_stack(img.sp);
+    mm.write_kernel(img.sp, &img.bytes)
+        .map_err(LoadError::Memory)?;
     Ok(StackLayout {
-        sp,
-        args: (args_start, env_start),
-        env: (env_start, env_end),
-        auxv: Rc::from(&table[table.len() - 2 * (auxv.len() + 1)..]),
+        sp: img.sp,
+        args: img.args,
+        env: img.env,
+        auxv: img.auxv,
     })
 }
 
@@ -2897,7 +2855,38 @@ pub(crate) mod tests {
         // 1. Standard 64 KiB-separated RX + RW ELF (like Alpine/Debian AArch64 binaries) succeeds
         //    on both 4 KiB and 16 KiB hosts with 16 KiB-aligned main_start / main_end.
         let good64k = exe(&two_segment_elf(ET_DYN, &code, 0x410000));
-        let prep_good = prepare(&good64k, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        fn prepare_standalone(source: &Executable) -> Prepared<'_> {
+            prepare(source, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap()
+        }
+        let make_relro_range_elf =
+            |load_vaddr: u64, load_len: u64, relro_start: u64, relro_len: u64| {
+                let mut f = two_segment_elf(ET_DYN, &code, load_vaddr);
+                // Update second PT_LOAD memsz.
+                f[64 + 56 + 40..64 + 56 + 48].copy_from_slice(&load_len.to_le_bytes());
+                let mut relro = vec![0u8; 56];
+                relro[..4].copy_from_slice(&PT_GNU_RELRO.to_le_bytes());
+                relro[4..8].copy_from_slice(&PF_R.to_le_bytes());
+                relro[16..24].copy_from_slice(&relro_start.to_le_bytes());
+                relro[32..40].copy_from_slice(&relro_len.to_le_bytes());
+                relro[40..48].copy_from_slice(&relro_len.to_le_bytes());
+                // Insert PT_GNU_RELRO header right after the 2 PT_LOAD headers and shift code.
+                let old_code = f[64 + 2 * 56..].to_vec();
+                f.truncate(64 + 2 * 56);
+                f.extend_from_slice(&relro);
+                f.extend_from_slice(&old_code);
+                f[56..58].copy_from_slice(&3u16.to_le_bytes());
+                let new_code_at = 64 + 3 * 56;
+                f[24..32].copy_from_slice(&(0x400000 + new_code_at as u64).to_le_bytes());
+                let new_size = (new_code_at + old_code.len()) as u64;
+                f[64 + 32..64 + 40].copy_from_slice(&new_size.to_le_bytes());
+                f[64 + 40..64 + 48].copy_from_slice(&new_size.to_le_bytes());
+                f
+            };
+        let make_relro_elf = |relro_end: u64| {
+            make_relro_range_elf(0x410000, PAGE_SIZE, 0x410000, relro_end - 0x410000)
+        };
+
+        let prep_good = prepare_standalone(&good64k);
         let plan4 = prep_good.plan_native_with_page_size(PAGE_SIZE).unwrap();
         let plan16 = prep_good.plan_native_with_page_size(page16k).unwrap();
         assert_eq!(plan4.main_start, crate::native::ET_DYN_BASE);
@@ -2907,7 +2896,7 @@ pub(crate) mod tests {
         // 2. 4 KiB-separated RX (0x400000) + RW (0x401000) shares the same 16 KiB page with
         //    different protections: allowed on 4 KiB host, rejected on 16 KiB host for DBT fallback.
         let shared16k = exe(&two_segment_elf(ET_DYN, &code, 0x401000));
-        let prep_shared = prepare(&shared16k, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let prep_shared = prepare_standalone(&shared16k);
         assert!(prep_shared.plan_native_with_page_size(PAGE_SIZE).is_ok());
         assert!(prep_shared.plan_native_with_page_size(page16k).is_err());
 
@@ -2918,41 +2907,19 @@ pub(crate) mod tests {
         // so (0x411000 ^ 0) & 0x3fff == 0x1000 != 0.
         mis16k_bytes[64 + 56 + 32..64 + 56 + 40].copy_from_slice(&4u64.to_le_bytes());
         let mis16k = exe(&mis16k_bytes);
-        let prep_mis = prepare(&mis16k, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let prep_mis = prepare_standalone(&mis16k);
         assert!(prep_mis.plan_native_with_page_size(PAGE_SIZE).is_ok());
         assert!(prep_mis.plan_native_with_page_size(page16k).is_err());
 
         // 4. PT_GNU_RELRO ending on a 4 KiB (non-16 KiB) boundary is rejected on 16 KiB host
         //    while accepted when ending on a 16 KiB boundary.
-        let make_relro_elf = |relro_end: u64| {
-            let mut f = two_segment_elf(ET_DYN, &code, 0x410000);
-            let mut relro = vec![0u8; 56];
-            relro[..4].copy_from_slice(&PT_GNU_RELRO.to_le_bytes());
-            relro[4..8].copy_from_slice(&PF_R.to_le_bytes());
-            relro[16..24].copy_from_slice(&0x410000u64.to_le_bytes());
-            let relro_len = relro_end - 0x410000;
-            relro[32..40].copy_from_slice(&relro_len.to_le_bytes());
-            relro[40..48].copy_from_slice(&relro_len.to_le_bytes());
-            // Insert PT_GNU_RELRO header right after the 2 PT_LOAD headers and shift code.
-            let old_code = f[64 + 2 * 56..].to_vec();
-            f.truncate(64 + 2 * 56);
-            f.extend_from_slice(&relro);
-            f.extend_from_slice(&old_code);
-            f[56..58].copy_from_slice(&3u16.to_le_bytes());
-            let new_code_at = 64 + 3 * 56;
-            f[24..32].copy_from_slice(&(0x400000 + new_code_at as u64).to_le_bytes());
-            let new_size = (new_code_at + old_code.len()) as u64;
-            f[64 + 32..64 + 40].copy_from_slice(&new_size.to_le_bytes());
-            f[64 + 40..64 + 48].copy_from_slice(&new_size.to_le_bytes());
-            f
-        };
         let bad_relro = exe(&make_relro_elf(0x411000));
-        let prep_bad_relro = prepare(&bad_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let prep_bad_relro = prepare_standalone(&bad_relro);
         assert!(prep_bad_relro.plan_native_with_page_size(PAGE_SIZE).is_ok());
         assert!(prep_bad_relro.plan_native_with_page_size(page16k).is_err());
 
         let good_relro = exe(&make_relro_elf(0x414000));
-        let prep_good_relro = prepare(&good_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let prep_good_relro = prepare_standalone(&good_relro);
         assert!(prep_good_relro.plan_native_with_page_size(page16k).is_ok());
 
         // 5. Compatible main ELF with a 4 KiB-only PT_INTERP is also rejected on 16 KiB host.
@@ -2969,42 +2936,24 @@ pub(crate) mod tests {
         //    16 KiB would mprotect preceding writable data RO) is rejected on 16 KiB host, while
         //    a standard AArch64 layout where relro_start == PT_LOAD.vaddr and relro_end is 16 KiB
         //    aligned is accepted.
-        let make_relro_range_elf = |load_vaddr: u64, load_len: u64, relro_start: u64, relro_len: u64| {
-            let mut f = two_segment_elf(ET_DYN, &code, load_vaddr);
-            // Update second PT_LOAD memsz.
-            f[64 + 56 + 40..64 + 56 + 48].copy_from_slice(&load_len.to_le_bytes());
-            let mut relro = vec![0u8; 56];
-            relro[..4].copy_from_slice(&PT_GNU_RELRO.to_le_bytes());
-            relro[4..8].copy_from_slice(&PF_R.to_le_bytes());
-            relro[16..24].copy_from_slice(&relro_start.to_le_bytes());
-            relro[32..40].copy_from_slice(&relro_len.to_le_bytes());
-            relro[40..48].copy_from_slice(&relro_len.to_le_bytes());
-            let old_code = f[64 + 2 * 56..].to_vec();
-            f.truncate(64 + 2 * 56);
-            f.extend_from_slice(&relro);
-            f.extend_from_slice(&old_code);
-            f[56..58].copy_from_slice(&3u16.to_le_bytes());
-            let new_code_at = 64 + 3 * 56;
-            f[24..32].copy_from_slice(&(0x400000 + new_code_at as u64).to_le_bytes());
-            let new_size = (new_code_at + old_code.len()) as u64;
-            f[64 + 32..64 + 40].copy_from_slice(&new_size.to_le_bytes());
-            f[64 + 40..64 + 48].copy_from_slice(&new_size.to_le_bytes());
-            f
-        };
         let bad_relro_start = exe(&make_relro_range_elf(0x410000, 0x5000, 0x411000, 0x3000));
-        let prep_bad_rs =
-            prepare(&bad_relro_start, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let prep_bad_rs = prepare_standalone(&bad_relro_start);
         assert!(prep_bad_rs.plan_native_with_page_size(PAGE_SIZE).is_ok());
         assert!(prep_bad_rs.plan_native_with_page_size(page16k).is_err());
 
         // Standard ELF RELRO starting at PT_LOAD.vaddr (0x41f8e0) and ending at 16 KiB (0x420000).
         let std_relro = exe(&make_relro_range_elf(0x41f8e0, 0xc90, 0x41f8e0, 0x720));
-        let prep_std_relro = prepare(&std_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let prep_std_relro = prepare_standalone(&std_relro);
         assert!(prep_std_relro.plan_native_with_page_size(page16k).is_ok());
 
         // 7. PT_GNU_RELRO p_vaddr + p_memsz overflow is rejected on all page sizes.
-        let overflow_relro = exe(&make_relro_range_elf(0x410000, 0x4000, u64::MAX - 0x10, 0x100));
-        let prep_ov = prepare(&overflow_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let overflow_relro = exe(&make_relro_range_elf(
+            0x410000,
+            0x4000,
+            u64::MAX - 0x10,
+            0x100,
+        ));
+        let prep_ov = prepare_standalone(&overflow_relro);
         assert!(prep_ov.plan_native_with_page_size(PAGE_SIZE).is_err());
         assert!(prep_ov.plan_native_with_page_size(page16k).is_err());
 
@@ -3014,26 +2963,29 @@ pub(crate) mod tests {
         // Set both PT_LOAD segments to PF_R | PF_X and overlapping at 0x400000..0x401000.
         same_prot_overlap[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
         let overlap_exe = exe(&same_prot_overlap);
-        let prep_overlap = prepare(&overlap_exe, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        let prep_overlap = prepare_standalone(&overlap_exe);
         assert!(prep_overlap.plan_native_with_page_size(PAGE_SIZE).is_err());
         assert!(prep_overlap.plan_native_with_page_size(page16k).is_err());
 
         // 9. ET_EXEC interpreter overlapping main executable is rejected.
         let main_exec = exe(&with_interp(tiny_elf(ET_EXEC, &code), b"/lib/ld.so"));
         let overlapping_exec_ld = tiny_elf(ET_EXEC, &code);
-        let prep_exec_ov =
-            prepare(&main_exec, &mut |_, _| Ok(exe(&overlapping_exec_ld)), &mut 0).unwrap();
+        let prep_exec_ov = prepare(
+            &main_exec,
+            &mut |_, _| Ok(exe(&overlapping_exec_ld)),
+            &mut 0,
+        )
+        .unwrap();
         assert!(prep_exec_ov.plan_native_with_page_size(PAGE_SIZE).is_err());
 
         // 10. Main ELF extending past MMAP_FLOOR (64 GiB) is rejected so brk stays valid.
-        let past_floor = exe(&two_segment_elf(
-            ET_EXEC,
-            &code,
-            crate::native::MMAP_FLOOR,
-        ));
-        let prep_past_floor =
-            prepare(&past_floor, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
-        assert!(prep_past_floor.plan_native_with_page_size(PAGE_SIZE).is_err());
+        let past_floor = exe(&two_segment_elf(ET_EXEC, &code, crate::native::MMAP_FLOOR));
+        let prep_past_floor = prepare(&past_floor, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(
+            prep_past_floor
+                .plan_native_with_page_size(PAGE_SIZE)
+                .is_err()
+        );
 
         // 11. Overflowing entry point (main_bias + entry) is rejected instead of wrapping.
         let mut bad_entry = tiny_elf(ET_DYN, &code);
@@ -3041,6 +2993,10 @@ pub(crate) mod tests {
         let bad_entry_exe = exe(&bad_entry);
         let prep_bad_entry =
             prepare(&bad_entry_exe, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
-        assert!(prep_bad_entry.plan_native_with_page_size(PAGE_SIZE).is_err());
+        assert!(
+            prep_bad_entry
+                .plan_native_with_page_size(PAGE_SIZE)
+                .is_err()
+        );
     }
 }

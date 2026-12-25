@@ -49,22 +49,14 @@ fn options_without_a_value_refuse_one() {
     assert_eq!(appine_run(&["--tier=7", "/nonexistent"]), Some(2));
     assert_eq!(appine_run(&["--tier=0", "/nonexistent"]), Some(127));
     // `--native-guest` is only accepted with `--tier 3` (in either order)
-    assert_eq!(
-        appine_run(&["--native-guest=/nonexistent", "/nonexistent"]),
-        Some(2)
-    );
-    assert_eq!(
-        appine_run(&["--tier=1", "--native-guest=/nonexistent", "/nonexistent"]),
-        Some(2)
-    );
-    assert_eq!(
-        appine_run(&["--tier=2", "--native-guest=/nonexistent", "/nonexistent"]),
-        Some(2)
-    );
-    assert_eq!(
-        appine_run(&["--tier=3", "--native-guest=", "/nonexistent"]),
-        Some(2)
-    );
+    for args in [
+        &["--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--tier=1", "--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--tier=2", "--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--tier=3", "--native-guest=", "/nonexistent"][..],
+    ] {
+        assert_eq!(appine_run(args), Some(2), "{args:?}");
+    }
     // `--tier 3` with an unreadable/missing helper fails with TierUnavailable (126) and mentions
     // `--native-guest` in stderr
     for args in [
@@ -96,11 +88,14 @@ fn tier3_native_exec_runs_below_256gib_with_getpid_and_fork() {
     }
 
     let Some(cc) = find_c_compiler() else {
-        eprintln!("skipping tier3_native_exec_runs_below_256gib_with_getpid_and_fork: no C compiler found");
+        eprintln!(
+            "skipping tier3_native_exec_runs_below_256gib_with_getpid_and_fork: no C compiler found"
+        );
         return;
     };
 
-    let native_guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
+    let native_guest_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
     let (_, helper_path) = output("libappine_native_guest.so");
     let (_, guest_src_base) = output("tier3_native_probe");
     let guest_src_path = guest_src_base.with_extension("c");
@@ -111,37 +106,47 @@ fn tier3_native_exec_runs_below_256gib_with_getpid_and_fork() {
         guest_bin_path.clone(),
     ]);
 
-    let helper_status = Command::new(&cc)
-        .args([
-            "-O2",
-            "-nostdlib",
-            "-ffreestanding",
-            "-fno-builtin",
-            "-fno-stack-protector",
-            "-mno-outline-atomics",
-            "-fno-jump-tables",
-            "-fvisibility=hidden",
-            "-fPIE",
-            "-pie",
-            "-Wl,--no-dynamic-linker",
-            "-Wl,-Bsymbolic",
-            "-Wl,-z,max-page-size=16384",
-            "-Wl,--build-id=none",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-        ])
-        .arg(native_guest_dir.join("guest.c"))
-        .arg(native_guest_dir.join("guest_asm.S"))
-        .arg("-o")
-        .arg(&helper_path)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {cc}: {e}"));
-    assert!(
-        helper_status.status.success(),
-        "compiling native guest helper failed:\n{}{}",
-        stdout(&helper_status),
-        stderr(&helper_status)
+    const FREESTANDING_PIE_FLAGS: &[&str] = &[
+        "-O2",
+        "-nostdlib",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-fno-stack-protector",
+        "-fvisibility=hidden",
+        "-fPIE",
+        "-pie",
+        "-Wl,--no-dynamic-linker",
+        "-Wl,-Bsymbolic",
+        "-Wl,-z,max-page-size=16384",
+        "-Wl,--build-id=none",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ];
+    let compile_pie = |extra_flags: &[&str], inputs: &[&Path], out_path: &Path, label: &str| {
+        let status = Command::new(&cc)
+            .args(FREESTANDING_PIE_FLAGS)
+            .args(extra_flags)
+            .args(inputs)
+            .arg("-o")
+            .arg(out_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {cc}: {e}"));
+        assert!(
+            status.status.success(),
+            "compiling {label} failed:\n{}{}",
+            stdout(&status),
+            stderr(&status)
+        );
+    };
+
+    let guest_c = native_guest_dir.join("guest.c");
+    let guest_s = native_guest_dir.join("guest_asm.S");
+    compile_pie(
+        &["-mno-outline-atomics", "-fno-jump-tables"],
+        &[&guest_c, &guest_s],
+        &helper_path,
+        "native guest helper",
     );
 
     const GUEST_SRC: &str = r#"
@@ -204,6 +209,22 @@ static void write_all(const char *buf, long len) {
     }
 }
 
+static void emit_line(const char *role, u64 pc, u64 sp, long pid, const char *k4, long v4) {
+    char buf[192];
+    char *p = buf;
+    p = put_str(p, role);
+    p = put_str(p, " pc=");
+    p = put_hex(p, pc);
+    p = put_str(p, " sp=");
+    p = put_hex(p, sp);
+    p = put_str(p, " pid=");
+    p = put_dec(p, pid);
+    p = put_str(p, k4);
+    p = put_dec(p, v4);
+    *p++ = '\n';
+    write_all(buf, (long)(p - buf));
+}
+
 __attribute__((noreturn)) void _start(void) {
     volatile u64 parent_sp_anchor = 0;
     u64 parent_pc = (u64)(void *)&_start;
@@ -221,18 +242,7 @@ __attribute__((noreturn)) void _start(void) {
         u64 child_sp = (u64)(void *)&child_sp_anchor;
         long pid = sc5(172, 0, 0, 0, 0, 0);  /* SYS_getpid */
         long ppid = sc5(173, 0, 0, 0, 0, 0); /* SYS_getppid */
-        char buf[192];
-        char *p = buf;
-        p = put_str(p, "child pc=");
-        p = put_hex(p, child_pc);
-        p = put_str(p, " sp=");
-        p = put_hex(p, child_sp);
-        p = put_str(p, " pid=");
-        p = put_dec(p, pid);
-        p = put_str(p, " ppid=");
-        p = put_dec(p, ppid);
-        *p++ = '\n';
-        write_all(buf, (long)(p - buf));
+        emit_line("child", child_pc, child_sp, pid, " ppid=", ppid);
         sc5(94, 42, 0, 0, 0, 0); /* SYS_exit_group(42) */
         __builtin_unreachable();
     }
@@ -243,51 +253,17 @@ __attribute__((noreturn)) void _start(void) {
         sc5(94, 11, 0, 0, 0, 0);
     }
 
-    char buf[192];
-    char *p = buf;
-    p = put_str(p, "parent pc=");
-    p = put_hex(p, parent_pc);
-    p = put_str(p, " sp=");
-    p = put_hex(p, parent_sp);
-    p = put_str(p, " pid=");
-    p = put_dec(p, parent_pid);
-    p = put_str(p, " child=");
-    p = put_dec(p, child);
-    *p++ = '\n';
-    write_all(buf, (long)(p - buf));
+    emit_line("parent", parent_pc, parent_sp, parent_pid, " child=", child);
     sc5(94, 0, 0, 0, 0, 0);
     __builtin_unreachable();
 }
 "#;
     std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
-    let guest_status = Command::new(&cc)
-        .args([
-            "-O2",
-            "-nostdlib",
-            "-ffreestanding",
-            "-fno-builtin",
-            "-fno-stack-protector",
-            "-fvisibility=hidden",
-            "-fPIE",
-            "-pie",
-            "-Wl,--no-dynamic-linker",
-            "-Wl,-Bsymbolic",
-            "-Wl,-z,max-page-size=16384",
-            "-Wl,--build-id=none",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-        ])
-        .arg(&guest_src_path)
-        .arg("-o")
-        .arg(&guest_bin_path)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {cc}: {e}"));
-    assert!(
-        guest_status.status.success(),
-        "compiling tier 3 probe guest failed:\n{}{}",
-        stdout(&guest_status),
-        stderr(&guest_status)
+    compile_pie(
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 probe guest",
     );
 
     const NATIVE_VA_LIMIT: u64 = 0x40_0000_0000; // 256 GiB
@@ -306,22 +282,26 @@ __attribute__((noreturn)) void _start(void) {
                 .unwrap_or_else(|e| panic!("invalid int {token} in {line}: {e}"))
         }
     };
+    let run_tier3 = |native_exec: &str, label: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args(["--env", &format!("APPINE_NATIVE_EXEC={native_exec}")])
+            .arg(&guest_bin_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run appine-run --tier 3 ({label}): {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label} failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        out
+    };
 
     // 1. Run natively under --tier 3 --native-guest with APPINE_NATIVE_EXEC=1.
-    let native_out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
-        .args(["--tier", "3", "--native-guest"])
-        .arg(&helper_path)
-        .args(["--env", "APPINE_NATIVE_EXEC=1"])
-        .arg(&guest_bin_path)
-        .output()
-        .expect("failed to run appine-run --tier 3");
-    assert_eq!(
-        native_out.status.code(),
-        Some(0),
-        "tier 3 native run failed: stdout={} stderr={}",
-        stdout(&native_out),
-        stderr(&native_out)
-    );
+    let native_out = run_tier3("1", "tier 3 native run");
     assert!(
         !stderr(&native_out).contains("appine: internal error"),
         "unexpected internal error in stderr: {}",
@@ -356,31 +336,35 @@ __attribute__((noreturn)) void _start(void) {
         child_pc < NATIVE_VA_LIMIT && child_sp < NATIVE_VA_LIMIT,
         "expected native < 256 GiB VA for child: {child_line}"
     );
-    assert!(parent_pid > 0, "expected positive parent pid: {parent_line}");
+    assert!(
+        parent_pid > 0,
+        "expected positive parent pid: {parent_line}"
+    );
     assert!(child_pid > 0, "expected positive child pid: {child_line}");
-    assert_ne!(child_pid, parent_pid, "child pid must differ from parent pid");
-    assert_eq!(child_pid, waited_child, "child getpid must match parent fork return");
-    assert_eq!(child_ppid, parent_pid, "child getppid must match parent getpid");
+    assert_ne!(
+        child_pid, parent_pid,
+        "child pid must differ from parent pid"
+    );
+    assert_eq!(
+        child_pid, waited_child,
+        "child getpid must match parent fork return"
+    );
+    assert_eq!(
+        child_ppid, parent_pid,
+        "child getppid must match parent getpid"
+    );
 
     // 2. Verify APPINE_NATIVE_EXEC=0 falls back to Tier 1 DBT (>= 256 GiB guest VA).
-    let fallback_out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
-        .args(["--tier", "3", "--native-guest"])
-        .arg(&helper_path)
-        .args(["--env", "APPINE_NATIVE_EXEC=0"])
-        .arg(&guest_bin_path)
-        .output()
-        .expect("failed to run appine-run --tier 3 fallback");
-    assert_eq!(
-        fallback_out.status.code(),
-        Some(0),
-        "tier 3 DBT fallback failed: stdout={} stderr={}",
-        stdout(&fallback_out),
-        stderr(&fallback_out)
-    );
+    let fallback_out = run_tier3("0", "tier 3 DBT fallback");
     let fallback_parent = stdout(&fallback_out)
         .lines()
         .find(|l| l.starts_with("parent "))
-        .unwrap_or_else(|| panic!("missing parent line in fallback:\n{}", stdout(&fallback_out)));
+        .unwrap_or_else(|| {
+            panic!(
+                "missing parent line in fallback:\n{}",
+                stdout(&fallback_out)
+            )
+        });
     let fallback_sp = parse_u64(fallback_parent, "sp=");
     assert!(
         fallback_sp >= NATIVE_VA_LIMIT,

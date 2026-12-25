@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-26 (full mapping: direct source inspection of `core/kernel/src/native.rs`, `core/kernel/native_guest/{guest.c,guest_asm.S,protocol.h}`, and integration call sites)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: libc/ld-linux Fast-SVC scan filtering, idle-daemon additions, and `CNTVCT_EL0` time-bounded RPC spin)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: tightened internal `native.rs` visibility and refactored helper/RPC/boot structure without ABI changes)
 
 ## Responsibilities
 
@@ -37,7 +37,7 @@ Outside the module: `Machine::start`/`spawn` Tier 3 wiring (`kernel/boot`), `Tie
 ## Public entry points
 
 - Public crate export (`core/kernel/src/lib.rs`): `native_supported()` (`native::is_supported()`) — `cfg!(target_arch = "aarch64") && Dbt::is_supported() && resolve_helper_launch(None).is_some()`.
-- Kernel-internal API (`native.rs`): `host_page_size`, `host_hwcap`, `host_hwcap2`, `resolve_helper_launch`, `reserve_for_exec`, `fast_svc_enabled`, `should_scan_fast_svc_lib`, `spawn_and_load`, `execute_fork`, `abort_unstarted_clone_child`, `run_loop`, `kick_thread`, `vm_read`, `vm_write`, `vm_read_cstr`, `vm_read_cstr_into`, `read_proc_maps`, `NativeProc::{set_ids, update_ppid, update_creds, disable_id_cache, acquire_shared_tg, release_shared_tg, host_pid}`, `NativeThread::{new_main, new_fork_child, new_clone_child, alloc_child_slot, stage_map_fd, stage_map_anon, stage_clone_thread, finish_for_exec_into_proc, has_pending_action}`.
+- Kernel-internal API (`native.rs`): `host_page_size`, `host_hwcap`, `host_hwcap2`, `resolve_helper_launch`, `reserve_for_exec`, `fast_svc_enabled`, `should_scan_fast_svc_lib`, `spawn_and_load`, `execute_fork`, `abort_unstarted_clone_child`, `run_loop`, `kick_thread`, `vm_read`, `vm_write`, `vm_read_cstr`, `vm_read_cstr_into`, `read_proc_maps`, `NativeProc::{set_ids, update_ppid, update_creds, disable_id_cache, host_pid}`, `NativeThread::{new_main, new_fork_child, new_clone_child, alloc_child_slot, stage_map_fd, stage_map_anon, stage_clone_thread, finish_for_exec_into_proc, has_pending_action}`.
 - Assembly/helper entry points (`guest_asm.S`, `guest.c`): `_start` -> `guest_helper_main`, `enter_guest_initial`, `host_clone_thread`, `host_rt_sigreturn`, `host_sigreturn_frame` (called by `jump_guest_regs`), `safe_copy_from_guest`, `safe_store_u32_guest`, `native_fast_svc_entry` -> `fast_svc_dispatch`, `guest_sigret_stub_{start,end}`, `fast_svc_{island_dispatch,stub_template}_{start,end}`.
 
 ## Data flow / lifecycle

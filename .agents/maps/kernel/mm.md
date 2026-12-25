@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 16 claims independently verified — 11 confirmed, 5 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `Mm::{native_pid,native_maps}` metadata, native `mmap`/`munmap` staging, and `process_vm_{readv,writev}` uaccess routing)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `Mm::{from_native_spawn,fork_native}` native address-space helpers)
 
 ## Responsibilities
 
@@ -29,7 +29,7 @@ VMAs split without physically merging; `same_vma` requires equal `has_anon_vma` 
 ## Public entry points
 
 - Memory syscalls call `map`/`map_with_canonical_key`/`canonical_reserve_key_for_fd`/`mmap_fill`/`mmap_gpu`, `brk_limited`, `mseal`, `munmap`, `protect`, `mremap_limited`/`mremap_dontunmap`, `remap_file_pages`, `set_vma_anon_name`, `locked_in`/`set_locked`/`set_all_locked`/`populate_mlock_step`, `next_msync`, `residency_chunk`, `prefill_file_ptes`/`advise_ranges`/`populate_step`/`remove`/`discard_range`/`discard_with_pagemap`/`fill_private`. (`Mm::{brk, mprotect, mremap, populate_mlock}` are test-only wrappers.)
-- Kernel/subsystem callers use `set_layout`, `enable_direct_arena_layout`, `stack_top`, `et_dyn_base`, `direct_arena_base`, `demote_direct_arena`, `ensure_arena_mirrored`, `set_native`, `native_pid`, `is_native`, `native_record_map`, `native_unmap`, `native_label_for`, `native_next_map_after`, `clone_native_meta_from`, `map_stack`, `map_anonymous`, `map_vvar`, `vdso_syscalls`, `is_vdso_start`, `pin_io`, `read`/`read_force`/`write`/`write_kernel`/`write_force`, `translate`, `read_cstr*`, `for_each_page`, `regions`, `mapped_ranges`, `dump_regions`/`dump_page`, `reclaim_droppable`, `file_truncated`/`clip_file_mappings`, `punch_tmpfs`, `invalidate_fill`/`invalidate_fill_code`, `maps_file`/`maps_ino`/`visit_mapped_inos`/`mapped_inos`/`mapped_mounts`/`writably_maps`, `attach_shm`/`detach_shm`/`shm_attachments`, `futex_key`, `shared_maps`, `remove_user`.
+- Kernel/subsystem callers use `set_layout`, `enable_direct_arena_layout`, `stack_top`, `et_dyn_base`, `direct_arena_base`, `demote_direct_arena`, `ensure_arena_mirrored`, `set_native`, `native_pid`, `is_native`, `native_record_map`, `native_unmap`, `native_label_for`, `native_next_map_after`, `from_native_spawn`, `fork_native`, `map_stack`, `map_anonymous`, `map_vvar`, `vdso_syscalls`, `is_vdso_start`, `pin_io`, `read`/`read_force`/`write`/`write_kernel`/`write_force`, `translate`, `read_cstr*`, `for_each_page`, `regions`, `mapped_ranges`, `dump_regions`/`dump_page`, `reclaim_droppable`, `file_truncated`/`clip_file_mappings`, `punch_tmpfs`, `invalidate_fill`/`invalidate_fill_code`, `maps_file`/`maps_ino`/`visit_mapped_inos`/`mapped_inos`/`mapped_mounts`/`writably_maps`, `attach_shm`/`detach_shm`/`shm_attachments`, `futex_key`, `shared_maps`, `remove_user`.
 
 ## Data flow / lifecycle
 

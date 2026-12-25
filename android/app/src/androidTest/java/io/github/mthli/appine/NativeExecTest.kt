@@ -33,26 +33,29 @@ class NativeExecTest {
         return out.toString("UTF-8").replace("\r\n", "\n")
     }
 
-    private fun checkedShell(machine: Long, script: String): String {
+    private fun checkedExec(
+        machine: Long,
+        program: String,
+        argv: Array<String>,
+        envp: Array<String> = ConsolePty.ENVIRONMENT,
+        label: String,
+    ): String {
         val console = Native.openConsole(machine, 24, 120)
         val output: String
         val status: Int
         try {
-            val pid = Native.spawn(
-                machine,
-                console,
-                "/bin/sh",
-                arrayOf("sh", "-c", script),
-                ConsolePty.ENVIRONMENT,
-            )
+            val pid = Native.spawn(machine, console, program, argv, envp)
             output = readAll(machine, console)
             status = Native.waitFor(machine, pid)
         } finally {
             Native.closeConsole(machine, console)
         }
-        assertEquals("$script\n$output", 0, status)
+        assertEquals("$label\n$output", 0, status)
         return output
     }
+
+    private fun checkedShell(machine: Long, script: String): String =
+        checkedExec(machine, "/bin/sh", arrayOf("sh", "-c", script), label = script)
 
     @Test
     fun nativeGuestLaunchesInPlaceFromUncompressedApkViaLinker64() {
@@ -72,31 +75,24 @@ class NativeExecTest {
             val machine = Native.start(store.path, 3, false)
             try {
                 // 0. Direct Machine::spawn (no execve wrapper) enters native mode on Tier 3
-                val directConsole = Native.openConsole(machine, 24, 120)
-                val directMaps: String
-                val directStatus: Int
-                try {
-                    val directPid = Native.spawn(
-                        machine,
-                        directConsole,
-                        "/bin/busybox",
-                        arrayOf("busybox", "cat", "/proc/self/maps"),
-                        ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1",
-                    )
-                    directMaps = readAll(machine, directConsole)
-                    directStatus = Native.waitFor(machine, directPid)
-                } finally {
-                    Native.closeConsole(machine, directConsole)
-                }
-                assertEquals("direct Machine::spawn failed:\n$directMaps", 0, directStatus)
-                assertTrue("expected native 16 GiB ET_DYN base from Machine::spawn:\n$directMaps", directMaps.contains("400000000-"))
+                val directMaps = checkedExec(
+                    machine,
+                    "/bin/busybox",
+                    arrayOf("busybox", "cat", "/proc/self/maps"),
+                    ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1",
+                    "direct Machine::spawn failed:",
+                )
+                assertTrue(
+                    "expected native 16 GiB ET_DYN base from Machine::spawn:\n$directMaps",
+                    directMaps.contains(NATIVE_ET_DYN_BASE_PREFIX),
+                )
 
                 // 1. Explicit APPINE_NATIVE_EXEC=1 (Fast-SVC enabled by default)
                 val fastMaps = checkedShell(
                     machine,
                     "APPINE_NATIVE_EXEC=1 /bin/busybox cat /proc/self/maps",
                 )
-                assertTrue("expected native 16 GiB ET_DYN base:\n$fastMaps", fastMaps.contains("400000000-"))
+                assertTrue("expected native 16 GiB ET_DYN base:\n$fastMaps", fastMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
                 assertTrue("expected guest exe label:\n$fastMaps", fastMaps.contains("/bin/busybox"))
                 assertTrue("expected [stack] label:\n$fastMaps", fastMaps.contains("[stack]"))
                 assertFalse("leaked helper name:\n$fastMaps", fastMaps.contains("libappine_native_guest.so"))
@@ -109,25 +105,25 @@ class NativeExecTest {
                     machine,
                     "APPINE_NATIVE_EXEC=1 APPINE_NATIVE_FAST_SVC=0 /bin/busybox cat /proc/self/maps",
                 )
-                assertTrue("expected native 16 GiB ET_DYN base under SIGSYS:\n$sigsysMaps", sigsysMaps.contains("400000000-"))
+                assertTrue("expected native 16 GiB ET_DYN base under SIGSYS:\n$sigsysMaps", sigsysMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
 
                 // 3. Explicit APPINE_NATIVE_EXEC=0 escape hatch must stay in DBT
                 val dbtMaps = checkedShell(
                     machine,
                     "APPINE_NATIVE_EXEC=0 /bin/busybox cat /proc/self/maps",
                 )
-                assertFalse("expected DBT VA layout when disabled:\n$dbtMaps", dbtMaps.contains("400000000-"))
+                assertFalse("expected DBT VA layout when disabled:\n$dbtMaps", dbtMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
 
                 // 4. Default auto mode keeps lightweight busybox in DBT, runs non-lightweight binaries
                 // natively, and supports native fork + wait + cached IDs cleanly.
                 val autoBusyboxMaps = checkedShell(machine, "/bin/busybox cat /proc/self/maps")
-                assertFalse("expected busybox in DBT under auto:\n$autoBusyboxMaps", autoBusyboxMaps.contains("400000000-"))
+                assertFalse("expected busybox in DBT under auto:\n$autoBusyboxMaps", autoBusyboxMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
 
                 val autoNativeMaps = checkedShell(
                     machine,
                     "cp /bin/busybox /tmp/tac && chmod +x /tmp/tac && /tmp/tac /proc/self/maps",
                 )
-                assertTrue("expected /tmp/tac to run natively under auto:\n$autoNativeMaps", autoNativeMaps.contains("400000000-"))
+                assertTrue("expected /tmp/tac to run natively under auto:\n$autoNativeMaps", autoNativeMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
                 assertTrue("expected /tmp/tac label:\n$autoNativeMaps", autoNativeMaps.contains("/tmp/tac"))
 
                 val forkOut = checkedShell(
@@ -147,11 +143,11 @@ class NativeExecTest {
                 assertTrue("expected positive child PPID in $forkLine", childPpid != null && childPpid > 0)
                 assertEquals("expected child PPID to match parent pid in $forkLine", parentPid, childPpid)
                 assertTrue("expected distinct child pid in $forkLine", childPid != parentPid)
-                assertTrue("expected forked child native 16 GiB base in $forkLine", childMap.contains("400000000-"))
+                assertTrue("expected forked child native 16 GiB base in $forkLine", childMap.contains(NATIVE_ET_DYN_BASE_PREFIX))
 
                 // 5. Verify AT_PAGESZ exposed to native guest matches the host kernel page size
                 //    (4 KiB on 4K devices, 16 KiB on 16K devices) while DBT keeps 4 KiB, and
-                //    exercise heap/mmap-heavy CLI commands natively (awk/sort/sha256sum).
+                //    exercise heap/mmap-heavy CLI commands natively (awk).
                 val hostPageSize = Os.sysconf(OsConstants._SC_PAGESIZE)
                 val expectedAuxvHex = String.format(Locale.ROOT, "%016x %016x", 6L, hostPageSize)
                 val nativeAuxv = checkedShell(
@@ -187,14 +183,18 @@ class NativeExecTest {
                     tier1Machine,
                     "APPINE_NATIVE_EXEC=1 /bin/busybox cat /proc/self/maps",
                 )
-                assertFalse("Tier 1 must not enter native execution:\n$tier1Forced", tier1Forced.contains("400000000-"))
+                assertFalse("Tier 1 must not enter native execution:\n$tier1Forced", tier1Forced.contains(NATIVE_ET_DYN_BASE_PREFIX))
                 val tier1Auto = checkedShell(tier1Machine, "/tmp/tac /proc/self/maps")
-                assertFalse("Tier 1 must keep non-lightweight binary in DBT:\n$tier1Auto", tier1Auto.contains("400000000-"))
+                assertFalse("Tier 1 must keep non-lightweight binary in DBT:\n$tier1Auto", tier1Auto.contains(NATIVE_ET_DYN_BASE_PREFIX))
             } finally {
                 Native.stop(tier1Machine)
             }
         } finally {
             store.deleteRecursively()
         }
+    }
+
+    private companion object {
+        const val NATIVE_ET_DYN_BASE_PREFIX = "400000000-"
     }
 }

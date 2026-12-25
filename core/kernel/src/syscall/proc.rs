@@ -345,11 +345,8 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
                 (nt.proc().clone(), slot)
             };
             let hpid = p_proc.host_pid();
-            let nt = crate::native::NativeThread::new_clone_child(
-                p_proc.clone(),
-                child_slot,
-                !thread,
-            );
+            let nt =
+                crate::native::NativeThread::new_clone_child(p_proc.clone(), child_slot, !thread);
             native_child = Some(NativeChild {
                 thread: nt,
                 clone_slot: Some((p_proc.clone(), child_slot)),
@@ -370,19 +367,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             cx.unlocked(move || drop(child_proc));
             return Err(Errno::EINTR);
         }
-        let mut child_mm = Mm::new();
-        {
-            let pmm = cx.mm();
-            child_mm.set_native(child_host_pid);
-            child_mm.clone_native_meta_from(&pmm);
-            child_mm.code = pmm.code;
-            child_mm.data = pmm.data;
-            child_mm.args = pmm.args;
-            child_mm.env = pmm.env;
-            child_mm.auxv = pmm.auxv.clone();
-            child_mm.exe = pmm.exe;
-            child_mm.exe_open = pmm.exe_open.clone();
-        }
+        let child_mm = cx.mm().fork_native(child_host_pid);
         native_child = Some(NativeChild {
             thread: crate::native::NativeThread::new_fork_child(child_proc.clone()),
             clone_slot: None,
@@ -682,15 +667,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     if let Some((_, child_slot)) = native_clone_slot {
         if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
             nt.stage_clone_thread(
-                child_slot,
-                stack,
-                tls,
-                flags,
-                vtid,
-                child_vtid,
-                tid,
-                child_sync,
-                vfork_done,
+                child_slot, stack, tls, flags, vtid, child_vtid, tid, child_sync, vfork_done,
             );
         }
         return Ok(vtid as u64);
@@ -1063,19 +1040,24 @@ fn exec(
         Some(cx.task),
     );
     let guest_tgid = cx.tgid();
-    let native_ids = {
-        let g = cx.t.group.borrow();
-        let pid = g.pid_ns.vnr(guest_tgid).unwrap_or(guest_tgid) as u32;
+    let native_ids_for = |g: &ThreadGroup, c: &Cred| -> [u32; 6] {
+        let pid = g.pid_ns.vnr(g.tgid).unwrap_or(g.tgid) as u32;
         let ppid = g.pid_ns.vnr(g.ppid).unwrap_or(0) as u32;
         [
             pid,
             ppid,
-            new_cred.uid_out(new_cred.ruid),
-            new_cred.uid_out(new_cred.euid),
-            new_cred.gid_out(new_cred.rgid),
-            new_cred.gid_out(new_cred.egid),
+            c.uid_out(c.ruid),
+            c.uid_out(c.euid),
+            c.gid_out(c.rgid),
+            c.gid_out(c.egid),
         ]
     };
+    let drop_spawned_unlocked = |cx: &mut Cx<'_>, spawned: crate::native::SpawnedNative| {
+        let proc = spawned.proc;
+        drop(spawned.auxv);
+        cx.unlocked(move || drop(proc));
+    };
+    let native_ids = native_ids_for(&cx.t.group.borrow(), &new_cred);
     let fast_svc = crate::native::fast_svc_enabled(&envp);
     // The new address space is built with the BKL released: mapping the program's segments and
     // building the initial stack took most of execve's time under the lock, and processes at both
@@ -1095,28 +1077,7 @@ fn exec(
                 &helper,
             ) {
                 Ok(spawned) => {
-                    let mut mm = Mm::new();
-                    mm.set_native(spawned.host_pid);
-                    mm.code = spawned.code;
-                    mm.data = spawned.data;
-                    mm.args = spawned.args_range;
-                    mm.env = spawned.env_range;
-                    mm.auxv = spawned.auxv.clone();
-                    mm.native_record_map(
-                        crate::native::STACK_TOP - crate::native::STACK_SIZE,
-                        crate::native::STACK_SIZE,
-                        0,
-                        Some(b"[stack]".to_vec()),
-                        0,
-                        None,
-                    );
-                    let image = loader::Image {
-                        entry: spawned.entry,
-                        sp: spawned.sp,
-                        main: spawned.main_range,
-                        interp: spawned.interp.clone(),
-                        doomed: false,
-                    };
+                    let (mm, image) = Mm::from_native_spawn(&spawned);
                     return Ok((mm, image, Some(spawned)));
                 }
                 Err(e) => {
@@ -1134,9 +1095,7 @@ fn exec(
     // Ended while waiting for the BKL (another thread's exit_group or execve, or a fatal signal)
     if cx.task.killed.get() {
         if let Ok((_, _, Some(spawned))) = built {
-            let proc = spawned.proc;
-            drop(spawned.auxv);
-            cx.unlocked(move || drop(proc));
+            drop_spawned_unlocked(cx, spawned);
         }
         return Err(Errno::EINTR);
     }
@@ -1168,9 +1127,7 @@ fn exec(
     // address space
     if let Err(e) = kill_other_threads(cx) {
         if let Some(spawned) = spawned_native {
-            let proc = spawned.proc;
-            drop(spawned.auxv);
-            cx.unlocked(move || drop(proc));
+            drop_spawned_unlocked(cx, spawned);
         }
         return Err(e);
     }
@@ -1329,25 +1286,11 @@ fn exec(
     if let Some(spawned) = spawned_native {
         {
             let g = cx.t.group.borrow();
-            let pid = g.pid_ns.vnr(g.tgid).unwrap_or(g.tgid) as u32;
-            let ppid = g.pid_ns.vnr(g.ppid).unwrap_or(0) as u32;
-            let c = &g.cred;
-            spawned.proc.set_ids([
-                pid,
-                ppid,
-                c.uid_out(c.ruid),
-                c.uid_out(c.euid),
-                c.gid_out(c.rgid),
-                c.gid_out(c.egid),
-            ]);
+            spawned.proc.set_ids(native_ids_for(&g, &g.cred));
         }
         cx.t.group.borrow_mut().native_proc = Some(spawned.proc.clone());
-        let nt = crate::native::NativeThread::new_main(spawned.proc);
-        *cx.task.native.borrow_mut() = Some(nt);
-        cx.task.native_exec.set(true);
         cx.task
-            .sync
-            .set_native_ids(spawned.host_pid, spawned.host_tid);
+            .attach_native_main(spawned.proc, spawned.host_pid, spawned.host_tid);
     } else {
         cx.t.group.borrow_mut().native_proc = None;
         cx.task.native_exec.set(false);
@@ -1527,27 +1470,27 @@ pub(crate) fn label_image(
     exe: (&Rc<[u8]>, u64, Option<crate::vfs::MountId>),
     interp: Option<(Rc<[u8]>, u64, Option<crate::vfs::MountId>)>,
 ) {
-    if image.main.1 > image.main.0 {
-        let len = image.main.1 - image.main.0;
-        if mm.is_native() {
-            mm.native_record_map(image.main.0, len, 0, Some(exe.0.to_vec()), exe.1, None);
-        } else {
-            mm.label(image.main.0, len, Some(exe.0.clone()), exe.1);
-            if let Some(mnt) = exe.2 {
-                mm.set_mnt(image.main.0, len, mnt);
-            }
-        }
-    }
-    if let (Some((_, start, end)), Some((name, ino, mnt))) = (&image.interp, interp) {
+    let label_range = |mm: &mut Mm,
+                       start: u64,
+                       end: u64,
+                       name: Rc<[u8]>,
+                       ino: u64,
+                       mnt: Option<crate::vfs::MountId>| {
         let len = end - start;
         if mm.is_native() {
-            mm.native_record_map(*start, len, 0, Some(name.to_vec()), ino, None);
+            mm.native_record_map(start, len, 0, Some(name.to_vec()), ino, None);
         } else {
-            mm.label(*start, len, Some(name), ino);
+            mm.label(start, len, Some(name), ino);
             if let Some(mnt) = mnt {
-                mm.set_mnt(*start, len, mnt);
+                mm.set_mnt(start, len, mnt);
             }
         }
+    };
+    if image.main.1 > image.main.0 {
+        label_range(mm, image.main.0, image.main.1, exe.0.clone(), exe.1, exe.2);
+    }
+    if let (Some((_, start, end)), Some((name, ino, mnt))) = (&image.interp, interp) {
+        label_range(mm, *start, *end, name, ino, mnt);
     }
 }
 

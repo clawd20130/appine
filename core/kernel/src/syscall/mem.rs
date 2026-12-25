@@ -441,18 +441,9 @@ pub(super) fn mmap(
                     .checked_next_multiple_of(page_size)
                     .ok_or(Errno::ENOMEM)?;
                 let mfd = appine_hal::memfd(c"appine-native-ro-zero").map_err(Errno)?;
-                let size = libc::off_t::try_from(aligned).map_err(|_| Errno::ENOMEM)?;
-                loop {
-                    if unsafe { libc::ftruncate(mfd.as_raw_fd(), size) } == 0 {
-                        break;
-                    }
-                    let err = std::io::Error::last_os_error()
-                        .raw_os_error()
-                        .unwrap_or(libc::ENOMEM);
-                    if err != libc::EINTR {
-                        return Err(Errno(err));
-                    }
-                }
+                libc::off_t::try_from(aligned).map_err(|_| Errno::ENOMEM)?;
+                mfd.set_len(aligned)
+                    .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::ENOMEM)))?;
                 nt.stage_map_fd(
                     mfd.as_raw_fd(),
                     true,

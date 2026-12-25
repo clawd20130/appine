@@ -110,14 +110,18 @@ static bool mappable(const struct gpu_mapper *m, uint64_t size, const uint8_t uu
     return !memcmp(uuid, m->uuid, 16) && index < 32 && (m->coherent_types & (1u << index)) && allocation >= size;
 }
 
+static size_t host_page_size(void) {
+    long sc_page = sysconf(_SC_PAGESIZE);
+    return sc_page >= 4096 ? (size_t)sc_page : 4096u;
+}
+
 // Extracts a mmap-able gralloc dma-buf fd from an AHardwareBuffer using only public NDK API
 // (`AHardwareBuffer_sendHandleToUnixSocket` over a local socketpair) so the native execution
 // backend can `mmap(MAP_SHARED)` coherent Venus GPU memory across processes.
 int appine_ahb_extract_dmabuf_fd(AHardwareBuffer *buffer, uint64_t size) {
     if (!buffer || size == 0)
         return -1;
-    long sc_page = sysconf(_SC_PAGESIZE);
-    size_t probe_len = sc_page >= 4096 ? (size_t)sc_page : 4096u;
+    size_t probe_len = host_page_size();
     uint64_t rem = size % probe_len;
     if (rem != 0 && size > UINT64_MAX - (probe_len - rem))
         return -1;
@@ -189,7 +193,7 @@ int appine_ahb_extract_dmabuf_fd(AHardwareBuffer *buffer, uint64_t size) {
             // Require backing size to cover the host-page-aligned mapping length; when gralloc
             // sends multiple fds (e.g. data + metadata), prefer the closest match >= min_len
             // (breaking ties in favor of the earlier handle fd).
-            if (len >= 0 && (uint64_t)len >= size && (uint64_t)len >= min_len &&
+            if (len >= 0 && (uint64_t)len >= min_len &&
                 (chosen < 0 || (uint64_t)len < chosen_len)) {
                 void *probe = mmap(NULL, probe_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 if (probe != MAP_FAILED) {
@@ -241,12 +245,9 @@ static void *map_blob(struct gpu_mapper *m, AHardwareBuffer *buffer, uint64_t si
     }
     int dmabuf_fd = out_fd ? appine_ahb_extract_dmabuf_fd(buffer, size) : -1;
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size};
-    if (appine_import_blob(m->device, buffer, index, &alloc, memory) != VK_SUCCESS) {
-        if (dmabuf_fd >= 0)
-            close(dmabuf_fd);
-        return NULL;
-    }
-    void *base = map_allocated_memory(m->device, memory, size);
+    void *base = NULL;
+    if (appine_import_blob(m->device, buffer, index, &alloc, memory) == VK_SUCCESS)
+        base = map_allocated_memory(m->device, memory, size);
     if (!base) {
         if (dmabuf_fd >= 0)
             close(dmabuf_fd);
@@ -300,8 +301,7 @@ void *appine_gpu_map(struct gpu_mapper *m, int fd, uint64_t blob, uint64_t size,
         if (base == MAP_FAILED)
             return NULL;
         if (out_fd) {
-            long sc_page = sysconf(_SC_PAGESIZE);
-            uint64_t host_page = sc_page >= 4096 ? (uint64_t)sc_page : 4096u;
+            uint64_t host_page = host_page_size();
             if (size >= host_page && (size % host_page) == 0)
                 *out_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         }

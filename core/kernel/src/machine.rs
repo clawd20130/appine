@@ -369,65 +369,42 @@ impl Machine {
         let tier = k.tier;
         let native_reservation =
             crate::native::reserve_for_exec(tier, k.native_guest.as_ref(), envp, &exe, None);
-        let (mut mm, image, spawned_native) = if let Some((reservation, helper)) = native_reservation
-        {
-            let native_ids = [tid as u32, INIT as u32, 0, 0, 0, 0];
-            let fast_svc = crate::native::fast_svc_enabled(envp);
-            drop(k);
-            let spawned_res = crate::native::spawn_and_load(
-                &prepared,
-                &args,
-                tid,
-                native_ids,
-                fast_svc,
-                reservation,
-                &helper,
-            );
-            k = self.shared.lock();
-            match spawned_res {
-                Ok(spawned) => {
-                    let mut mm = Mm::new();
-                    mm.set_native(spawned.host_pid);
-                    mm.code = spawned.code;
-                    mm.data = spawned.data;
-                    mm.args = spawned.args_range;
-                    mm.env = spawned.env_range;
-                    mm.auxv = spawned.auxv.clone();
-                    mm.native_record_map(
-                        crate::native::STACK_TOP - crate::native::STACK_SIZE,
-                        crate::native::STACK_SIZE,
-                        0,
-                        Some(b"[stack]".to_vec()),
-                        0,
-                        None,
-                    );
-                    let image = loader::Image {
-                        entry: spawned.entry,
-                        sp: spawned.sp,
-                        main: spawned.main_range,
-                        interp: spawned.interp.clone(),
-                        doomed: false,
-                    };
-                    (mm, image, Some(spawned))
-                }
-                Err(e) => {
-                    crate::debug::log(format_args!(
-                        "native_exec: spawn_and_load failed ({e}); falling back to DBT"
-                    ));
-                    let mut mm = Mm::new();
-                    mm.share_files(&k.file_maps);
-                    let image =
-                        loader::load_prepared(&mut mm, &prepared, &args, tier.uses_direct_arena())
-                            .map_err(RunError::Load)?;
-                    (mm, image, None)
+        let (mut mm, image, spawned_native) = {
+            let mut spawned_native = None;
+            if let Some((reservation, helper)) = native_reservation {
+                let native_ids = [tid as u32, INIT as u32, 0, 0, 0, 0];
+                let fast_svc = crate::native::fast_svc_enabled(envp);
+                drop(k);
+                let spawned_res = crate::native::spawn_and_load(
+                    &prepared,
+                    &args,
+                    tid,
+                    native_ids,
+                    fast_svc,
+                    reservation,
+                    &helper,
+                );
+                k = self.shared.lock();
+                match spawned_res {
+                    Ok(spawned) => spawned_native = Some(spawned),
+                    Err(e) => {
+                        crate::debug::log(format_args!(
+                            "native_exec: spawn_and_load failed ({e}); falling back to DBT"
+                        ));
+                    }
                 }
             }
-        } else {
-            let mut mm = Mm::new();
-            mm.share_files(&k.file_maps);
-            let image = loader::load_prepared(&mut mm, &prepared, &args, tier.uses_direct_arena())
-                .map_err(RunError::Load)?;
-            (mm, image, None)
+            if let Some(spawned) = spawned_native {
+                let (mm, image) = Mm::from_native_spawn(&spawned);
+                (mm, image, Some(spawned))
+            } else {
+                let mut mm = Mm::new();
+                mm.share_files(&k.file_maps);
+                let image =
+                    loader::load_prepared(&mut mm, &prepared, &args, tier.uses_direct_arena())
+                        .map_err(RunError::Load)?;
+                (mm, image, None)
+            }
         };
         if image.doomed {
             drop(k);
@@ -538,10 +515,7 @@ impl Machine {
         let ns = k.init_ns.clone();
         let started = Task::new(tid, tid, &cpu, state, ns, 0, comm_of(program)).and_then(|task| {
             if let Some(spawned) = spawned_native {
-                let nt = crate::native::NativeThread::new_main(spawned.proc);
-                *task.native.borrow_mut() = Some(nt);
-                task.native_exec.set(true);
-                task.sync.set_native_ids(spawned.host_pid, spawned.host_tid);
+                task.attach_native_main(spawned.proc, spawned.host_pid, spawned.host_tid);
             }
             task::start(&self.shared, &mut k, task, cpu)
         });

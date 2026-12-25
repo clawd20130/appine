@@ -1975,11 +1975,52 @@ impl Mm {
             .map(|(&s, _)| s)
     }
 
-    /// Copies native VMA metadata and pinned mapping references into a forked child `Mm`.
-    pub(crate) fn clone_native_meta_from(&mut self, parent: &Mm) {
-        self.native_maps = parent.native_maps.clone();
-        self.brk_start = parent.brk_start;
-        self.brk = parent.brk;
+    /// Builds a native-execution `Mm` and corresponding [`crate::loader::Image`] from a newly
+    /// spawned native helper process.
+    pub(crate) fn from_native_spawn(
+        spawned: &crate::native::SpawnedNative,
+    ) -> (Mm, crate::loader::Image) {
+        let mut mm = Mm::new();
+        mm.set_native(spawned.host_pid);
+        mm.code = spawned.code;
+        mm.data = spawned.data;
+        mm.args = spawned.args_range;
+        mm.env = spawned.env_range;
+        mm.auxv = spawned.auxv.clone();
+        mm.native_record_map(
+            crate::native::STACK_TOP - crate::native::STACK_SIZE,
+            crate::native::STACK_SIZE,
+            0,
+            Some(b"[stack]".to_vec()),
+            0,
+            None,
+        );
+        let image = crate::loader::Image {
+            entry: spawned.entry,
+            sp: spawned.sp,
+            main: spawned.main_range,
+            interp: spawned.interp.clone(),
+            doomed: false,
+        };
+        (mm, image)
+    }
+
+    /// Creates a forked native-execution `Mm` inheriting VMA metadata, pinned mappings, and
+    /// layout metadata from `self`.
+    pub(crate) fn fork_native(&self, child_host_pid: i32) -> Mm {
+        let mut child = Mm::new();
+        child.set_native(child_host_pid);
+        child.native_maps = self.native_maps.clone();
+        child.brk_start = self.brk_start;
+        child.brk = self.brk;
+        child.code = self.code;
+        child.data = self.data;
+        child.args = self.args;
+        child.env = self.env;
+        child.auxv = self.auxv.clone();
+        child.exe = self.exe;
+        child.exe_open = self.exe_open.clone();
+        child
     }
 
     /// Shares read-only file mappings with other address spaces ([`FileMaps`]).
