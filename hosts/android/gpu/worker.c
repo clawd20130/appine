@@ -90,17 +90,20 @@ static int probe_hardware(struct gpu_reply *reply) {
 static bool submit_commands(struct vkr_context *ctx, struct render_socket *socket, size_t size) {
     if (!size)
         return true;
-    uint8_t *cmd = malloc(size);
+    uint8_t stack_buf[4096];
+    uint8_t *cmd = size <= sizeof(stack_buf) ? stack_buf : malloc(size);
     if (!cmd)
         return false;
     for (size_t offset = 0; offset < size; offset += GPU_CHUNK) {
         if (!render_socket_receive_data(socket, cmd + offset, gpu_chunk_size(size - offset))) {
-            free(cmd);
+            if (cmd != stack_buf)
+                free(cmd);
             return false;
         }
     }
     bool ok = vkr_context_submit_cmd(ctx, cmd, size);
-    free(cmd);
+    if (cmd != stack_buf)
+        free(cmd);
     return ok;
 }
 
@@ -152,12 +155,28 @@ static int import_resource(struct vkr_context *ctx, uint32_t id, uint64_t size, 
 
 static bool run(struct worker *w, struct render_socket *socket) {
     bool initialized = false;
-    struct gpu_request req;
+    struct {
+        struct gpu_request req;
+        uint8_t inline_cmd[GPU_INLINE_CMD];
+    } packet;
+    _Static_assert(sizeof(packet) == sizeof(struct gpu_request) + GPU_INLINE_CMD,
+                   "unexpected padding before inline_cmd");
     size_t read;
     int in[2], received;
-    while (render_socket_receive_request_with_fds(socket, &req, sizeof(req), &read, in, 2, &received)) {
+    while (render_socket_receive_request_with_fds(socket, &packet, sizeof(packet), &read, in, 2,
+                                                  &received)) {
+        if (read < sizeof(packet.req)) {
+            for (int i = 0; i < received; i++)
+                close(in[i]);
+            return false;
+        }
+        const struct gpu_request req = packet.req;
+        const bool coalesced_submit = req.op == GPU_SUBMIT && req.size > 0 &&
+                                      req.size <= GPU_INLINE_CMD &&
+                                      read == sizeof(packet.req) + req.size;
         // Only GPU_IMPORT carries an fd, and it always carries exactly one.
-        if (read != sizeof(req) || (!initialized && req.op != GPU_OPEN) ||
+        if ((!coalesced_submit && read != sizeof(packet.req)) ||
+            (!initialized && req.op != GPU_OPEN) ||
             received != (req.op == GPU_IMPORT ? 1 : 0)) {
             for (int i = 0; i < received; i++)
                 close(in[i]);
@@ -216,8 +235,12 @@ static bool run(struct worker *w, struct render_socket *socket) {
         case GPU_SUBMIT:
             if (req.ring >= GPU_RING_COUNT || req.size > GPU_MAX_COMMAND_SIZE)
                 return false;
-            if (!submit_commands(w->ctx, socket, req.size))
+            if (coalesced_submit) {
+                if (!vkr_context_submit_cmd(w->ctx, packet.inline_cmd, req.size))
+                    return false;
+            } else if (!submit_commands(w->ctx, socket, req.size)) {
                 return false;
+            }
             if (req.fence) {
                 fd = submit_fence(w, req.ring);
                 if (fd < 0)

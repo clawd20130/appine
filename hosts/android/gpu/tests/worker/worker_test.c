@@ -25,6 +25,7 @@ int appine_gpu_reverse_allocator(int fd, const struct gpu_route *route);
 int appine_gpu_create(int fd, uint32_t id, uint64_t blob, uint64_t size, uint32_t flags, int *type,
                       uint8_t uuid[16], uint32_t *index, uint64_t *allocation, int *handle);
 int appine_gpu_import(int fd, uint32_t id, uint64_t size, int ahb);
+int appine_gpu_submit(int fd, uint32_t ring, const uint8_t *cmd, size_t len, int *fence);
 void appine_gpu_release(int fd, uint32_t resource);
 
 static int failures;
@@ -92,6 +93,10 @@ static struct {
     uint32_t id;
     AHardwareBuffer *buffer;
     uint64_t size;
+    int submits;
+    size_t last_cmd_size;
+    uint8_t last_cmd_first;
+    uint8_t last_cmd_last;
 } calls;
 enum { REFUSED_ID = 13, MAX_RESOURCES = 8 };
 static struct {
@@ -129,8 +134,13 @@ bool vkr_context_submit_fence(struct vkr_context *ctx, uint32_t flags, uint32_t 
 }
 bool vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size) {
     (void)ctx;
-    (void)buffer;
-    (void)size;
+    calls.submits++;
+    calls.last_cmd_size = size;
+    if (buffer && size > 0) {
+        const uint8_t *b = (const uint8_t *)buffer;
+        calls.last_cmd_first = b[0];
+        calls.last_cmd_last = b[size - 1];
+    }
     return true;
 }
 bool vkr_context_create_resource(struct vkr_context *ctx, uint32_t res_id, uint64_t blob_id, uint64_t blob_size,
@@ -420,11 +430,53 @@ static void fds_only_with_import(void) {
     printf("protocol: an fd on another request, or GPU_IMPORT without one, ends the connection\n");
 }
 
+static void submits_handle_inline_and_chunked_commands(void) {
+    struct connection c = open_worker(1);
+    uint8_t small_cmd[32];
+    for (size_t i = 0; i < sizeof(small_cmd); i++)
+        small_cmd[i] = (uint8_t)(0x10 + i);
+    int fence = -1;
+    const int before = calls.submits;
+    EXPECT(appine_gpu_submit(c.fd, 0, small_cmd, sizeof(small_cmd), &fence) == 0);
+    EXPECT(calls.submits == before + 1 && calls.last_cmd_size == sizeof(small_cmd) &&
+           calls.last_cmd_first == small_cmd[0] && calls.last_cmd_last == small_cmd[31]);
+    EXPECT(fence >= 0);
+    if (fence >= 0)
+        close(fence);
+
+    uint8_t boundary_cmd[GPU_INLINE_CMD];
+    for (size_t i = 0; i < sizeof(boundary_cmd); i++)
+        boundary_cmd[i] = (uint8_t)(0x40 + (i & 0x3f));
+    EXPECT(appine_gpu_submit(c.fd, 0, boundary_cmd, sizeof(boundary_cmd), NULL) == 0);
+    EXPECT(calls.submits == before + 2 && calls.last_cmd_size == sizeof(boundary_cmd) &&
+           calls.last_cmd_first == boundary_cmd[0] &&
+           calls.last_cmd_last == boundary_cmd[sizeof(boundary_cmd) - 1]);
+
+    uint8_t large_cmd[2048];
+    for (size_t i = 0; i < sizeof(large_cmd); i++)
+        large_cmd[i] = (uint8_t)(0xA0 + (i & 0x3f));
+    EXPECT(appine_gpu_submit(c.fd, 1, large_cmd, sizeof(large_cmd), NULL) == 0);
+    EXPECT(calls.submits == before + 3 && calls.last_cmd_size == sizeof(large_cmd) &&
+           calls.last_cmd_first == large_cmd[0] && calls.last_cmd_last == large_cmd[2047]);
+    disconnect(&c);
+
+    c = open_worker(1);
+    struct {
+        struct gpu_request req;
+        uint8_t extra[16];
+    } bad = {.req = {.op = GPU_SUBMIT, .ring = 0, .size = 8}};
+    EXPECT(send(c.fd, &bad, sizeof(bad), MSG_NOSIGNAL) == (ssize_t)sizeof(bad));
+    EXPECT(hung_up(c.fd));
+    disconnect(&c);
+    printf("submit: inline (32B, 512B), chunked (2048B), and malformed lengths handled\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     flags_reach_the_decoder_only_when_on();
     import_adds_a_resource_holding_the_ahb();
     fds_only_with_import();
+    submits_handle_inline_and_chunked_commands();
     printf("== live AHBs at exit: %d\n", live_ahbs);
     if (live_ahbs)
         failures++;

@@ -5,8 +5,10 @@
 #include "reverse.h"
 
 // Each connection serves one Venus context. Fixed-size requests precede chunked
-// command data. Only GPU_IMPORT carries an fd: a socket holding a reference to
-// the AHB of another context's guest dma-buf (appine_export_ahb).
+// command data, except small GPU_SUBMIT payloads (up to GPU_INLINE_CMD bytes),
+// which are coalesced into the request datagram. Only GPU_IMPORT carries an fd:
+// a socket holding a reference to the AHB of another context's guest dma-buf
+// (appine_export_ahb).
 enum gpu_op { GPU_OPEN, GPU_CREATE, GPU_RELEASE, GPU_SUBMIT, GPU_REVERSE_ALLOCATOR, GPU_IMPORT };
 struct gpu_request {
     enum gpu_op op;
@@ -33,6 +35,7 @@ struct gpu_reply {
     struct gpu_route route;
 };
 #define GPU_CHUNK 16384
+#define GPU_INLINE_CMD 512
 
 static inline size_t gpu_chunk_size(size_t remaining) {
     return remaining < GPU_CHUNK ? remaining : GPU_CHUNK;

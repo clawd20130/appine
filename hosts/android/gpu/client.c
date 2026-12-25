@@ -15,8 +15,13 @@ static int request(int fd, const struct gpu_request *req, int attached, const ui
         struct cmsghdr alignment;
         char data[CMSG_SPACE(sizeof(int))];
     } out = {0};
-    struct iovec head = {.iov_base = (void *)req, .iov_len = sizeof(*req)};
-    struct msghdr sent = {.msg_iov = &head, .msg_iovlen = 1};
+    const bool inline_cmd =
+        req->op == GPU_SUBMIT && cmd && req->size > 0 && req->size <= GPU_INLINE_CMD && attached < 0;
+    struct iovec head[2] = {
+        {.iov_base = (void *)req, .iov_len = sizeof(*req)},
+        {.iov_base = (void *)cmd, .iov_len = inline_cmd ? req->size : 0},
+    };
+    struct msghdr sent = {.msg_iov = head, .msg_iovlen = inline_cmd ? 2 : 1};
     if (attached >= 0) {
         sent.msg_control = out.data;
         sent.msg_controllen = sizeof(out.data);
@@ -26,12 +31,15 @@ static int request(int fd, const struct gpu_request *req, int attached, const ui
         c->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(c), &attached, sizeof(int));
     }
-    if (TEMP_FAILURE_RETRY(sendmsg(fd, &sent, MSG_NOSIGNAL)) != sizeof(*req))
+    const ssize_t expected_sent = (ssize_t)(sizeof(*req) + (inline_cmd ? req->size : 0));
+    if (TEMP_FAILURE_RETRY(sendmsg(fd, &sent, MSG_NOSIGNAL)) != expected_sent)
         goto broken;
-    for (size_t i = 0; cmd && i < req->size; i += GPU_CHUNK) {
-        size_t n = gpu_chunk_size(req->size - i);
-        if (TEMP_FAILURE_RETRY(send(fd, cmd + i, n, MSG_NOSIGNAL)) != (ssize_t)n)
-            goto broken;
+    if (!inline_cmd) {
+        for (size_t i = 0; cmd && i < req->size; i += GPU_CHUNK) {
+            size_t n = gpu_chunk_size(req->size - i);
+            if (TEMP_FAILURE_RETRY(send(fd, cmd + i, n, MSG_NOSIGNAL)) != (ssize_t)n)
+                goto broken;
+        }
     }
     memset(reply, 0, sizeof(*reply));
     struct iovec vec = {.iov_base = reply, .iov_len = sizeof(*reply)};
