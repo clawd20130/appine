@@ -696,8 +696,20 @@ static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
     bool has_edge = js >= 0 && block_bit_test(x->join_seen, (unsigned)js);
     bool br_aligned = has_edge && block_bit_test(x->join_sp_aligned, (unsigned)js);
     x->sp_aligned = prev_dead ? br_aligned : (x->sp_aligned && br_aligned);
-    bool br_arena = has_edge && block_bit_test(x->join_sp_arena_ok, (unsigned)js);
-    x->sp_arena_ok = prev_dead ? br_arena : (x->sp_arena_ok && br_arena);
+    uint32_t br_arena_ok = has_edge ? x->join_arena_ok[js] : 0;
+    x->arena_ok_mask = prev_dead ? br_arena_ok : (x->arena_ok_mask & br_arena_ok);
+    int8_t br_t2_reg = has_edge ? x->join_t2_reg[js] : ARENA_T2_NONE;
+    int32_t br_t2_off = br_t2_reg != ARENA_T2_NONE ? x->join_t2_off[js] : 0;
+    uint64_t br_t2_const = br_t2_reg == ARENA_T2_CONST ? x->join_t2_const[js] : 0;
+    if (prev_dead) {
+        x->t2_base_reg = br_t2_reg;
+        x->t2_base_off = br_t2_off;
+        x->t2_const_gva = br_t2_const;
+    } else if (x->t2_base_reg != ARENA_T2_NONE &&
+               !dbt_arena_t2_equal(x->t2_base_reg, x->t2_base_off, x->t2_const_gva, br_t2_reg,
+                                   br_t2_off, br_t2_const)) {
+        dbt_arena_t2_kill(x);
+    }
     uint8_t live_groups = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
     for (unsigned k = 0; k < 3; k++) {
         int8_t edge_grp = has_edge ? x->join_grp_reg[js][k] : -1;
@@ -874,7 +886,7 @@ retry_prepare:
     x->shared = !p->tag;
     x->fp_entry = false;
     x->sp_aligned = false;
-    x->sp_arena_ok = false;
+    dbt_arena_reset(x);
     x->nfaults = 0;
     x->nfast_fixups = 0;
     x->konst = 0;
@@ -1042,6 +1054,7 @@ retry_prepare:
                 emit_mov_const(x, 30, x->inline_ret_pc);
                 x->konst &= ~(UINT32_C(1) << 30);
                 x->affine_valid &= ~(UINT32_C(1) << 30);
+                dbt_arena_kill_reg(x, 30);
                 dbt_grp_reset(x);
                 prev_dead = false;
                 continue;
@@ -4311,6 +4324,13 @@ size_t appine_dbt_cold_stub_count_for_test(const struct appine_dbt *d)
     return (a + b) / COLD_STUB_WORDS;
 }
 
+size_t appine_dbt_code_words_for_test(const struct appine_dbt *d)
+{
+    if (!d)
+        return 0;
+    return dbt_cache_used_words(d);
+}
+
 #else /* !DBT_SUPPORTED */
 
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
@@ -4535,6 +4555,12 @@ size_t appine_dbt_veneer_count_for_test(const struct appine_dbt *d)
 }
 
 size_t appine_dbt_cold_stub_count_for_test(const struct appine_dbt *d)
+{
+    (void)d;
+    return 0;
+}
+
+size_t appine_dbt_code_words_for_test(const struct appine_dbt *d)
 {
     (void)d;
     return 0;

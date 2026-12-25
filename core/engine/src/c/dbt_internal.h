@@ -1451,6 +1451,26 @@ _Static_assert(LEAF_INLINE_MAX_CALLER + LEAF_INLINE_MAX_CALLEE <= MAX_BLOCK_INSN
 #define LEAF_REJECT_BITS 10u
 #define LEAF_REJECT_SLOTS (1u << LEAF_REJECT_BITS)
 
+/* Direct Arena intra-block base-register caching:
+ * - arena_ok_mask: bit r (0..30 = X0..X30, 31 = SP) set iff guest reg r is proven in
+ *   [0, APPINE_DIRECT_ARENA_SIZE) at this point in the block.
+ * - t2_base_reg:
+ *     ARENA_T2_NONE  (-1): T2 does not hold a cached Direct Arena host base
+ *     0..30              : T2 == H_BASE + V_orig for Xr (0 <= V_orig < 32 GiB), and
+ *                          current Xr == (V_orig + t2_base_off) mod 2^64, |t2_base_off| <= 16 KiB
+ *     ARENA_T2_SP    (31): same for guest SP
+ *     ARENA_T2_CONST (32): T2 == H_BASE + t2_const_gva (compile-time M_LITERAL < 32 GiB)
+ */
+#define ARENA_T2_NONE (-1)
+#define ARENA_T2_SP 31
+#define ARENA_T2_CONST 32
+#define ARENA_T2_DRIFT_MAX 16384
+#define ARENA_INLINE_IMM_MAX 32768
+_Static_assert(ARENA_INLINE_IMM_MAX + 64 < APPINE_DIRECT_ARENA_GUARD,
+               "Direct Arena inline offset + max access size must stay inside guard bands");
+_Static_assert(ARENA_T2_DRIFT_MAX < ARENA_INLINE_IMM_MAX,
+               "Direct Arena T2 drift cap must stay inside inline offset limit");
+
 struct xlate {
     struct appine_dbt *d;
     uint32_t *buf;
@@ -1493,8 +1513,11 @@ struct xlate {
     /* SP's alignment was already checked in this block, and SP has since changed only by
      * multiples of 16 */
     bool sp_aligned;
-    /* SP was already range-checked (< 32 GiB) for Direct Arena and has not been modified since. */
-    bool sp_arena_ok;
+    /* Direct Arena intra-block base-register cache (see ARENA_T2_* above). */
+    uint32_t arena_ok_mask;
+    int8_t t2_base_reg;
+    int32_t t2_base_off;
+    uint64_t t2_const_gva;
     /* Direct Arena faulting-instruction records for this block (copied to prep -> d->arena_faults). */
     struct xlate_fault faults[MAX_BLOCK_FAULTS];
     unsigned nfaults;
@@ -1537,7 +1560,10 @@ struct xlate {
     uint16_t fwd_pending;
     uint64_t join_seen[FWD_JOIN_WORDS];
     uint64_t join_sp_aligned[FWD_JOIN_WORDS];
-    uint64_t join_sp_arena_ok[FWD_JOIN_WORDS];
+    uint32_t join_arena_ok[MAX_FWD_JOINS];
+    int8_t join_t2_reg[MAX_FWD_JOINS];
+    int32_t join_t2_off[MAX_FWD_JOINS];
+    uint64_t join_t2_const[MAX_FWD_JOINS];
     int8_t join_grp_reg[MAX_FWD_JOINS][3];
     uint32_t join_konst[MAX_FWD_JOINS];
     uint64_t join_kval[MAX_FWD_JOINS][31];
@@ -1626,7 +1652,6 @@ static inline void dbt_fwd_reset(struct xlate *x)
     x->fwd_pending = 0;
     memset(x->join_seen, 0, sizeof(x->join_seen));
     memset(x->join_sp_aligned, 0, sizeof(x->join_sp_aligned));
-    memset(x->join_sp_arena_ok, 0, sizeof(x->join_sp_arena_ok));
 }
 
 /* Record a faulting native memory instruction at `x->n` for Direct Arena SIGSEGV recovery. */
@@ -2193,6 +2218,83 @@ static inline void emit_to_routine(struct xlate *x, unsigned to)
     emit(x, enc_b((intptr_t)routine(x->d, to) - (intptr_t)here(x)));
 }
 
+/* Direct Arena intra-block base-register cache helpers. Every T2 clobber routes through
+ * dbt_grp_reset / dbt_grp_kill_reg / dbt_tmp_kill, which all call dbt_arena_t2_kill. */
+static inline void dbt_arena_t2_kill(struct xlate *x)
+{
+    x->t2_base_reg = ARENA_T2_NONE;
+    x->t2_base_off = 0;
+    x->t2_const_gva = 0;
+}
+
+static inline void dbt_arena_t2_set_reg(struct xlate *x, unsigned r)
+{
+    x->t2_base_reg = (int8_t)r;
+    x->t2_base_off = 0;
+    x->t2_const_gva = 0;
+}
+
+static inline void dbt_arena_t2_set_const(struct xlate *x, uint64_t gva)
+{
+    x->t2_base_reg = ARENA_T2_CONST;
+    x->t2_base_off = 0;
+    x->t2_const_gva = gva;
+}
+
+static inline bool dbt_arena_t2_equal(int8_t reg_a, int32_t off_a, uint64_t const_a, int8_t reg_b,
+                                      int32_t off_b, uint64_t const_b)
+{
+    if (reg_a != reg_b)
+        return false;
+    if (reg_a == ARENA_T2_NONE)
+        return true;
+    return reg_a == ARENA_T2_CONST ? const_a == const_b : off_a == off_b;
+}
+
+static inline void dbt_arena_reset(struct xlate *x)
+{
+    x->arena_ok_mask = 0;
+    dbt_arena_t2_kill(x);
+}
+
+static inline void dbt_arena_kill_reg(struct xlate *x, unsigned r)
+{
+    if (r < 32) {
+        x->arena_ok_mask &= ~(UINT32_C(1) << r);
+        if (x->t2_base_reg == (int8_t)r)
+            dbt_arena_t2_kill(x);
+    }
+}
+
+/* Update cache after `reg = reg + delta` (64-bit add/sub imm or pre/post writeback). Clears
+ * arena_ok_mask[r] (since reg could wrap below 0 or cross 32 GiB), while preserving T2 via
+ * t2_base_off as long as cumulative drift stays inside ±ARENA_T2_DRIFT_MAX. */
+static inline void dbt_arena_add_inplace(struct xlate *x, unsigned r, int64_t delta)
+{
+    if (r >= 32 || delta == 0)
+        return;
+    x->arena_ok_mask &= ~(UINT32_C(1) << r);
+    if (x->t2_base_reg == (int8_t)r) {
+        int64_t next_off = (int64_t)x->t2_base_off + delta;
+        if (next_off >= -ARENA_T2_DRIFT_MAX && next_off <= ARENA_T2_DRIFT_MAX)
+            x->t2_base_off = (int32_t)next_off;
+        else
+            dbt_arena_t2_kill(x);
+    }
+}
+
+static inline void dbt_arena_copy_reg(struct xlate *x, unsigned rd, unsigned rn)
+{
+    if (rd >= 32 || rd == rn)
+        return;
+    if (x->t2_base_reg == (int8_t)rd)
+        dbt_arena_t2_kill(x);
+    if (rn < 32 && ((x->arena_ok_mask >> rn) & 1u))
+        x->arena_ok_mask |= UINT32_C(1) << rd;
+    else
+        x->arena_ok_mask &= ~(UINT32_C(1) << rd);
+}
+
 /* Multi-register group-base cache across {T2, T1, T0} (indices 0, 1, 2). Entries for T0 and T1
  * are mutually exclusive with tmp_guest[0..1]. */
 static inline unsigned dbt_grp_host_reg(const struct xlate *x, unsigned idx)
@@ -2209,16 +2311,19 @@ static inline void dbt_grp_reset(struct xlate *x)
     x->grp_used[1] = 0;
     x->grp_used[2] = 0;
     x->grp_tick = 0;
+    dbt_arena_t2_kill(x);
 }
 
 static inline void dbt_grp_kill_reg(struct xlate *x, unsigned host_reg)
 {
-    if (host_reg == T2)
+    if (host_reg == T2) {
         x->grp_reg[0] = -1;
-    else if (host_reg == T1)
+        dbt_arena_t2_kill(x);
+    } else if (host_reg == T1) {
         x->grp_reg[1] = -1;
-    else if (host_reg == T0)
+    } else if (host_reg == T0) {
         x->grp_reg[2] = -1;
+    }
 }
 
 static inline void dbt_grp_kill_slot(struct xlate *x, int slot)
@@ -2269,6 +2374,7 @@ static inline void dbt_tmp_kill(struct xlate *x, unsigned host_reg)
         x->grp_reg[1] = -1;
     } else if (host_reg == T2) {
         x->grp_reg[0] = -1;
+        dbt_arena_t2_kill(x);
     }
 }
 

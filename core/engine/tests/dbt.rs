@@ -14996,5 +14996,837 @@ fn direct_arena_fast_loop_and_fault_recovery() {
     }
 }
 
+/// Direct-arena intra-block base-register caching (`arena_ok_mask` + `T2` host-base cache with
+/// bounded `±16 KiB` drift), compile-time `M_LITERAL` folding, fast `SP_HOST` prologues/epilogues,
+/// exhaustive invalidation (pointer chasing, `ldp`, `add`, `fmov`, forward-branch joins, stolen
+/// base regs), upper/lower guard-band edge cases, and JIT code-size reduction verification.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_base_cache_literal_and_sp() {
+    if !Dbt::is_supported()
+        || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as libc::c_long
+    {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    unsafe extern "C" {
+        fn appine_dbt_code_words_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+    let code_words = |space: &DbtSpace| -> usize {
+        unsafe { appine_dbt_code_words_for_test(space.as_raw_ptr()) }
+    };
+
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
+
+    let write_u64s = |base: *mut u8, byte_off: usize, vals: &[u64]| unsafe {
+        let p = base.add(byte_off).cast::<u64>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
+    let write_u32s = |base: *mut u8, byte_off: usize, vals: &[u32]| unsafe {
+        let p = base.add(byte_off).cast::<u32>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
+
+    const DATA_GVA: u64 = 0x10_0000;
+    const DATA_PAGES: usize = 4;
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
+    let data = SharedMemfd::new(c"direct-arena-cache-test", DATA_PAGES);
+    let host_data = data.page_ptr(0);
+    // 3-page memfd for edge-case mappings (page 0x1000, top page 32 GiB - 4 KiB, literals).
+    let edge = SharedMemfd::new(c"direct-arena-edge-test", 3);
+    // 2 pages mapped ONLY in g.mmu at 32 GiB (0x8_0000_0000) and 64 GiB (0x10_0000_0000)
+    // to verify guard-band / >32 GiB Tier 0 fallback reads exact out-of-arena memory!
+    let high = SharedMemfd::new(c"direct-arena-high-test", 2);
+
+    const LOW_PAGE_GVA: u64 = PAGE_SIZE; // 0x1000
+    const TOP_PAGE_GVA: u64 = (DirectArenaReservation::SIZE as u64) - PAGE_SIZE; // 32 GiB - 4 KiB
+    const LIT_CODE_GVA: u64 = 0x20_0000;
+    const HIGH_OVER_32G: u64 = DirectArenaReservation::SIZE as u64; // 0x8_0000_0000
+    const HIGH_LIT_GVA: u64 = 0x10_0000_0000; // 64 GiB
+
+    data.mirror_pages(
+        &arena,
+        DATA_GVA,
+        0,
+        DATA_PAGES,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        LOW_PAGE_GVA,
+        0,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        TOP_PAGE_GVA,
+        1,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        LIT_CODE_GVA,
+        2,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space =
+            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    DATA_GVA,
+                    data.page_non_null(0),
+                    data_len as u64,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    LOW_PAGE_GVA,
+                    edge.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    TOP_PAGE_GVA,
+                    edge.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    LIT_CODE_GVA,
+                    edge.page_non_null(2),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE | prot::EXEC,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_OVER_32G,
+                    high.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_LIT_GVA,
+                    high.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE | prot::EXEC,
+                )
+                .unwrap();
+        }
+
+        // 1. Repeated loads off the same base (8x LDR -> T2 hit: 4 + 7 = 11 insns vs uncached 32)
+        //    + demand fault on 3rd cached load crossing into PROT_NONE page 1!
+        unsafe {
+            let p = host_data.cast::<u64>();
+            for i in 0..8usize {
+                p.add(i)
+                    .write_volatile(0x1000_0000_0000_0000u64 + i as u64 * 0x1111);
+            }
+        }
+        write_u64s(data.page_ptr(1), 0, &[0xfeed_face_dead_beef]);
+        let struct_prog = CODE;
+        g.code(
+            struct_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]
+                0xf940_0803, // ldr x3, [x0, #16]
+                0xf940_0c04, // ldr x4, [x0, #24]
+                0xf940_1005, // ldr x5, [x0, #32]
+                0xf940_1406, // ldr x6, [x0, #40]
+                0xf940_1807, // ldr x7, [x0, #48]
+                0xf940_1c08, // ldr x8, [x0, #56]
+                SVC,
+            ],
+        );
+        let w_before = code_words(&space);
+        g.cpu.state_mut().pc = struct_prog;
+        g.cpu.state_mut().x[0] = DATA_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_struct = code_words(&space) - w_before;
+        for i in 0..8usize {
+            assert_eq!(
+                g.cpu.state().x[1 + i],
+                0x1000_0000_0000_0000u64 + i as u64 * 0x1111,
+                "{regs:?} struct load #{i}"
+            );
+        }
+        // Uncached Direct Arena emitted 2(kick) + 8*4(loads) + 4(svc) + 1*4(R_INTERP) = ~42 words;
+        // Base-register caching emits 2(kick) + 4 + 7*1 + 4(svc) + 4(R_INTERP) = ~21 words.
+        assert!(
+            w_struct <= 26,
+            "{regs:?} 8-load struct chain expected <= 26 host words (uncached ~42), got {w_struct}"
+        );
+
+        // Demand fault on 3rd cached load off same base x0 (page 1 PROT_NONE -> recover -> map -> resume).
+        arena.reset_prot_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
+        let fault3_prog = CODE + 0x80;
+        g.code(
+            fault3_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]   (T2 hit)
+                0xf948_0003, // ldr x3, [x0, #4096] (T2 hit -> SIGSEGV on PROT_NONE page 1!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = fault3_prog;
+        g.cpu.state_mut().x[0] = DATA_GVA;
+        g.cpu.state_mut().x[1] = 0;
+        g.cpu.state_mut().x[2] = 0;
+        g.cpu.state_mut().x[3] = 0;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + PAGE_SIZE,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} 3rd cached load demand fault"
+        );
+        assert_eq!(g.cpu.state().pc, fault3_prog + 8);
+        assert_eq!(g.cpu.state().x[1], 0x1000_0000_0000_0000);
+        assert_eq!(g.cpu.state().x[2], 0x1000_0000_0000_1111);
+        data.mirror_pages(
+            &arena,
+            DATA_GVA + PAGE_SIZE,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[3], 0xfeed_face_dead_beef);
+
+        // 2. Exhaustive invalidation:
+        //    (a) pointer-chase `ldr x0, [x0, #0]` overwriting base x0,
+        //    (b) `ldp x1, x0, [x0, #0]` overwriting base x0 in rt2,
+        //    (c) `add x0, x0, x5` modifying base,
+        //    (d) `fmov x0, d0` (SIMD->GPR!) overwriting base,
+        //    (e) post-index writeback chain `ldr x1/x2/x3, [x0], #8`,
+        //    (f) forward-branch diamond modifying x0 on only one branch!
+        unsafe {
+            let p = host_data.cast::<u64>();
+            p.write_volatile(DATA_GVA + 0x100); // [DATA+0] -> DATA+0x100
+            p.add(0x100 / 8).write_volatile(0xaa11_bb22_cc33_dd44);
+            p.add(0x108 / 8).write_volatile(DATA_GVA + 0x200); // rt2 -> DATA+0x200
+            p.add(0x200 / 8).write_volatile(0x5566_7788_99aa_bbcc);
+            p.add(0x300 / 8).write_volatile(0x1234_5678_9abc_def0);
+            p.add(0x400 / 8).write_volatile(0x0fed_cba9_8765_4321);
+            p.add(0x408 / 8).write_volatile(0x2222_3333_4444_5555);
+            p.add(0x410 / 8).write_volatile(0x6666_7777_8888_9999);
+            p.add(0x500 / 8).write_volatile(0xdead_beef_cafe_1111);
+            p.add(0x600 / 8).write_volatile(0xdead_beef_cafe_2222);
+        }
+        let inv_prog = CODE + 0x100;
+        g.code(
+            inv_prog,
+            &[
+                0xf940_0000, // ldr x0, [x0, #0]       (x0 = DATA+0x100, invalidates x0!)
+                0xa940_0001, // ldp x1, x0, [x0, #0]   (x1 = 0xaa11.., x0 = DATA+0x200 via rt2!)
+                0xf940_0002, // ldr x2, [x0, #0]       (reads DATA+0x200!)
+                0x8b05_0000, // add x0, x0, x5         (x5 = 0x100 -> x0 = DATA+0x300!)
+                0xf940_0003, // ldr x3, [x0, #0]       (reads DATA+0x300!)
+                0x9e66_0000, // fmov x0, d0            (x0 = DATA+0x400 via SIMD->GPR!)
+                0xf840_8406, // ldr x6, [x0], #8       (post-index chain off DATA+0x400)
+                0xf840_8407, // ldr x7, [x0], #8
+                0xf840_8408, // ldr x8, [x0], #8
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = inv_prog;
+            s.x[0] = DATA_GVA;
+            s.x[5] = 0x100;
+            s.v[0] = [DATA_GVA + 0x400, 0];
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[1], 0xaa11_bb22_cc33_dd44);
+        assert_eq!(g.cpu.state().x[2], 0x5566_7788_99aa_bbcc);
+        assert_eq!(g.cpu.state().x[3], 0x1234_5678_9abc_def0);
+        assert_eq!(g.cpu.state().x[6], 0x0fed_cba9_8765_4321);
+        assert_eq!(g.cpu.state().x[7], 0x2222_3333_4444_5555);
+        assert_eq!(g.cpu.state().x[8], 0x6666_7777_8888_9999);
+        assert_eq!(g.cpu.state().x[0], DATA_GVA + 0x418);
+
+        // Forward-branch diamond: x0 cached before branch, modified ONLY on fallthrough path!
+        let diamond_prog = CODE + 0x180;
+        g.code(
+            diamond_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]       (caches T2 = x0 | H_BASE)
+                0xb400_0045, // cbz x5, +8 (join)
+                0x9104_0000, // add x0, x0, #0x100     (only when x5 != 0)
+                0xf940_0002, // join: ldr x2, [x0, #0]
+                SVC,
+            ],
+        );
+        for (cond, want_x2) in [(0u64, 0xdead_beef_cafe_1111), (1u64, 0xdead_beef_cafe_2222)] {
+            g.cpu.state_mut().pc = diamond_prog;
+            g.cpu.state_mut().x[0] = DATA_GVA + 0x500;
+            g.cpu.state_mut().x[5] = cond;
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(
+                g.cpu.state().x[2],
+                want_x2,
+                "{regs:?} diamond join cond={cond}"
+            );
+        }
+
+        // Forward-branch diamond with T2 unset on branch edge (must not assume T2 valid at join)
+        // and dead fallthrough (`b` before join) propagating branch-edge T2 state cleanly:
+        let join_edge_prog = CODE + 0x1c0;
+        g.code(
+            join_edge_prog,
+            &[
+                0xb400_0045, // [0] cbz x5, +8 -> [2] (T2 == ARENA_T2_NONE on branch edge)
+                0xf940_0001, // [1] ldr x1, [x0, #0] (caches T2 on fallthrough only)
+                0xf940_0002, // [2] join: ldr x2, [x0, #0] (must reload T2 when taken!)
+                0xb400_0065, // [3] cbz x5, +12 -> [6] (carries T2 off = 0)
+                0x9104_0000, // [4] add x0, x0, #0x100 (t2_base_off = +0x100)
+                0x1400_0002, // [5] b +8 -> [7] (dead fallthrough -> prev_dead = true at [6])
+                0xd503_201f, // [6] join_a: nop (prev_dead = true, adopts [3]'s T2 off = 0)
+                0xf940_0004, // [7] join_b: ldr x4, [x0, #0] (meets off=+0x100 vs off=0)
+                SVC,
+            ],
+        );
+        for (cond, want_x4) in [(0u64, 0xdead_beef_cafe_1111), (1u64, 0xdead_beef_cafe_2222)] {
+            g.cpu.state_mut().pc = join_edge_prog;
+            g.cpu.state_mut().x[0] = DATA_GVA + 0x500;
+            g.cpu.state_mut().x[5] = cond;
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(
+                g.cpu.state().x[2],
+                0xdead_beef_cafe_1111,
+                "{regs:?} join_edge x2 cond={cond}"
+            );
+            assert_eq!(
+                g.cpu.state().x[4],
+                want_x4,
+                "{regs:?} join_edge x4 cond={cond}"
+            );
+        }
+
+        // 3. Stolen base register caching + T1 stolen-reg cache preservation!
+        let (stolen_base, stolen_acc): (u32, u32) = match regs {
+            DbtRegs::Default => (26, 17),
+            DbtRegs::Go => (22, 23),
+        };
+        let enc_ldr_uimm = |rt: u32, rn: u32, off_bytes: u32| -> u32 {
+            0xf940_0000u32 | ((off_bytes / 8) << 10) | (rn << 5) | rt
+        };
+        let enc_add_reg =
+            |rd: u32, rn: u32, rm: u32| -> u32 { 0x8b00_0000u32 | (rm << 16) | (rn << 5) | rd };
+        let stolen_prog = CODE + 0x200;
+        g.code(
+            stolen_prog,
+            &[
+                enc_ldr_uimm(1, stolen_base, 0),
+                enc_add_reg(stolen_acc, stolen_acc, 1),
+                enc_ldr_uimm(2, stolen_base, 8),
+                enc_add_reg(stolen_acc, stolen_acc, 2),
+                enc_ldr_uimm(3, stolen_base, 16),
+                enc_add_reg(stolen_acc, stolen_acc, 3),
+                enc_ldr_uimm(4, stolen_base, 24),
+                enc_add_reg(stolen_acc, stolen_acc, 4),
+                SVC,
+            ],
+        );
+        write_u64s(host_data, 0, &[10, 20, 30, 40]);
+        let w_before = code_words(&space);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = stolen_prog;
+            s.x[stolen_base as usize] = DATA_GVA;
+            s.x[stolen_acc as usize] = 5;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_stolen = code_words(&space) - w_before;
+        assert_eq!(g.cpu.state().x[stolen_acc as usize], 105);
+        assert!(
+            w_stolen <= 34,
+            "{regs:?} stolen-base 4-load+acc block expected <= 34 host words, got {w_stolen}"
+        );
+
+        // 4. Upper guard-band boundary: base at 32 GiB - 4 KiB, 1st load at +0 succeeds (caching
+        //    T2 = H_BASE + 32 GiB - 4 KiB), 2nd cached load at +4096 crosses into 32 GiB!
+        //    Must trap via upper 64 KiB guard band -> guard.c -> Tier 0 and read high!
+        write_u64s(edge.page_ptr(1), 0, &[0x1111_aaaa_2222_bbbb]);
+        write_u64s(high.page_ptr(0), 0, &[0xdead_cafe_beef_0001]);
+        let upper_prog = CODE + 0x280;
+        g.code(
+            upper_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]     (at 32 GiB - 4 KiB; caches T2!)
+                0xf948_0002, // ldr x2, [x0, #4096]  (T2 hit -> H_BASE + 32 GiB -> guard band -> Tier 0!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = upper_prog;
+        g.cpu.state_mut().x[0] = TOP_PAGE_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[1], 0x1111_aaaa_2222_bbbb);
+        assert_eq!(
+            g.cpu.state().x[2],
+            0xdead_cafe_beef_0001,
+            "{regs:?} upper guard band must fall back cleanly to Tier 0"
+        );
+
+        // 5. Lower guard-band boundary: base at 0, 1st load at +4096 validates base=0 (< 32 GiB)
+        //    and caches T2 = H_BASE + 0; 2nd cached load at #-16 hits lower 64 KiB guard band!
+        //    Also test SP=0 -> ldr [sp, #4096]; sub sp, sp, #16; ldr [sp, #0] (negative drift wrap!).
+        write_u64s(edge.page_ptr(0), 0, &[0x3333_cccc_4444_dddd]);
+        let lower_prog = CODE + 0x300;
+        g.code(
+            lower_prog,
+            &[
+                0xf948_0001, // ldr x1, [x0, #4096]  (x0=0 -> caches T2 = H_BASE + 0)
+                0xf85f_0002, // ldur x2, [x0, #-16]  (T2 hit -> H_BASE - 16 -> lower guard -> Tier 0!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = lower_prog;
+        g.cpu.state_mut().x[0] = 0;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x00ff_ffff_ffff_fff0, // TBI0-untagged (0 - 16)
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} lower guard band must report TBI0-untagged wrapped fault addr, never HostFault"
+        );
+        assert_eq!(g.cpu.state().x[1], 0x3333_cccc_4444_dddd);
+        assert_eq!(g.cpu.state().pc, lower_prog + 4);
+
+        let lower_sp_prog = CODE + 0x340;
+        g.code(
+            lower_sp_prog,
+            &[
+                0xf948_03e1, // ldr x1, [sp, #4096]  (sp=0 -> caches T2 = H_BASE + 0)
+                0xd100_43ff, // sub sp, sp, #16      (sp wraps to 0xffff...fff0, t2_base_off = -16)
+                0xf940_03e2, // ldr x2, [sp, #0]     (T2 hit [T2, #-16] -> lower guard -> Tier 0!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = lower_sp_prog;
+        g.cpu.state_mut().sp = 0;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x00ff_ffff_ffff_fff0, // TBI0-untagged (0 - 16)
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} wrapped SP via t2_base_off must trap cleanly in lower guard band"
+        );
+        assert_eq!(g.cpu.state().x[1], 0x3333_cccc_4444_dddd);
+        assert_eq!(g.cpu.state().sp, 0xffff_ffff_ffff_fff0);
+        assert_eq!(g.cpu.state().pc, lower_sp_prog + 8);
+
+        // 6. Cumulative SP drift exceeding ±16 KiB safety bound forces re-validation!
+        //    Start sp = 4096 (0x1000): ldr [sp, #0] caches T2; 5x `sub sp, sp, #4096` = -20 KiB
+        //    (> 16 KiB cap -> kills T2 & clears arena_ok_mask[31], wrapping sp to 0xffff...c000);
+        //    subsequent `ldr x2, [sp, #0]` MUST re-check SP -> R_INTERP -> exact fault!
+        let drift_prog = CODE + 0x380;
+        g.code(
+            drift_prog,
+            &[
+                0xf940_03e1, // ldr x1, [sp, #0]
+                0xd140_07ff, // sub sp, sp, #4096 (-4 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-8 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-12 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-16 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-20 KiB > 16 KiB cap -> kills T2!)
+                0xf940_03e2, // ldr x2, [sp, #0]  (must re-validate -> R_INTERP -> fault!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = drift_prog;
+        g.cpu.state_mut().sp = LOW_PAGE_GVA;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x00ff_ffff_ffff_c000, // TBI0-untagged (4096 - 20480)
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} cumulative SP drift > 16 KiB must force re-validation"
+        );
+        assert_eq!(g.cpu.state().x[1], 0x3333_cccc_4444_dddd);
+        assert_eq!(g.cpu.state().sp, 0xffff_ffff_ffff_c000);
+        assert_eq!(g.cpu.state().pc, drift_prog + 24);
+
+        // Also verify valid bounded SP drift (`sub sp, #64; str [sp]; add sp, #64; ldur [sp, #-64]`):
+        let drift_ok_prog = CODE + 0x3c0;
+        g.code(
+            drift_ok_prog,
+            &[
+                0xf940_03e0, // ldr x0, [sp, #0]
+                0xd101_03ff, // sub sp, sp, #64    (t2_base_off = -64)
+                0xf900_03e1, // str x1, [sp, #0]   (T2 hit: [T2, #-64]!)
+                0x9101_03ff, // add sp, sp, #64    (t2_base_off = 0)
+                0xf85c_03e2, // ldur x2, [sp, #-64] (T2 hit: [T2, #-64]!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = drift_ok_prog;
+        g.cpu.state_mut().sp = DATA_GVA + 2 * PAGE_SIZE;
+        g.cpu.state_mut().x[1] = 0x7777_8888_9999_aaaa;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 0x7777_8888_9999_aaaa);
+        assert_eq!(g.cpu.state().sp, DATA_GVA + 2 * PAGE_SIZE);
+
+        // 7. Prologue/epilogue pre/post-index `stp/ldp [sp, #-64]!` / `[sp], #64` + code size +
+        //    demand fault mid-prologue (verifying SP writeback did NOT run on fault!).
+        let pro_prog = CODE + 0x400;
+        g.code(
+            pro_prog,
+            &[
+                0xa9bc_7bfd, // stp x29, x30, [sp, #-64]!
+                0x9100_03fd, // mov x29, sp
+                0xa901_53f3, // stp x19, x20, [sp, #16]
+                0xa902_5bf5, // stp x21, x22, [sp, #32]
+                0xf900_1bf7, // str x23, [sp, #48]
+                0xa941_53f3, // ldp x19, x20, [sp, #16]
+                0xa942_5bf5, // ldp x21, x22, [sp, #32]
+                0xa8c4_7bfd, // ldp x29, x30, [sp], #64
+                SVC,
+            ],
+        );
+        let w_before = code_words(&space);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = pro_prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.x[19] = 0x19;
+            s.x[20] = 0x20;
+            s.x[21] = 0x21;
+            s.x[22] = 0x22;
+            s.x[23] = 0x23;
+            s.x[29] = 0x29;
+            s.x[30] = 0x30;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_pro = code_words(&space) - w_before;
+        assert_eq!(g.cpu.state().sp, DATA_GVA + 3 * PAGE_SIZE);
+        assert_eq!(g.cpu.state().x[29], 0x29);
+        assert_eq!(g.cpu.state().x[30], 0x30);
+        assert_eq!(g.cpu.state().x[19], 0x19);
+        assert_eq!(g.cpu.state().x[22], 0x22);
+        // Uncached Direct Arena: 2(kick)+8(stp!)+1(mov)+4+2+2+2+2+3 + 3*4(stubs) = 38..40 words;
+        // Cached SP path: 2(kick)+8(stp!)+1(mov)+1+1+1+1+1+2 + 3*4(stubs) = 30 words in Default.
+        if matches!(regs, DbtRegs::Default) {
+            assert!(
+                w_pro <= 30,
+                "Default prologue+epilogue expected <= 30 host words (uncached ~39), got {w_pro}"
+            );
+        }
+
+        // Demand fault mid-prologue on 2nd chained `stp [sp, #-16]!` (T2 hit with eff_off = -16!):
+        arena.reset_prot_none(DATA_GVA, PAGE_SIZE as usize);
+        let pro_fault_prog = CODE + 0x480;
+        g.code(
+            pro_fault_prog,
+            &[
+                0xa9be_7bfd, // stp x29, x30, [sp, #-32]!  (writes DATA+4096, succeeds!)
+                0xa9bf_53f3, // stp x19, x20, [sp, #-16]!  (T2 hit -> writes DATA+4080 -> SIGSEGV!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = pro_fault_prog;
+            s.sp = DATA_GVA + PAGE_SIZE + 32;
+            s.x[19] = 0xaaaa_1111;
+            s.x[20] = 0xbbbb_2222;
+            s.x[29] = 0xcccc_3333;
+            s.x[30] = 0xdddd_4444;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + PAGE_SIZE - 16,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} mid-prologue chained stp! demand fault"
+        );
+        assert_eq!(g.cpu.state().pc, pro_fault_prog + 4);
+        assert_eq!(
+            g.cpu.state().sp,
+            DATA_GVA + PAGE_SIZE,
+            "{regs:?} SP writeback must NOT have executed on faulting stp!"
+        );
+        data.mirror_pages(&arena, DATA_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().sp, DATA_GVA + PAGE_SIZE - 16);
+        unsafe {
+            let p = host_data.add(PAGE_SIZE as usize - 16).cast::<u64>();
+            assert_eq!(p.read_volatile(), 0xaaaa_1111);
+            assert_eq!(p.add(1).read_volatile(), 0xbbbb_2222);
+        }
+
+        // 8. `M_LITERAL` folding:
+        //    (a) 4 adjacent literals < 32 GiB (folded at translate time + T2 const reuse: 1 insn each!)
+        //    (b) `M_LITERAL` >= 32 GiB (at HIGH_LIT_GVA = 64 GiB) falls back cleanly via Tier 0!
+        let enc_ldr_lit_x = |rt: u32, off_bytes: i32| -> u32 {
+            0x5800_0000u32 | ((((off_bytes >> 2) as u32) & 0x7ffff) << 5) | rt
+        };
+        let enc_ldr_lit_d = |rt: u32, off_bytes: i32| -> u32 {
+            0x5c00_0000u32 | ((((off_bytes >> 2) as u32) & 0x7ffff) << 5) | rt
+        };
+        write_u32s(
+            edge.page_ptr(2),
+            0,
+            &[
+                enc_ldr_lit_x(1, 0x40), // literal at +0x40
+                enc_ldr_lit_x(2, 0x44), // literal at +0x48 (T2 const hit!)
+                enc_ldr_lit_x(3, 0x48), // literal at +0x50 (T2 const hit!)
+                enc_ldr_lit_d(4, 0x4c), // literal at +0x58 (T2 const hit!)
+                SVC,
+            ],
+        );
+        write_u64s(
+            edge.page_ptr(2),
+            0x40,
+            &[
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_aaaa_bbbb_cccc,
+                0xdddd_eeee_ffff_0123,
+            ],
+        );
+        let w_before = code_words(&space);
+        g.cpu.state_mut().pc = LIT_CODE_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_lit = code_words(&space) - w_before;
+        assert_eq!(g.cpu.state().x[1], 0x1111_2222_3333_4444);
+        assert_eq!(g.cpu.state().x[2], 0x5555_6666_7777_8888);
+        assert_eq!(g.cpu.state().x[3], 0x9999_aaaa_bbbb_cccc);
+        assert_eq!(g.cpu.state().v[4][0], 0xdddd_eeee_ffff_0123);
+        // Uncached lowering emitted 4 * ~6 + stubs = ~40+ words; literal folding emits ~3 + 4*1 + entry/stubs <= 24 words.
+        assert!(
+            w_lit <= 24,
+            "{regs:?} 4x M_LITERAL block expected <= 24 host words (uncached ~40+), got {w_lit}"
+        );
+
+        // M_LITERAL >= 32 GiB at HIGH_LIT_GVA (64 GiB):
+        write_u32s(high.page_ptr(1), 0, &[enc_ldr_lit_x(1, 0x40), SVC]);
+        write_u64s(high.page_ptr(1), 0x40, &[0xbeef_cafe_1234_5678]);
+        g.cpu.state_mut().pc = HIGH_LIT_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(
+            g.cpu.state().x[1],
+            0xbeef_cafe_1234_5678,
+            "{regs:?} M_LITERAL >= 32 GiB must fall back cleanly to Tier 0"
+        );
+
+        // 9. Regression for stolen-base M_REG and out-of-range M_OFFSET (`base == T0` aliasing):
+        //    When rn is stolen (e.g. X28 in Default, X25 in Go), `base` is loaded into T0; M_REG
+        //    and out-of-range M_OFFSET overwrite T0 with `base + disp` and must NEVER treat T0 as
+        //    still equal to `base` (neither skipping bounds checks nor caching T2 as `rn`).
+        const FAR_OFF_GVA: u64 = DATA_GVA + 0x9000;
+        data.mirror_pages(
+            &arena,
+            FAR_OFF_GVA,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        unsafe {
+            g.mmu
+                .map(
+                    FAR_OFF_GVA,
+                    data.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+        let stolen_b: u32 = match regs {
+            DbtRegs::Default => 28,
+            DbtRegs::Go => 25,
+        };
+        let b_sh = stolen_b << 5;
+        // 9a: CPython ceval SWAP pattern: ldur [xB,#-8], M_REG ldr/str [xB,x0,lsl#3], stur [xB,#-8]
+        write_u64s(
+            host_data,
+            0,
+            &[
+                0xaaaa_0000_0000_0000,
+                0xbbbb_1111_1111_1111, // [xB, #-16]
+                0xcccc_2222_2222_2222, // [xB, #-8]
+                0xdddd_3333_3333_3333,
+            ],
+        );
+        let swap_prog = CODE + 0x500;
+        g.code(
+            swap_prog,
+            &[
+                0xf85f_8004 | b_sh, // ldur x4, [xB, #-8]
+                0xf860_7802 | b_sh, // ldr  x2, [xB, x0, lsl #3]  (M_REG: x0 = -2 -> xB - 16)
+                0xf820_7804 | b_sh, // str  x4, [xB, x0, lsl #3]  (M_REG: must NOT poison T2!)
+                0xf81f_8002 | b_sh, // stur x2, [xB, #-8]         (must write xB - 8, NOT xB - 24!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = swap_prog;
+            s.x[stolen_b as usize] = DATA_GVA + 24;
+            s.x[0] = (-2i64) as u64;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        unsafe {
+            let p = host_data.cast::<u64>();
+            assert_eq!(
+                p.add(0).read_volatile(),
+                0xaaaa_0000_0000_0000,
+                "{regs:?} M_REG on stolen base must not clobber [xB, #-24]"
+            );
+            assert_eq!(
+                p.add(1).read_volatile(),
+                0xcccc_2222_2222_2222,
+                "{regs:?} M_REG str [xB, #-16] mismatch"
+            );
+            assert_eq!(
+                p.add(2).read_volatile(),
+                0xbbbb_1111_1111_1111,
+                "{regs:?} stur [xB, #-8] after M_REG on stolen base mismatch"
+            );
+        }
+
+        // 9b: M_REG on already-validated stolen base crossing >= 32 GiB must NOT skip lsr+cbnz!
+        write_u64s(high.page_ptr(0), 0, &[0xfeed_face_dead_beef]);
+        let high_mreg_prog = CODE + 0x540;
+        g.code(
+            high_mreg_prog,
+            &[
+                0xf940_0004 | b_sh, // ldr x4, [xB, #0]       (marks xB in arena_ok_mask!)
+                0xf860_6805 | b_sh, // ldr x5, [xB, x0]       (xB + x0 == HIGH_OVER_32G -> Tier 0!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = high_mreg_prog;
+            s.x[stolen_b as usize] = DATA_GVA;
+            s.x[0] = HIGH_OVER_32G - DATA_GVA;
+            s.x[5] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(
+            g.cpu.state().x[5],
+            0xfeed_face_dead_beef,
+            "{regs:?} M_REG >= 32 GiB on validated stolen base must fall back to Tier 0"
+        );
+
+        // 9c: Out-of-range M_OFFSET (`#0x9000 > 32768`) on stolen base must NOT poison T2 as `xB`!
+        write_u64s(host_data, 0, &[0x1122_3344_5566_7788]);
+        write_u64s(
+            data.page_ptr(1),
+            0,
+            &[0x99aa_bbcc_ddee_ff00, 0x0102_0304_0506_0708],
+        );
+        let far_off_prog = CODE + 0x580;
+        g.code(
+            far_off_prog,
+            &[
+                0x3de4_0000 | b_sh, // ldr q0, [xB, #0x9000]  (imm > 32768: overwrites T0!)
+                0xf940_0003 | b_sh, // ldr x3, [xB, #0]       (must read DATA_GVA, NOT +0x9000!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = far_off_prog;
+            s.x[stolen_b as usize] = DATA_GVA;
+            s.x[3] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().v[0][0], 0x99aa_bbcc_ddee_ff00);
+        assert_eq!(g.cpu.state().v[0][1], 0x0102_0304_0506_0708);
+        assert_eq!(
+            g.cpu.state().x[3],
+            0x1122_3344_5566_7788,
+            "{regs:?} out-of-range M_OFFSET on stolen base must not poison T2"
+        );
+
+        // 10. Direct Arena hot trace compilation (BL/RET inlining + emit_trace_set_lr X30
+        //     invalidation + intra-trace T2 caching). Put the loop in mirrored `LIT_CODE_GVA` so
+        //     `ldr w6, [x30, #0]` inside the callee executes natively off the arena and fails
+        //     immediately if `emit_trace_set_lr` forgets to invalidate cached `T2` for `x30`.
+        let trace_loop = LIT_CODE_GVA + 0x100;
+        let trace_insns: [u32; 8] = [
+            0xaa00_03fe, // mov x30, x0 (x30 = DATA_GVA)
+            0xf940_03c3, // ldr x3, [x30, #0] (caches T2 = x30 | H_BASE)
+            0x9400_000e, // bl +0x38 (trace_callee = trace_loop + 0x40; overwrites x30!)
+            0x8b03_0042, // add x2, x2, x3 (return word at trace_loop + 0xc)
+            0x8b04_0042, // add x2, x2, x4
+            0xf100_0421, // subs x1, x1, #1
+            0x54ff_ff41, // b.ne -24 (trace_loop)
+            SVC,
+        ];
+        let callee_insns: [u32; 5] = [
+            0xb940_03c6, // ldr w6, [x30, #0] (must read 0x8b03_0042, NOT [DATA_GVA]!)
+            0xf940_0404, // ldr x4, [x0, #8]  (caches T2 = x0 | H_BASE)
+            0xf940_0805, // ldr x5, [x0, #16] (T2 hit inside trace)
+            0x8b05_0084, // add x4, x4, x5
+            0xd65f_03c0, // ret
+        ];
+        write_u64s(host_data, 0, &[3, 5, 7]);
+        write_u32s(edge.page_ptr(2), 0x100, &trace_insns);
+        write_u32s(edge.page_ptr(2), 0x140, &callee_insns);
+        let traces_before = dbt.stats().traces;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = trace_loop;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 5_000;
+            s.x[2] = 0;
+            s.x[6] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert!(
+            dbt.stats().traces > traces_before,
+            "{regs:?} Direct Arena hot BL/RET loop should compile a trace"
+        );
+        assert_eq!(g.cpu.state().x[2], 5_000 * (3 + 5 + 7));
+        assert_eq!(
+            g.cpu.state().x[6],
+            0x8b03_0042,
+            "{regs:?} emit_trace_set_lr must invalidate cached T2 for x30 inside Direct Arena trace"
+        );
+
+        if matches!(regs, DbtRegs::Default) {
+            eprintln!(
+                "DIRECT_ARENA_JIT_WORDS: struct8={w_struct} stolen4={w_stolen} prologue_epilogue={w_pro} lit4={w_lit}"
+            );
+        }
+    }
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

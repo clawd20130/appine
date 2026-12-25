@@ -449,7 +449,7 @@ void dbt_sp_moved(struct xlate *x, int64_t delta)
 {
     if (delta & 15)
         x->sp_aligned = false;
-    x->sp_arena_ok = false;
+    dbt_arena_add_inplace(x, ARENA_T2_SP, delta);
 }
 
 static inline void kill_gpr_state(struct xlate *x, unsigned r)
@@ -457,6 +457,7 @@ static inline void kill_gpr_state(struct xlate *x, unsigned r)
     if (r < 31) {
         x->konst &= ~(1u << r);
         x->adrp_elided &= ~(1u << r);
+        dbt_arena_kill_reg(x, r);
         if (x->affine_valid)
             dbt_affine_kill(x, r);
     }
@@ -465,13 +466,10 @@ static inline void kill_gpr_state(struct xlate *x, unsigned r)
 static inline void kill_rd_state(struct xlate *x, unsigned rd, bool writes_sp)
 {
     if (rd < 31) {
-        x->konst &= ~(1u << rd);
-        x->adrp_elided &= ~(1u << rd);
-        if (x->affine_valid)
-            dbt_affine_kill(x, rd);
+        kill_gpr_state(x, rd);
     } else if (writes_sp) {
         x->sp_aligned = false;
-        x->sp_arena_ok = false;
+        dbt_arena_kill_reg(x, ARENA_T2_SP);
         if (x->affine_valid)
             dbt_affine_kill(x, 31);
     }
@@ -511,8 +509,16 @@ static void emit_memop_writeback(struct xlate *x, const struct memop *m, unsigne
     }
     if (dst == T0)
         emit_store_guest_cached(x, T0, rn);
-    if (rn == REG_SP)
-        dbt_sp_moved(x, m->wb_reg ? 1 : m->imm);
+    unsigned rn_idx = rn == REG_SP ? ARENA_T2_SP : rn;
+    if (m->wb_reg) {
+        if (rn == REG_SP)
+            x->sp_aligned = false;
+        dbt_arena_kill_reg(x, rn_idx);
+    } else {
+        if (rn == REG_SP && (m->imm & 15))
+            x->sp_aligned = false;
+        dbt_arena_add_inplace(x, rn_idx, m->imm);
+    }
 }
 
 /* Convert a decoded single-register memop (`m->final` in register-offset form) into an
@@ -528,77 +534,122 @@ static inline uint32_t enc_arena_ldst_single(const struct xlate *x, const struct
     return op | 0x39000000u | (uimm12 << 10) | (T2 << 5) | rt;
 }
 
-/* Direct Arena lowering for single/pair/SIMD-structure loads & stores. */
+/* True iff signed byte offset `off` stays strictly inside the Direct Arena guard-band margin
+ * (`|off| <= ARENA_INLINE_IMM_MAX`) AND fits natively in `m`'s hardware load/store encoding off T2. */
+static inline bool arena_imm_fits(const struct memop *m, int64_t off, bool *is_unscaled)
+{
+    *is_unscaled = false;
+    if (off < -ARENA_INLINE_IMM_MAX || off > ARENA_INLINE_IMM_MAX)
+        return false;
+    if (m->structure)
+        return off == 0;
+    int64_t stride = INT64_C(1) << m->size;
+    if (!m->pair) {
+        if (off >= 0 && (off & (stride - 1)) == 0 && (off >> m->size) < 4096)
+            return true;
+        if (off >= -256 && off <= 255) {
+            *is_unscaled = true;
+            return true;
+        }
+        return false;
+    }
+    return (off & (stride - 1)) == 0 && off >= -64 * stride && off <= 63 * stride;
+}
+
+/* Direct Arena lowering for single/pair/SIMD-structure loads & stores:
+ * - Reuses cached host base T2 = base | H_BASE (with ±16 KiB drift t2_base_off) to emit a single
+ *   native load/store without touching T1 (preserving stolen-reg cache tmp_guest[1]).
+ * - Skips lsr+cbnz when base is already in arena_ok_mask (proven < 32 GiB).
+ * - Folds compile-time M_LITERAL < 32 GiB directly into T2 (reusing T2 across nearby literals).
+ * - Keeps SP validated across M_PRE prologues (stp [sp, #-N]!) and bounded add/sub sp drift. */
 static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint64_t pc)
 {
-    unsigned rn = m->rn == 31 ? REG_SP : m->rn;
-    bool inline_imm = false;
+    unsigned rn_idx = m->rn; /* 0..30 = X0..X30, 31 = SP */
+    bool is_sp = rn_idx == 31;
     bool is_unscaled = false;
     int64_t access_imm = 0;
+    bool t2_hit = false;
+    bool pre_validated_new = false;
+    bool pre_t0_live = false;
 
-    if (m->mode == M_OFFSET && !m->structure && m->imm >= -32768 && m->imm <= 32768) {
-        if (!m->pair) {
-            int64_t stride = INT64_C(1) << m->size;
-            if (m->imm >= 0 && (m->imm & (stride - 1)) == 0 && (m->imm >> m->size) < 4096) {
-                inline_imm = true;
-                is_unscaled = false;
-                access_imm = m->imm;
-            } else if (m->imm >= -256 && m->imm <= 255) {
-                inline_imm = true;
-                is_unscaled = true;
-                access_imm = m->imm;
-            }
-        } else {
-            int64_t stride = INT64_C(1) << m->size;
-            if ((m->imm & (stride - 1)) == 0 && m->imm >= -64 * stride && m->imm <= 63 * stride) {
-                inline_imm = true;
-                access_imm = m->imm;
-            }
-        }
-    }
-
-    /* 1. Compute guest address (or base when `inline_imm`), then transform to host T2. */
-    unsigned addr_reg = T0;
+    /* 1. Resolve host base in T2 and hardware access offset `access_imm`. */
     if (m->mode == M_LITERAL) {
-        emit_mov_const(x, T0, (uint64_t)m->imm);
-    } else {
-        unsigned base = rn == REG_SP ? SP_HOST : rn;
-        if (rn == REG_SP) {
-            dbt_emit_sp_check(x, pc);
-        } else if (is_stolen(rn)) {
-            emit_load_guest_cached(x, T0, rn);
-            base = T0;
-        }
-        if (inline_imm) {
-            addr_reg = base;
-        } else {
-            switch (m->mode) {
-            case M_REG: {
-                unsigned idx = m->rm;
-                if (is_stolen(idx)) {
-                    emit_load_guest_cached(x, T1, idx);
-                    idx = T1;
+        uint64_t addr = (uint64_t)m->imm;
+        unsigned bytes = memop_bytes(m);
+        if (addr <= APPINE_DIRECT_ARENA_SIZE - bytes) {
+            bool hit_const = false;
+            if (x->t2_base_reg == ARENA_T2_CONST) {
+                int64_t diff = (int64_t)(addr - x->t2_const_gva);
+                if (arena_imm_fits(m, diff, &is_unscaled)) {
+                    access_imm = diff;
+                    hit_const = true;
                 }
-                emit(x, enc_add_ext(T0, base, idx, m->option, m->shift));
-                dbt_tmp_kill(x, T0);
-                break;
             }
-            case M_POST:
-                addr_reg = base;
-                break;
-            default:
-                if (m->imm == 0)
-                    addr_reg = base;
-                else
+            if (!hit_const) {
+                emit_mov_const(x, T2, addr | x->d->direct_arena_base);
+                dbt_arena_t2_set_const(x, addr);
+            }
+        } else {
+            emit_mov_const(x, T0, addr);
+            emit_arena_addr(x, T0, pc, false);
+        }
+    } else {
+        if (is_sp)
+            dbt_emit_sp_check(x, pc);
+
+        /* Fast path: T2 already holds H_BASE + V_orig for rn_idx with bounded drift. */
+        if (m->mode != M_REG && x->t2_base_reg == (int8_t)rn_idx) {
+            int64_t eff_off = (int64_t)x->t2_base_off + (m->mode == M_POST ? 0 : m->imm);
+            if (arena_imm_fits(m, eff_off, &is_unscaled)) {
+                access_imm = eff_off;
+                t2_hit = true;
+            }
+        }
+
+        if (!t2_hit) {
+            unsigned base = is_sp ? SP_HOST : rn_idx;
+            if (!is_sp && is_stolen(rn_idx)) {
+                emit_load_guest_cached(x, T0, rn_idx);
+                base = T0;
+            }
+            bool base_ok = ((x->arena_ok_mask >> rn_idx) & 1u) != 0;
+
+            if (m->mode == M_POST ||
+                ((m->mode == M_OFFSET || (m->mode == M_PRE && base_ok)) &&
+                 arena_imm_fits(m, m->imm, &is_unscaled))) {
+                emit_arena_addr(x, base, pc, base_ok);
+                x->arena_ok_mask |= UINT32_C(1) << rn_idx;
+                dbt_arena_t2_set_reg(x, rn_idx);
+                access_imm = m->mode == M_POST ? 0 : m->imm;
+            } else if (m->mode == M_PRE) {
+                unsigned addr_reg = base;
+                if (m->imm != 0) {
                     emit_add_const(x, T0, base, m->imm);
-                break;
+                    addr_reg = T0;
+                    pre_t0_live = true;
+                }
+                emit_arena_addr(x, addr_reg, pc, false);
+                pre_validated_new = true;
+                access_imm = 0;
+            } else {
+                /* M_REG or M_OFFSET whose non-zero immediate does not fit inline off T2
+                 * (arena_imm_fits always accepts offset 0): compute the full guest address in T0
+                 * and validate it without caching T2 for rn_idx. */
+                if (m->mode == M_REG) {
+                    unsigned idx = m->rm;
+                    if (is_stolen(idx)) {
+                        emit_load_guest_cached(x, T1, idx);
+                        idx = T1;
+                    }
+                    emit(x, enc_add_ext(T0, base, idx, m->option, m->shift));
+                    dbt_tmp_kill(x, T0);
+                } else {
+                    emit_add_const(x, T0, base, m->imm);
+                }
+                emit_arena_addr(x, T0, pc, false);
             }
         }
     }
-    bool sp_direct = m->mode != M_LITERAL && rn == REG_SP && addr_reg == SP_HOST;
-    emit_arena_addr(x, addr_reg, pc, sp_direct && x->sp_arena_ok);
-    if (sp_direct)
-        x->sp_arena_ok = true;
 
     /* 2. Native hardware-MMU memory access on host address [T2, #access_imm]. */
     if (m->structure) {
@@ -614,7 +665,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
             emit_store_guest_cached(x, T1, m->rt);
         } else {
             unsigned src = T1;
-            if (x->tmp_guest[0] == (int8_t)m->rt)
+            if (!pre_t0_live && x->tmp_guest[0] == (int8_t)m->rt)
                 src = T0;
             else
                 emit_load_guest_cached(x, T1, m->rt);
@@ -629,6 +680,8 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
         bool r1 = m->load && !m->simd && m->rn != 31 && !s1 && m->rt == m->rn;
         bool r2 = m->load && !m->simd && m->rn != 31 && !s2 && m->rt2 == m->rn;
         unsigned h1 = (s1 || r1) ? T0 : m->rt, h2 = (s2 || r2) ? T1 : m->rt2;
+        if (s1 || r1)
+            pre_t0_live = false;
         if (!m->load) {
             if (s1)
                 emit_load_guest_cached(x, T0, m->rt);
@@ -655,7 +708,25 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
     }
 
     /* 3. Base writeback (runs strictly after the faulting load/store for exact fault precision). */
-    emit_memop_writeback(x, m, rn);
+    if (pre_validated_new) {
+        if (m->imm != 0) {
+            if (pre_t0_live) {
+                unsigned dst = is_sp ? SP_HOST : is_stolen(rn_idx) ? T0 : rn_idx;
+                if (dst == T0)
+                    emit_store_guest_cached(x, T0, rn_idx);
+                else
+                    emit(x, enc_mov(dst, T0));
+                if (is_sp && (m->imm & 15))
+                    x->sp_aligned = false;
+            } else {
+                emit_memop_writeback(x, m, is_sp ? REG_SP : rn_idx);
+            }
+        }
+        x->arena_ok_mask |= UINT32_C(1) << rn_idx;
+        dbt_arena_t2_set_reg(x, rn_idx);
+    } else {
+        emit_memop_writeback(x, m, is_sp ? REG_SP : rn_idx);
+    }
     x->st->insns_memory++;
 }
 
@@ -1610,10 +1681,10 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
                 block_bit_set(x->join_sp_aligned, jsu);
             else
                 block_bit_clear(x->join_sp_aligned, jsu);
-            if (x->sp_arena_ok)
-                block_bit_set(x->join_sp_arena_ok, jsu);
-            else
-                block_bit_clear(x->join_sp_arena_ok, jsu);
+            x->join_arena_ok[js] = x->arena_ok_mask;
+            x->join_t2_reg[js] = x->t2_base_reg;
+            x->join_t2_off[js] = x->t2_base_off;
+            x->join_t2_const[js] = x->t2_const_gva;
             for (unsigned k = 0; k < 3; k++)
                 x->join_grp_reg[js][k] = x->grp_reg[k];
             dbt_ka_copy(&x->join_konst[js], x->join_kval[js], &x->join_affine[js],
@@ -1622,8 +1693,11 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
         } else {
             if (!x->sp_aligned)
                 block_bit_clear(x->join_sp_aligned, jsu);
-            if (!x->sp_arena_ok)
-                block_bit_clear(x->join_sp_arena_ok, jsu);
+            x->join_arena_ok[js] &= x->arena_ok_mask;
+            if (x->join_t2_reg[js] != ARENA_T2_NONE &&
+                !dbt_arena_t2_equal(x->join_t2_reg[js], x->join_t2_off[js], x->join_t2_const[js],
+                                    x->t2_base_reg, x->t2_base_off, x->t2_const_gva))
+                x->join_t2_reg[js] = ARENA_T2_NONE;
             for (unsigned k = 0; k < 3; k++) {
                 if (x->join_grp_reg[js][k] != x->grp_reg[k])
                     x->join_grp_reg[js][k] = -1;
@@ -1647,6 +1721,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
             emit_fwd_branch(x, enc_b(0), FIX_IMM26, x->fwd_target[x->idx], target);
             x->konst = 0;
             x->affine_valid = 0;
+            dbt_arena_reset(x);
             return true;
         }
         if (is_call)
@@ -2032,20 +2107,31 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
     if (folded_konst && m->rt < 31) {
         x->konst |= 1u << m->rt;
         x->kval[m->rt] = folded_val;
+        dbt_arena_kill_reg(x, m->rt);
+        if (folded_val < APPINE_DIRECT_ARENA_SIZE)
+            x->arena_ok_mask |= UINT32_C(1) << m->rt;
         if (x->last_const_gen < x->limit)
             x->last_const_gen = x->limit;
-    } else if (x->konst) {
-        if (m->mode == M_PRE || m->mode == M_POST) {
-            if (m->wb_reg)
-                x->konst &= ~(1u << m->rn);
-            else if (m->rn < 31 && ((x->konst >> m->rn) & 1))
-                x->kval[m->rn] += (uint64_t)m->imm;
-        }
+    } else {
         if (m->load && !m->simd) {
             if (m->rt < 31)
-                x->konst &= ~(1u << m->rt);
+                dbt_arena_kill_reg(x, m->rt);
             if (m->pair && m->rt2 < 31)
-                x->konst &= ~(1u << m->rt2);
+                dbt_arena_kill_reg(x, m->rt2);
+        }
+        if (x->konst) {
+            if (m->mode == M_PRE || m->mode == M_POST) {
+                if (m->wb_reg)
+                    x->konst &= ~(1u << m->rn);
+                else if (m->rn < 31 && ((x->konst >> m->rn) & 1))
+                    x->kval[m->rn] += (uint64_t)m->imm;
+            }
+            if (m->load && !m->simd) {
+                if (m->rt < 31)
+                    x->konst &= ~(1u << m->rt);
+                if (m->pair && m->rt2 < 31)
+                    x->konst &= ~(1u << m->rt2);
+            }
         }
     }
     if (x->affine_valid) {
@@ -2074,10 +2160,11 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
     }
 }
 
-/* Update block-local konst/affine state after an inline-translated exclusive/atomic instruction. */
+/* Update block-local konst/affine/arena state after an inline-translated exclusive/atomic insn. */
 static void update_atomic_state(struct xlate *x, uint32_t insn)
 {
-    if (!x->konst && !x->affine_valid && !x->adrp_elided)
+    if (!x->konst && !x->affine_valid && !x->adrp_elided && !x->arena_ok_mask &&
+        x->t2_base_reg < 0)
         return;
     unsigned rd = insn & 31;
     if (dbt_is_ldar_stlr(insn)) {
@@ -2091,12 +2178,16 @@ static void update_atomic_state(struct xlate *x, uint32_t insn)
     }
     unsigned rs = FIELD(insn, 20, 16);
     unsigned rt2 = FIELD(insn, 14, 10);
-    if (x->konst || x->adrp_elided) {
+    if (x->konst || x->adrp_elided || x->arena_ok_mask || x->t2_base_reg >= 0) {
         uint32_t kill = 3u << rd | 3u << rs;
         if (rt2 < 31)
             kill |= 1u << rt2;
+        kill &= UINT32_C(0x7fffffff); /* atomics never write SP (bit 31) */
         x->konst &= ~kill;
         x->adrp_elided &= ~kill;
+        x->arena_ok_mask &= ~kill;
+        if (x->t2_base_reg >= 0 && x->t2_base_reg < 31 && ((kill >> x->t2_base_reg) & 1u))
+            dbt_arena_t2_kill(x);
     }
     if (x->affine_valid) {
         if (rd < 31)
@@ -2220,7 +2311,7 @@ static __attribute__((noinline)) bool translate_simd_dp(struct xlate *x, uint32_
     simd_dp_operands(&nd, &o);
     if (!emit_operands(x, insn, &o))
         return fallback(x, pc);
-    if (x->konst || x->affine_valid || x->adrp_elided) {
+    if (x->konst || x->affine_valid || x->adrp_elided || x->arena_ok_mask || x->t2_base_reg >= 0) {
         for (unsigned i = 0; i < nd.n; i++) {
             if (nd.gpr[i].store)
                 kill_gpr_state(x, (insn >> nd.gpr[i].pos) & 31);
@@ -2314,6 +2405,9 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
             if (rd < 31) {
                 x->konst |= 1u << rd;
                 x->kval[rd] = v;
+                dbt_arena_kill_reg(x, rd);
+                if (v < APPINE_DIRECT_ARENA_SIZE)
+                    x->arena_ok_mask |= UINT32_C(1) << rd;
                 if (x->affine_valid)
                     dbt_affine_kill(x, rd);
             }
@@ -2336,15 +2430,28 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
                         dbt_sp_moved(x, delta);
                     else {
                         x->sp_aligned = false;
-                        x->sp_arena_ok = false;
+                        if (delta == 0)
+                            dbt_arena_copy_reg(x, ARENA_T2_SP, rn);
+                        else
+                            dbt_arena_kill_reg(x, ARENA_T2_SP);
                     }
                 }
-                if (rd < 31)
+                if (rd < 31) {
                     x->adrp_elided &= ~(1u << rd);
+                    if (rd == rn)
+                        dbt_arena_add_inplace(x, rd, delta);
+                    else if (delta == 0)
+                        dbt_arena_copy_reg(x, rd, rn);
+                    else
+                        dbt_arena_kill_reg(x, rd);
+                }
                 if (x->konst && rd < 31) {
                     if (rn < 31 && ((x->konst >> rn) & 1)) {
-                        x->kval[rd] = x->kval[rn] + (uint64_t)delta;
+                        uint64_t v = x->kval[rn] + (uint64_t)delta;
+                        x->kval[rd] = v;
                         x->konst |= 1u << rd;
+                        if (v < APPINE_DIRECT_ARENA_SIZE)
+                            x->arena_ok_mask |= UINT32_C(1) << rd;
                     } else {
                         x->konst &= ~(1u << rd);
                     }
@@ -2440,10 +2547,13 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
                     }
                 }
                 if (rm < 31) {
+                    dbt_arena_copy_reg(x, rd, rm);
                     if (rd != rm)
                         affine_set(x, rd, rm, 0);
-                } else if (x->affine_valid) {
-                    dbt_affine_kill(x, rd);
+                } else {
+                    dbt_arena_kill_reg(x, rd);
+                    if (x->affine_valid)
+                        dbt_affine_kill(x, rd);
                 }
             }
             return true;
