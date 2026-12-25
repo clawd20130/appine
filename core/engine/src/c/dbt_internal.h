@@ -1513,7 +1513,7 @@ struct xlate {
     /* SP's alignment was already checked in this block, and SP has since changed only by
      * multiples of 16 */
     bool sp_aligned;
-    /* Direct Arena intra-block base-register cache (replaces Stage 2 sp_arena_ok). */
+    /* Direct Arena intra-block base-register cache (see ARENA_T2_* above). */
     uint32_t arena_ok_mask;
     int8_t t2_base_reg;
     int32_t t2_base_off;
@@ -1652,8 +1652,6 @@ static inline void dbt_fwd_reset(struct xlate *x)
     x->fwd_pending = 0;
     memset(x->join_seen, 0, sizeof(x->join_seen));
     memset(x->join_sp_aligned, 0, sizeof(x->join_sp_aligned));
-    memset(x->join_arena_ok, 0, sizeof(x->join_arena_ok));
-    memset(x->join_t2_reg, ARENA_T2_NONE, sizeof(x->join_t2_reg));
 }
 
 /* Record a faulting native memory instruction at `x->n` for Direct Arena SIGSEGV recovery. */
@@ -2227,6 +2225,30 @@ static inline void dbt_arena_t2_kill(struct xlate *x)
     x->t2_base_reg = ARENA_T2_NONE;
     x->t2_base_off = 0;
     x->t2_const_gva = 0;
+}
+
+static inline void dbt_arena_t2_set_reg(struct xlate *x, unsigned r)
+{
+    x->t2_base_reg = (int8_t)r;
+    x->t2_base_off = 0;
+    x->t2_const_gva = 0;
+}
+
+static inline void dbt_arena_t2_set_const(struct xlate *x, uint64_t gva)
+{
+    x->t2_base_reg = ARENA_T2_CONST;
+    x->t2_base_off = 0;
+    x->t2_const_gva = gva;
+}
+
+static inline bool dbt_arena_t2_equal(int8_t reg_a, int32_t off_a, uint64_t const_a, int8_t reg_b,
+                                      int32_t off_b, uint64_t const_b)
+{
+    if (reg_a != reg_b)
+        return false;
+    if (reg_a == ARENA_T2_NONE)
+        return true;
+    return reg_a == ARENA_T2_CONST ? const_a == const_b : off_a == off_b;
 }
 
 static inline void dbt_arena_reset(struct xlate *x)

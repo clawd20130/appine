@@ -699,15 +699,15 @@ static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
     uint32_t br_arena_ok = has_edge ? x->join_arena_ok[js] : 0;
     x->arena_ok_mask = prev_dead ? br_arena_ok : (x->arena_ok_mask & br_arena_ok);
     int8_t br_t2_reg = has_edge ? x->join_t2_reg[js] : ARENA_T2_NONE;
+    int32_t br_t2_off = br_t2_reg != ARENA_T2_NONE ? x->join_t2_off[js] : 0;
+    uint64_t br_t2_const = br_t2_reg == ARENA_T2_CONST ? x->join_t2_const[js] : 0;
     if (prev_dead) {
         x->t2_base_reg = br_t2_reg;
-        x->t2_base_off = br_t2_reg != ARENA_T2_NONE ? x->join_t2_off[js] : 0;
-        x->t2_const_gva = br_t2_reg == ARENA_T2_CONST ? x->join_t2_const[js] : 0;
+        x->t2_base_off = br_t2_off;
+        x->t2_const_gva = br_t2_const;
     } else if (x->t2_base_reg != ARENA_T2_NONE &&
-               (x->t2_base_reg != br_t2_reg ||
-                (x->t2_base_reg == ARENA_T2_CONST
-                     ? x->t2_const_gva != x->join_t2_const[js]
-                     : x->t2_base_off != x->join_t2_off[js]))) {
+               !dbt_arena_t2_equal(x->t2_base_reg, x->t2_base_off, x->t2_const_gva, br_t2_reg,
+                                   br_t2_off, br_t2_const)) {
         dbt_arena_t2_kill(x);
     }
     uint8_t live_groups = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);

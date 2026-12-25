@@ -15020,6 +15020,19 @@ fn direct_arena_base_cache_literal_and_sp() {
     let arena = DirectArenaReservation::reserve();
     let arena_base = arena.base;
 
+    let write_u64s = |base: *mut u8, byte_off: usize, vals: &[u64]| unsafe {
+        let p = base.add(byte_off).cast::<u64>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
+    let write_u32s = |base: *mut u8, byte_off: usize, vals: &[u32]| unsafe {
+        let p = base.add(byte_off).cast::<u32>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
+
     const DATA_GVA: u64 = 0x10_0000;
     const DATA_PAGES: usize = 4;
     let data_len = DATA_PAGES * PAGE_SIZE as usize;
@@ -15027,11 +15040,9 @@ fn direct_arena_base_cache_literal_and_sp() {
     let host_data = data.page_ptr(0);
     // 3-page memfd for edge-case mappings (page 0x1000, top page 32 GiB - 4 KiB, literals).
     let edge = SharedMemfd::new(c"direct-arena-edge-test", 3);
-    let edge_host = edge.page_ptr(0);
     // 2 pages mapped ONLY in g.mmu at 32 GiB (0x8_0000_0000) and 64 GiB (0x10_0000_0000)
     // to verify guard-band / >32 GiB Tier 0 fallback reads exact out-of-arena memory!
     let high = SharedMemfd::new(c"direct-arena-high-test", 2);
-    let high_host = high.page_ptr(0);
 
     const LOW_PAGE_GVA: u64 = PAGE_SIZE; // 0x1000
     const TOP_PAGE_GVA: u64 = (DirectArenaReservation::SIZE as u64) - PAGE_SIZE; // 32 GiB - 4 KiB
@@ -15124,16 +15135,16 @@ fn direct_arena_base_cache_literal_and_sp() {
                 .unwrap();
         }
 
-        // 1. Repeated loads off the same base (8x LDR -> T2 hit: 4 + 7 = 11 insns vs Stage 2's 32)
+        // 1. Repeated loads off the same base (8x LDR -> T2 hit: 4 + 7 = 11 insns vs uncached 32)
         //    + demand fault on 3rd cached load crossing into PROT_NONE page 1!
         unsafe {
             let p = host_data.cast::<u64>();
             for i in 0..8usize {
-                p.add(i).write_volatile(0x1000_0000_0000_0000u64 + i as u64 * 0x1111);
+                p.add(i)
+                    .write_volatile(0x1000_0000_0000_0000u64 + i as u64 * 0x1111);
             }
-            p.add((PAGE_SIZE as usize) / 8)
-                .write_volatile(0xfeed_face_dead_beef);
         }
+        write_u64s(data.page_ptr(1), 0, &[0xfeed_face_dead_beef]);
         let struct_prog = CODE;
         g.code(
             struct_prog,
@@ -15161,11 +15172,11 @@ fn direct_arena_base_cache_literal_and_sp() {
                 "{regs:?} struct load #{i}"
             );
         }
-        // Stage 2 emitted 2(kick) + 8*4(loads) + 4(svc) + 1*4(R_INTERP) = ~42 words;
+        // Uncached Direct Arena emitted 2(kick) + 8*4(loads) + 4(svc) + 1*4(R_INTERP) = ~42 words;
         // Base-register caching emits 2(kick) + 4 + 7*1 + 4(svc) + 4(R_INTERP) = ~21 words.
         assert!(
             w_struct <= 26,
-            "{regs:?} 8-load struct chain expected <= 26 host words (Stage 2 ~42), got {w_struct}"
+            "{regs:?} 8-load struct chain expected <= 26 host words (uncached ~42), got {w_struct}"
         );
 
         // Demand fault on 3rd cached load off same base x0 (page 1 PROT_NONE -> recover -> map -> resume).
@@ -15277,7 +15288,8 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.cpu.state_mut().x[5] = cond;
             run_to_svc(&mut dbt, &mut g.cpu);
             assert_eq!(
-                g.cpu.state().x[2], want_x2,
+                g.cpu.state().x[2],
+                want_x2,
                 "{regs:?} diamond join cond={cond}"
             );
         }
@@ -15305,11 +15317,13 @@ fn direct_arena_base_cache_literal_and_sp() {
             g.cpu.state_mut().x[5] = cond;
             run_to_svc(&mut dbt, &mut g.cpu);
             assert_eq!(
-                g.cpu.state().x[2], 0xdead_beef_cafe_1111,
+                g.cpu.state().x[2],
+                0xdead_beef_cafe_1111,
                 "{regs:?} join_edge x2 cond={cond}"
             );
             assert_eq!(
-                g.cpu.state().x[4], want_x4,
+                g.cpu.state().x[4],
+                want_x4,
                 "{regs:?} join_edge x4 cond={cond}"
             );
         }
@@ -15322,9 +15336,8 @@ fn direct_arena_base_cache_literal_and_sp() {
         let enc_ldr_uimm = |rt: u32, rn: u32, off_bytes: u32| -> u32 {
             0xf940_0000u32 | ((off_bytes / 8) << 10) | (rn << 5) | rt
         };
-        let enc_add_reg = |rd: u32, rn: u32, rm: u32| -> u32 {
-            0x8b00_0000u32 | (rm << 16) | (rn << 5) | rd
-        };
+        let enc_add_reg =
+            |rd: u32, rn: u32, rm: u32| -> u32 { 0x8b00_0000u32 | (rm << 16) | (rn << 5) | rd };
         let stolen_prog = CODE + 0x200;
         g.code(
             stolen_prog,
@@ -15340,13 +15353,7 @@ fn direct_arena_base_cache_literal_and_sp() {
                 SVC,
             ],
         );
-        unsafe {
-            let p = host_data.cast::<u64>();
-            p.write_volatile(10);
-            p.add(1).write_volatile(20);
-            p.add(2).write_volatile(30);
-            p.add(3).write_volatile(40);
-        }
+        write_u64s(host_data, 0, &[10, 20, 30, 40]);
         let w_before = code_words(&space);
         {
             let s = g.cpu.state_mut();
@@ -15364,17 +15371,9 @@ fn direct_arena_base_cache_literal_and_sp() {
 
         // 4. Upper guard-band boundary: base at 32 GiB - 4 KiB, 1st load at +0 succeeds (caching
         //    T2 = H_BASE + 32 GiB - 4 KiB), 2nd cached load at +4096 crosses into 32 GiB!
-        //    Must trap via upper 64 KiB guard band -> guard.c -> Tier 0 and read high_host!
-        unsafe {
-            edge_host
-                .cast::<u8>()
-                .add(PAGE_SIZE as usize)
-                .cast::<u64>()
-                .write_volatile(0x1111_aaaa_2222_bbbb);
-            high_host
-                .cast::<u64>()
-                .write_volatile(0xdead_cafe_beef_0001);
-        }
+        //    Must trap via upper 64 KiB guard band -> guard.c -> Tier 0 and read high!
+        write_u64s(edge.page_ptr(1), 0, &[0x1111_aaaa_2222_bbbb]);
+        write_u64s(high.page_ptr(0), 0, &[0xdead_cafe_beef_0001]);
         let upper_prog = CODE + 0x280;
         g.code(
             upper_prog,
@@ -15389,18 +15388,15 @@ fn direct_arena_base_cache_literal_and_sp() {
         run_to_svc(&mut dbt, &mut g.cpu);
         assert_eq!(g.cpu.state().x[1], 0x1111_aaaa_2222_bbbb);
         assert_eq!(
-            g.cpu.state().x[2], 0xdead_cafe_beef_0001,
+            g.cpu.state().x[2],
+            0xdead_cafe_beef_0001,
             "{regs:?} upper guard band must fall back cleanly to Tier 0"
         );
 
         // 5. Lower guard-band boundary: base at 0, 1st load at +4096 validates base=0 (< 32 GiB)
         //    and caches T2 = H_BASE + 0; 2nd cached load at #-16 hits lower 64 KiB guard band!
         //    Also test SP=0 -> ldr [sp, #4096]; sub sp, sp, #16; ldr [sp, #0] (negative drift wrap!).
-        unsafe {
-            edge_host
-                .cast::<u64>()
-                .write_volatile(0x3333_cccc_4444_dddd);
-        }
+        write_u64s(edge.page_ptr(0), 0, &[0x3333_cccc_4444_dddd]);
         let lower_prog = CODE + 0x300;
         g.code(
             lower_prog,
@@ -15539,12 +15535,12 @@ fn direct_arena_base_cache_literal_and_sp() {
         assert_eq!(g.cpu.state().x[30], 0x30);
         assert_eq!(g.cpu.state().x[19], 0x19);
         assert_eq!(g.cpu.state().x[22], 0x22);
-        // Stage 2: 2(kick)+8(stp!)+1(mov)+4+2+2+2+2+3 + 3*4(stubs) = 38..40 words;
+        // Uncached Direct Arena: 2(kick)+8(stp!)+1(mov)+4+2+2+2+2+3 + 3*4(stubs) = 38..40 words;
         // Cached SP path: 2(kick)+8(stp!)+1(mov)+1+1+1+1+1+2 + 3*4(stubs) = 30 words in Default.
         if matches!(regs, DbtRegs::Default) {
             assert!(
                 w_pro <= 30,
-                "Default prologue+epilogue expected <= 30 host words (Stage 2 ~39), got {w_pro}"
+                "Default prologue+epilogue expected <= 30 host words (uncached ~39), got {w_pro}"
             );
         }
 
@@ -15587,7 +15583,7 @@ fn direct_arena_base_cache_literal_and_sp() {
         run_to_svc(&mut dbt, &mut g.cpu);
         assert_eq!(g.cpu.state().sp, DATA_GVA + PAGE_SIZE - 16);
         unsafe {
-            let p = host_data.cast::<u8>().add(PAGE_SIZE as usize - 16).cast::<u64>();
+            let p = host_data.add(PAGE_SIZE as usize - 16).cast::<u64>();
             assert_eq!(p.read_volatile(), 0xaaaa_1111);
             assert_eq!(p.add(1).read_volatile(), 0xbbbb_2222);
         }
@@ -15601,25 +15597,27 @@ fn direct_arena_base_cache_literal_and_sp() {
         let enc_ldr_lit_d = |rt: u32, off_bytes: i32| -> u32 {
             0x5c00_0000u32 | ((((off_bytes >> 2) as u32) & 0x7ffff) << 5) | rt
         };
-        unsafe {
-            let cp = edge_host
-                .cast::<u8>()
-                .add(2 * PAGE_SIZE as usize)
-                .cast::<u32>();
-            cp.add(0).write_volatile(enc_ldr_lit_x(1, 0x40)); // literal at +0x40
-            cp.add(1).write_volatile(enc_ldr_lit_x(2, 0x44)); // literal at +0x48 (T2 const hit!)
-            cp.add(2).write_volatile(enc_ldr_lit_x(3, 0x48)); // literal at +0x50 (T2 const hit!)
-            cp.add(3).write_volatile(enc_ldr_lit_d(4, 0x4c)); // literal at +0x58 (T2 const hit!)
-            cp.add(4).write_volatile(SVC);
-            let lp = edge_host
-                .cast::<u8>()
-                .add(2 * PAGE_SIZE as usize + 0x40)
-                .cast::<u64>();
-            lp.add(0).write_volatile(0x1111_2222_3333_4444);
-            lp.add(1).write_volatile(0x5555_6666_7777_8888);
-            lp.add(2).write_volatile(0x9999_aaaa_bbbb_cccc);
-            lp.add(3).write_volatile(0xdddd_eeee_ffff_0123);
-        }
+        write_u32s(
+            edge.page_ptr(2),
+            0,
+            &[
+                enc_ldr_lit_x(1, 0x40), // literal at +0x40
+                enc_ldr_lit_x(2, 0x44), // literal at +0x48 (T2 const hit!)
+                enc_ldr_lit_x(3, 0x48), // literal at +0x50 (T2 const hit!)
+                enc_ldr_lit_d(4, 0x4c), // literal at +0x58 (T2 const hit!)
+                SVC,
+            ],
+        );
+        write_u64s(
+            edge.page_ptr(2),
+            0x40,
+            &[
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_aaaa_bbbb_cccc,
+                0xdddd_eeee_ffff_0123,
+            ],
+        );
         let w_before = code_words(&space);
         g.cpu.state_mut().pc = LIT_CODE_GVA;
         run_to_svc(&mut dbt, &mut g.cpu);
@@ -15631,27 +15629,17 @@ fn direct_arena_base_cache_literal_and_sp() {
         // Uncached lowering emitted 4 * ~6 + stubs = ~40+ words; literal folding emits ~3 + 4*1 + entry/stubs <= 24 words.
         assert!(
             w_lit <= 24,
-            "{regs:?} 4x M_LITERAL block expected <= 24 host words (Stage 2 ~40+), got {w_lit}"
+            "{regs:?} 4x M_LITERAL block expected <= 24 host words (uncached ~40+), got {w_lit}"
         );
 
         // M_LITERAL >= 32 GiB at HIGH_LIT_GVA (64 GiB):
-        unsafe {
-            let hp = high_host
-                .cast::<u8>()
-                .add(PAGE_SIZE as usize)
-                .cast::<u32>();
-            hp.add(0).write_volatile(enc_ldr_lit_x(1, 0x40));
-            hp.add(1).write_volatile(SVC);
-            let hlp = high_host
-                .cast::<u8>()
-                .add(PAGE_SIZE as usize + 0x40)
-                .cast::<u64>();
-            hlp.write_volatile(0xbeef_cafe_1234_5678);
-        }
+        write_u32s(high.page_ptr(1), 0, &[enc_ldr_lit_x(1, 0x40), SVC]);
+        write_u64s(high.page_ptr(1), 0x40, &[0xbeef_cafe_1234_5678]);
         g.cpu.state_mut().pc = HIGH_LIT_GVA;
         run_to_svc(&mut dbt, &mut g.cpu);
         assert_eq!(
-            g.cpu.state().x[1], 0xbeef_cafe_1234_5678,
+            g.cpu.state().x[1],
+            0xbeef_cafe_1234_5678,
             "{regs:?} M_LITERAL >= 32 GiB must fall back cleanly to Tier 0"
         );
 
@@ -15660,7 +15648,13 @@ fn direct_arena_base_cache_literal_and_sp() {
         //    and out-of-range M_OFFSET overwrite T0 with `base + disp` and must NEVER treat T0 as
         //    still equal to `base` (neither skipping bounds checks nor caching T2 as `rn`).
         const FAR_OFF_GVA: u64 = DATA_GVA + 0x9000;
-        data.mirror_pages(&arena, FAR_OFF_GVA, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        data.mirror_pages(
+            &arena,
+            FAR_OFF_GVA,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
         unsafe {
             g.mmu
                 .map(
@@ -15677,13 +15671,16 @@ fn direct_arena_base_cache_literal_and_sp() {
         };
         let b_sh = stolen_b << 5;
         // 9a: CPython ceval SWAP pattern: ldur [xB,#-8], M_REG ldr/str [xB,x0,lsl#3], stur [xB,#-8]
-        unsafe {
-            let p = host_data.cast::<u64>();
-            p.add(0).write_volatile(0xaaaa_0000_0000_0000);
-            p.add(1).write_volatile(0xbbbb_1111_1111_1111); // [xB, #-16]
-            p.add(2).write_volatile(0xcccc_2222_2222_2222); // [xB, #-8]
-            p.add(3).write_volatile(0xdddd_3333_3333_3333);
-        }
+        write_u64s(
+            host_data,
+            0,
+            &[
+                0xaaaa_0000_0000_0000,
+                0xbbbb_1111_1111_1111, // [xB, #-16]
+                0xcccc_2222_2222_2222, // [xB, #-8]
+                0xdddd_3333_3333_3333,
+            ],
+        );
         let swap_prog = CODE + 0x500;
         g.code(
             swap_prog,
@@ -15722,11 +15719,7 @@ fn direct_arena_base_cache_literal_and_sp() {
         }
 
         // 9b: M_REG on already-validated stolen base crossing >= 32 GiB must NOT skip lsr+cbnz!
-        unsafe {
-            high_host
-                .cast::<u64>()
-                .write_volatile(0xfeed_face_dead_beef);
-        }
+        write_u64s(high.page_ptr(0), 0, &[0xfeed_face_dead_beef]);
         let high_mreg_prog = CODE + 0x540;
         g.code(
             high_mreg_prog,
@@ -15751,21 +15744,12 @@ fn direct_arena_base_cache_literal_and_sp() {
         );
 
         // 9c: Out-of-range M_OFFSET (`#0x9000 > 32768`) on stolen base must NOT poison T2 as `xB`!
-        unsafe {
-            host_data
-                .cast::<u64>()
-                .write_volatile(0x1122_3344_5566_7788);
-            host_data
-                .cast::<u8>()
-                .add(PAGE_SIZE as usize)
-                .cast::<u64>()
-                .write_volatile(0x99aa_bbcc_ddee_ff00);
-            host_data
-                .cast::<u8>()
-                .add(PAGE_SIZE as usize + 8)
-                .cast::<u64>()
-                .write_volatile(0x0102_0304_0506_0708);
-        }
+        write_u64s(host_data, 0, &[0x1122_3344_5566_7788]);
+        write_u64s(
+            data.page_ptr(1),
+            0,
+            &[0x99aa_bbcc_ddee_ff00, 0x0102_0304_0506_0708],
+        );
         let far_off_prog = CODE + 0x580;
         g.code(
             far_off_prog,
@@ -15812,26 +15796,9 @@ fn direct_arena_base_cache_literal_and_sp() {
             0x8b05_0084, // add x4, x4, x5
             0xd65f_03c0, // ret
         ];
-        unsafe {
-            let dp = host_data.cast::<u64>();
-            dp.add(0).write_volatile(3);
-            dp.add(1).write_volatile(5);
-            dp.add(2).write_volatile(7);
-            let lp = edge_host
-                .cast::<u8>()
-                .add(2 * PAGE_SIZE as usize + 0x100)
-                .cast::<u32>();
-            for (i, &w) in trace_insns.iter().enumerate() {
-                lp.add(i).write_volatile(w);
-            }
-            let cp = edge_host
-                .cast::<u8>()
-                .add(2 * PAGE_SIZE as usize + 0x140)
-                .cast::<u32>();
-            for (i, &w) in callee_insns.iter().enumerate() {
-                cp.add(i).write_volatile(w);
-            }
-        }
+        write_u64s(host_data, 0, &[3, 5, 7]);
+        write_u32s(edge.page_ptr(2), 0x100, &trace_insns);
+        write_u32s(edge.page_ptr(2), 0x140, &callee_insns);
         let traces_before = dbt.stats().traces;
         {
             let s = g.cpu.state_mut();
