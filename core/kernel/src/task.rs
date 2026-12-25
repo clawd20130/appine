@@ -1037,15 +1037,21 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit, arena_step_once: &mut bool
             addr,
             pc: host_pc,
         } => {
-            crate::bug::kill(
-                cx.kr(),
-                cx.task,
-                pc,
-                format_args!(
-                    "host signal {signal} (code {code}) in the engine at {host_pc:#x}, \
-                     address {addr:#x}"
-                ),
+            let what = format_args!(
+                "host signal {signal} (code {code}) in the engine at {host_pc:#x}, \
+                 address {addr:#x}"
             );
+            if !crate::bug::contain() {
+                eprintln!(
+                    "appine: internal error in pid {} ({}), thread {}, last guest pc {pc:#x}: \
+                     {what}, aborting",
+                    cx.task.tgid,
+                    crate::pseudo::comm_str(Some(cx.task), cx.task.tgid),
+                    cx.task.tid.get(),
+                );
+                std::process::abort();
+            }
+            crate::bug::kill(cx.kr(), cx.task, pc, what);
             return Flow::Exit;
         }
         Exit::Fault {
@@ -1089,7 +1095,8 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit, arena_step_once: &mut bool
             let wanted = cx.mm().fill_wanted(addr, need);
             let unreadable = match wanted {
                 Some(w) => match crate::syscall::fill(cx, w) {
-                    Ok(()) | Err(Errno::EINTR) => return signal::deliver(cx, cpu, false),
+                    Ok(()) => return resume_arena(cx, cpu, arena_step_once),
+                    Err(Errno::EINTR) => return signal::deliver(cx, cpu, false),
                     Err(_) => true,
                 },
                 None => false,

@@ -163,8 +163,9 @@ impl Machine {
             None => None,
         };
         appine_hal::raise_fd_limit();
-        // An engine bug ends only the guest process that hits it (crate::bug)
-        if crate::bug::contain() {
+        // An engine bug ends only the guest process that hits it (crate::bug), and Tier 2
+        // (Direct Arena) relies on the fault guard to recover guest page faults from host SIGSEGV.
+        if crate::bug::contain() || options.tier.uses_direct_arena() {
             appine_engine::install_fault_guard();
         }
         let shared = Arc::new(Shared::new(Kernel::new(options.tier)));

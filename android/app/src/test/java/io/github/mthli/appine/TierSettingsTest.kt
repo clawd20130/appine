@@ -78,6 +78,19 @@ class TierSettingsTest {
     }
 
     @Test
+    fun setTierSkipsNoOpRestartWhenNormalizedTierUnchanged() {
+        // Requesting Tier 2 on a non-4 KiB device already running Tier 1 normalizes to Tier 1 (no-op).
+        assertEquals(null, TerminalService.tierChangeTarget(current = 1, requested = 2, tier2Supported = false))
+        // Requesting Tier 2 from Tier 0 on a non-4 KiB device still transitions to Tier 1.
+        assertEquals(1, TerminalService.tierChangeTarget(current = 0, requested = 2, tier2Supported = false))
+        // Requesting Tier 2 on a 4 KiB device transitions from Tier 1 to Tier 2, and is a no-op if already Tier 2.
+        assertEquals(2, TerminalService.tierChangeTarget(current = 1, requested = 2, tier2Supported = true))
+        assertEquals(null, TerminalService.tierChangeTarget(current = 2, requested = 2, tier2Supported = true))
+        // Unknown values normalize to Tier 1 and avoid restarting when already Tier 1.
+        assertEquals(null, TerminalService.tierChangeTarget(current = 1, requested = 99, tier2Supported = true))
+    }
+
+    @Test
     fun settingsTierOptionsLabelsSummariesAndMessages() {
         assertArrayEquals(intArrayOf(1, 2, 0), SettingsFragment.tierOptions(tier2Supported = true))
         assertArrayEquals(intArrayOf(1, 0), SettingsFragment.tierOptions(tier2Supported = false))
