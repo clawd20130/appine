@@ -535,8 +535,18 @@ pub(crate) fn is_auto_eligible(exe_path: &[u8]) -> bool {
         b"baloo_file_extractor",
         b"polkit-kde-authentication-agent-1",
         b"polkitd",
+        b"udisksd",
+        b"geoclue",
+        b"fusermount3",
     ];
     if LIGHTWEIGHT.contains(&base) {
+        return false;
+    }
+    if base == b"agent"
+        && exe_path
+            .windows(b"/geoclue-".len())
+            .any(|w| w == b"/geoclue-")
+    {
         return false;
     }
     const LIGHTWEIGHT_PREFIXES: &[&[u8]] = &[
@@ -550,6 +560,21 @@ pub(crate) fn is_auto_eligible(exe_path: &[u8]) -> bool {
         return false;
     }
     true
+}
+
+/// Returns true only for libc and dynamic-linker shared objects where syscall wrappers live.
+/// Other shared libraries skip load-time `.text` `svc #0` scanning; `seccomp-bpf` stays 100%
+/// armed as fallback for any rare inline `svc #0`.
+pub(crate) fn should_scan_fast_svc_lib(path: Option<&[u8]>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    base.starts_with(b"libc.so")
+        || (base.starts_with(b"libc-") && base.ends_with(b".so"))
+        || base.starts_with(b"ld-linux")
+        || base.starts_with(b"ld-musl")
+        || base.starts_with(b"libpthread.so")
 }
 
 fn parse_max_procs(val: &[u8]) -> Option<usize> {
@@ -1490,6 +1515,7 @@ pub(crate) enum PendingAction {
         offset: u64,
         label: Option<(Option<Vec<u8>>, u64)>,
         pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+        scan_fast_svc: bool,
     },
     MapAnon {
         addr: u64,
@@ -1600,6 +1626,7 @@ impl NativeThread {
         offset: u64,
         label: Option<(Option<Vec<u8>>, u64)>,
         pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+        scan_fast_svc: bool,
     ) -> Result<(), Errno> {
         let fd = dup_for_map(host_fd, readonly_only)?;
         self.pending_action = Some(PendingAction::MapFd {
@@ -1611,6 +1638,7 @@ impl NativeThread {
             offset,
             label,
             pinned,
+            scan_fast_svc,
         });
         Ok(())
     }
@@ -1810,7 +1838,43 @@ fn refresh_slot_host_tid(
     true
 }
 
-/// Adaptive short-spin-then-futex wait for the helper thread to post `SLOT_REQ_READY`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn host_cntvct() -> u64 {
+    let v: u64;
+    unsafe {
+        std::arch::asm!(
+            "isb",
+            "mrs {}, cntvct_el0",
+            out(reg) v,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    v
+}
+
+#[cfg(target_arch = "aarch64")]
+fn host_spin_ticks_us(us: u64) -> u64 {
+    static FREQ: OnceLock<u64> = OnceLock::new();
+    let frq = *FREQ.get_or_init(|| {
+        let v: u64;
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, cntfrq_el0",
+                out(reg) v,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if v == 0 { 19_200_000 } else { v }
+    });
+    let q = frq / 1_000_000;
+    let r = frq % 1_000_000;
+    q.saturating_mul(us)
+        .saturating_add((r.saturating_mul(us)) / 1_000_000)
+        .max(16)
+}
+
+/// Adaptive time-bounded short-spin-then-futex wait for the helper thread to post `SLOT_REQ_READY`.
 fn wait_slot_req(
     proc: &NativeProc,
     slot_idx: usize,
@@ -1818,19 +1882,56 @@ fn wait_slot_req(
     event: Option<&Event>,
 ) -> WaitResult {
     let slot = proc.shm.slot(slot_idx);
+    #[cfg(target_arch = "aarch64")]
+    let mut spin_ticks = host_spin_ticks_us(40);
     loop {
-        for _ in 0..2000 {
-            if !refresh_slot_host_tid(proc, slot, sync, event) {
-                return WaitResult::Aborted;
+        if !refresh_slot_host_tid(proc, slot, sync, event) {
+            return WaitResult::Aborted;
+        }
+        if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
+            return if slot.host_tid().load(Ordering::Acquire) < 0 {
+                WaitResult::Aborted
+            } else {
+                WaitResult::Ready
+            };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let deadline = host_cntvct().wrapping_add(spin_ticks);
+            loop {
+                for _ in 0..16 {
+                    if !refresh_slot_host_tid(proc, slot, sync, event) {
+                        return WaitResult::Aborted;
+                    }
+                    if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
+                        return if slot.host_tid().load(Ordering::Acquire) < 0 {
+                            WaitResult::Aborted
+                        } else {
+                            WaitResult::Ready
+                        };
+                    }
+                    std::hint::spin_loop();
+                }
+                if (host_cntvct().wrapping_sub(deadline) as i64) >= 0 {
+                    break;
+                }
             }
-            if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
-                return if slot.host_tid().load(Ordering::Acquire) < 0 {
-                    WaitResult::Aborted
-                } else {
-                    WaitResult::Ready
-                };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for _ in 0..2000 {
+                if !refresh_slot_host_tid(proc, slot, sync, event) {
+                    return WaitResult::Aborted;
+                }
+                if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
+                    return if slot.host_tid().load(Ordering::Acquire) < 0 {
+                        WaitResult::Aborted
+                    } else {
+                        WaitResult::Ready
+                    };
+                }
+                std::hint::spin_loop();
             }
-            std::hint::spin_loop();
         }
         slot.host_wait().store(1, Ordering::SeqCst);
         let cur = slot.state().load(Ordering::SeqCst);
@@ -1897,6 +1998,10 @@ fn wait_slot_req(
             );
         }
         slot.host_wait().store(0, Ordering::Relaxed);
+        #[cfg(target_arch = "aarch64")]
+        {
+            spin_ticks = host_spin_ticks_us(5);
+        }
     }
 }
 
@@ -2108,7 +2213,11 @@ pub(crate) fn spawn_and_load(
     HOST_HWCAP.store(guest_hwcap, Ordering::Relaxed);
     HOST_HWCAP2.store(guest_hwcap2, Ordering::Relaxed);
 
-    // 2. Map every PT_LOAD segment of main ELF and interpreter ELF
+    // 2. Map every PT_LOAD segment of main ELF and interpreter ELF.
+    // Always scan the dynamic linker and static binaries; for dynamically linked mains only scan
+    // segments <= 4 MiB so large C++/Qt/LLVM executables skip pointless `.text` scanning (seccomp
+    // stays 100% armed as fallback).
+    let has_interp = plan.interp_path.is_some();
     for seg in &plan.segments {
         let mut temp_memfd: Option<OwnedFd> = None;
         let send_fd = if seg.filesz > 0 {
@@ -2134,6 +2243,8 @@ pub(crate) fn spawn_and_load(
             None
         };
 
+        let scan_seg =
+            temp_memfd.is_none() && (seg.is_interp || !has_interp || seg.filesz <= 4 * 1024 * 1024);
         let msg = BootMsg {
             cmd: BOOT_CMD_MAP_SEG,
             prot: seg.prot,
@@ -2145,7 +2256,7 @@ pub(crate) fn spawn_and_load(
                 seg.file_off
             },
             filesz: seg.filesz,
-            aux0: if temp_memfd.is_some() { 0 } else { fast_flag },
+            aux0: if scan_seg { fast_flag } else { 0 },
             aux1: 0,
         };
         send_boot_cmd(&proc, &msg, send_fd).map_err(LoadError::Memory)?;
@@ -2656,6 +2767,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         offset,
                         label,
                         pinned,
+                        scan_fast_svc,
                     }) => {
                         // Always request MAP_FD_FLAG_ACK_VA and hold `proc.ctrl_op` across the
                         // entire `send_ctrl -> wake_guest_slot -> wait_slot_req(RPC_MAP_DONE)`
@@ -2663,6 +2775,8 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                         let mut aux_flags = (prot & 7) | MAP_FD_FLAG_ACK_VA;
                         if pinned.is_some() {
                             aux_flags |= MAP_FD_FLAG_PINNED | MAP_FD_FLAG_NO_REWRITE;
+                        } else if !scan_fast_svc {
+                            aux_flags |= MAP_FD_FLAG_NO_REWRITE;
                         }
                         let wait_res = {
                             let ctrl = proc
@@ -3119,11 +3233,43 @@ mod tests {
             b"/usr/bin/kded6",
             b"/usr/libexec/xdg-desktop-portal-kde",
             b"/usr/bin/pipewire",
+            b"/usr/libexec/udisks2/udisksd",
+            b"/usr/libexec/geoclue",
+            b"/usr/libexec/geoclue-2.0/demos/agent",
+            b"/usr/bin/fusermount3",
         ] {
             assert!(
                 !is_auto_eligible(skipped),
                 "expected DBT for {}",
                 String::from_utf8_lossy(skipped)
+            );
+        }
+
+        // Fast-SVC library scanning targets only libc and dynamic-linker shared objects.
+        for scanned in [
+            b"/lib/aarch64-linux-gnu/libc.so.6".as_slice(),
+            b"/lib/aarch64-linux-gnu/libc-2.31.so",
+            b"/lib/ld-linux-aarch64.so.1",
+            b"/lib/ld-musl-aarch64.so.1",
+            b"/lib/aarch64-linux-gnu/libpthread.so.0",
+        ] {
+            assert!(
+                should_scan_fast_svc_lib(Some(scanned)),
+                "expected Fast-SVC scan for {}",
+                String::from_utf8_lossy(scanned)
+            );
+        }
+        assert!(!should_scan_fast_svc_lib(None));
+        for skipped_lib in [
+            b"/usr/lib/aarch64-linux-gnu/libQt6Core.so.6".as_slice(),
+            b"/usr/lib/aarch64-linux-gnu/libLLVM-19.so.1",
+            b"/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so",
+            b"/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
+        ] {
+            assert!(
+                !should_scan_fast_svc_lib(Some(skipped_lib)),
+                "expected Fast-SVC skip for {}",
+                String::from_utf8_lossy(skipped_lib)
             );
         }
 

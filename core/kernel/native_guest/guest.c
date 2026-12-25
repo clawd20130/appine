@@ -17,12 +17,20 @@
 #include <stdint.h>
 
 /* ---- AArch64 Linux syscall numbers ---- */
+#define SYS_io_getevents    4
+#define SYS_epoll_pwait     22
+#define SYS_dup3            24
+#define SYS_fcntl           25
+#define SYS_flock           32
 #define SYS_close           57
 #define SYS_read            63
 #define SYS_write           64
 #define SYS_pread64         67
+#define SYS_pselect6        72
+#define SYS_ppoll           73
 #define SYS_exit            93
 #define SYS_exit_group      94
+#define SYS_waitid          95
 #define SYS_set_tid_address 96
 #define SYS_futex           98
 #define SYS_set_robust_list 99
@@ -34,8 +42,10 @@
 #define SYS_sched_yield     124
 #define SYS_tgkill          131
 #define SYS_sigaltstack     132
+#define SYS_rt_sigsuspend   133
 #define SYS_rt_sigaction    134
 #define SYS_rt_sigprocmask  135
+#define SYS_rt_sigtimedwait 137
 #define SYS_rt_sigreturn    139
 #define SYS_prctl           167
 #define SYS_getcpu          168
@@ -47,6 +57,11 @@
 #define SYS_getgid          176
 #define SYS_getegid         177
 #define SYS_gettid          178
+#define SYS_mq_timedreceive 183
+#define SYS_msgrcv          188
+#define SYS_semtimedop      192
+#define SYS_semop           193
+#define SYS_accept          202
 #define SYS_sendmsg         211
 #define SYS_recvmsg         212
 #define SYS_brk             214
@@ -56,13 +71,21 @@
 #define SYS_mmap            222
 #define SYS_mprotect        226
 #define SYS_madvise         233
+#define SYS_accept4         242
+#define SYS_wait4           260
 #define SYS_prlimit64       261
 #define SYS_seccomp         277
 #define SYS_membarrier      283
+#define SYS_io_pgetevents   292
 #define SYS_rseq            293
+#define SYS_io_uring_enter  426
 #define SYS_clone3          435
-#define SYS_dup3            24
 #define SYS_close_range     436
+#define SYS_epoll_pwait2    441
+
+#define WNOHANG             1ULL
+#define F_SETLKW            7ULL
+#define F_OFD_SETLKW        38ULL
 
 /* ---- Linux ABI constants ---- */
 #define THREAD_CTX_HEADER_SIZE 4096ULL
@@ -468,6 +491,27 @@ __attribute__((visibility("hidden"))) struct ThreadCtx *g_altstacks[NATIVE_MAX_S
 __attribute__((visibility("hidden"))) struct ThreadCtx *g_tid_hint[256];
 __attribute__((visibility("hidden"))) uint32_t g_ever_multithreaded;
 __attribute__((visibility("hidden"))) uint32_t g_has_sme;
+static uint64_t g_spin_active_ticks;
+static uint64_t g_spin_short_ticks;
+
+static inline uint64_t read_cntvct(void) {
+    uint64_t v;
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t read_cntfrq(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+
+static uint64_t spin_ticks_for_us(uint64_t frq, uint64_t us) {
+    uint64_t q = frq / 1000000ULL;
+    uint64_t r = frq % 1000000ULL;
+    uint64_t ticks = q * us + (r * us) / 1000000ULL;
+    return (ticks < 16ULL) ? 16ULL : ticks;
+}
 
 static uint32_t g_mem_lock;
 static uint32_t g_ctrl_lock;
@@ -1318,8 +1362,8 @@ static void clone_child_entry(void *arg) {
     jump_guest_regs(&ctx->fast_frame.regs);
 }
 
-/* ---- Adaptive short-spin-then-futex RPC round-trip ---- */
-static void rpc_exchange(struct NativeSlot *slot) {
+/* ---- Adaptive CNTVCT_EL0 time-bounded short-spin-then-futex RPC round-trip ---- */
+static void rpc_exchange(struct NativeSlot *slot, uint64_t spin_ticks) {
     __atomic_store_n(&slot->state, SLOT_REQ_READY, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&slot->host_wait, __ATOMIC_SEQ_CST) != 0) {
@@ -1327,12 +1371,20 @@ static void rpc_exchange(struct NativeSlot *slot) {
     }
 
     for (;;) {
-        /* Adaptive short spin (~25-40 us) for ~1.45 us syscall round-trips */
-        for (int i = 0; i < 2000; i++) {
-            if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
-                return;
+        if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
+            return;
+        }
+        uint64_t deadline = read_cntvct() + spin_ticks;
+        for (;;) {
+            for (int i = 0; i < 16; i++) {
+                if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
+                    return;
+                }
+                __asm__ volatile("yield" ::: "memory");
             }
-            __asm__ volatile("yield" ::: "memory");
+            if ((int64_t)(read_cntvct() - deadline) >= 0) {
+                break;
+            }
         }
         __atomic_store_n(&slot->guest_wait, 1, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1342,6 +1394,55 @@ static void rpc_exchange(struct NativeSlot *slot) {
         }
         sc6(SYS_futex, (long)&slot->state, FUTEX_WAIT, SLOT_REQ_READY, 0, 0, 0);
         __atomic_store_n(&slot->guest_wait, 0, __ATOMIC_RELAXED);
+        spin_ticks = g_spin_short_ticks;
+    }
+}
+
+static int guest_timespec_is_zero(struct ThreadCtx *tctx, uint64_t ts_va) {
+    if (ts_va == 0 || !in_guest_va(ts_va, 16)) return 0;
+    uint64_t ts[2];
+    return safe_copy_from_guest(tctx, ts, (const void *)(uintptr_t)ts_va, sizeof(ts)) == 0 &&
+           ts[0] == 0 && ts[1] == 0;
+}
+
+static uint64_t spin_ticks_for_rpc(struct ThreadCtx *tctx, uint32_t op, uint64_t nr,
+                                   uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    if (op == RPC_VFORK_WAIT) {
+        return g_spin_short_ticks;
+    }
+    if (op != RPC_SYSCALL) {
+        return g_spin_active_ticks;
+    }
+    switch (nr) {
+    case SYS_epoll_pwait:
+        return ((int32_t)a3 == 0) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_epoll_pwait2:
+        return guest_timespec_is_zero(tctx, a3) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_ppoll:
+        return guest_timespec_is_zero(tctx, a2) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_pselect6:
+        return guest_timespec_is_zero(tctx, a4) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_wait4:
+        return (a2 & WNOHANG) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_waitid:
+        return (a3 & WNOHANG) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_fcntl:
+        return (a1 == F_SETLKW || a1 == F_OFD_SETLKW) ? g_spin_short_ticks : g_spin_active_ticks;
+    case SYS_flock:
+    case SYS_rt_sigsuspend:
+    case SYS_rt_sigtimedwait:
+    case SYS_accept:
+    case SYS_accept4:
+    case SYS_io_getevents:
+    case SYS_io_pgetevents:
+    case SYS_mq_timedreceive:
+    case SYS_msgrcv:
+    case SYS_semop:
+    case SYS_semtimedop:
+    case SYS_io_uring_enter:
+        return g_spin_short_ticks;
+    default:
+        return g_spin_active_ticks;
     }
 }
 
@@ -1368,7 +1469,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     save_regs_to_slot(slot, regs);
 
     for (;;) {
-        rpc_exchange(slot);
+        rpc_exchange(slot, spin_ticks_for_rpc(tctx, op, nr, a1, a2, a3, a4));
         uint32_t action = slot->action;
         uint64_t ret = slot->ret;
         uint32_t aux_u32 = slot->aux_u32;
@@ -2429,6 +2530,10 @@ void guest_helper_main(uint64_t *init_sp) {
 
     g_has_sme = (hwcap2 & HWCAP2_SME_BIT) ? 1u : 0u;
     g_ever_multithreaded = 0u;
+    uint64_t cntfrq = read_cntfrq();
+    if (cntfrq == 0) cntfrq = 19200000ULL;
+    g_spin_active_ticks = spin_ticks_for_us(cntfrq, 40ULL);
+    g_spin_short_ticks = spin_ticks_for_us(cntfrq, 5ULL);
 
     /* Close any extra fds >= 5 opened by /system/bin/linker64 (e.g. ZipArchiveCache APK fd)
      * while preserving 0..2, NATIVE_FD_SHM (3), and NATIVE_FD_CTRL (4). */

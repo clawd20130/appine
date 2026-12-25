@@ -860,6 +860,7 @@ pub(crate) struct NativeLoadSeg {
     pub file_off: u64,
     pub filesz: u64,
     pub prot: u32,
+    pub is_interp: bool,
     pub host_file: Option<Arc<File>>,
     pub fallback_bytes: Option<Vec<u8>>,
 }
@@ -911,7 +912,7 @@ impl<'a> Prepared<'a> {
         exe.check_native_page_size(host_page, main_bias)?;
 
         let mut segments = Vec::new();
-        let mut push_segs = |elf: &Elf<'_>, bias: u64| -> Result<(), LoadError> {
+        let mut push_segs = |elf: &Elf<'_>, bias: u64, is_interp: bool| -> Result<(), LoadError> {
             for s in &elf.segments {
                 let vaddr = bias
                     .checked_add(s.vaddr)
@@ -938,6 +939,7 @@ impl<'a> Prepared<'a> {
                     file_off: s.offset as u64,
                     filesz: s.filesz as u64,
                     prot: s.prot,
+                    is_interp,
                     host_file,
                     fallback_bytes,
                 });
@@ -945,7 +947,7 @@ impl<'a> Prepared<'a> {
             Ok(())
         };
 
-        push_segs(exe, main_bias)?;
+        push_segs(exe, main_bias, false)?;
         let (main_code, main_data) = exe.code_and_data(main_bias);
         let main_entry = main_bias
             .checked_add(exe.entry)
@@ -989,7 +991,7 @@ impl<'a> Prepared<'a> {
                 ));
             }
             interp.check_native_page_size(host_page, ibias)?;
-            push_segs(&interp, ibias)?;
+            push_segs(&interp, ibias, true)?;
             interp_base = ibias;
             interp_path = Some(path.clone());
             interp_range = Some((istart, iend));

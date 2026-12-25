@@ -413,9 +413,15 @@ pub(super) fn mmap(
                     off,
                     label_owned,
                     Some(mapping),
+                    false,
                 )?;
             } else if let Some((host_fd, off, may_write)) = file {
                 let readonly_only = shared_map && (!may_write || deny_write);
+                let scan_fast_svc = (prot & prot::EXEC) != 0
+                    && !shared_map
+                    && crate::native::should_scan_fast_svc_lib(
+                        label_owned.as_ref().and_then(|(n, _)| n.as_deref()),
+                    );
                 nt.stage_map_fd(
                     host_fd,
                     readonly_only,
@@ -426,6 +432,7 @@ pub(super) fn mmap(
                     off,
                     label_owned,
                     None,
+                    scan_fast_svc,
                 )?;
             } else if shared_map && deny_write {
                 // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
@@ -456,6 +463,7 @@ pub(super) fn mmap(
                     0,
                     label_owned,
                     None,
+                    false,
                 )?;
             } else {
                 nt.stage_map_anon(addr, len, prot, flags);

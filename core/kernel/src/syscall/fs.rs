@@ -11374,21 +11374,58 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
     } else {
         len
     };
-    let result = if len == 0 {
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
-    } else if tmpfs.is_some() && !zero {
-        // Reserve guest quota while leaving host holes sparse. On ext4, readahead into an
-        // unwritten extent can make SEEK_DATA and overlay copy-up see an untouched page.
-        if !keep && end > size {
-            host.set_len(end).map_err(host_errno)?;
-        }
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+    let can_unlock = mode == 0
+        && tmpfs.is_none()
+        && len >= IO_CHUNK as u64
+        && logical.is_none()
+        && !cx.kr().seals.contains_key(&ino);
+    let cloned_host = if can_unlock {
+        host.try_clone().ok()
     } else {
-        appine_hal::fallocate(fd, mode as i32, offset, len)
+        None
     };
+    let (result, unlocked) = if let Some(cloned) = cloned_host {
+        drop(f);
+        drop(vfs);
+        let res = cx.unlocked(move || {
+            appine_hal::fallocate(std::os::fd::AsRawFd::as_raw_fd(&cloned), 0, offset, len)
+        });
+        (res, true)
+    } else {
+        let res = if len == 0 {
+            appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        } else if tmpfs.is_some() && !zero {
+            // Reserve guest quota while leaving host holes sparse. On ext4, readahead into an
+            // unwritten extent can make SEEK_DATA and overlay copy-up see an untouched page.
+            if !keep && end > size {
+                host.set_len(end).map_err(host_errno)?;
+            }
+            appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        } else {
+            appine_hal::fallocate(fd, mode as i32, offset, len)
+        };
+        drop(f);
+        drop(vfs);
+        (res, false)
+    };
+    let f = file.borrow();
+    let FileKind::Regular {
+        ino, file: host, ..
+    } = &f.kind
+    else {
+        unreachable!("checked Regular above");
+    };
+    let ino = *ino;
+    let vfs = cx.vfs()?;
     match result {
         Ok(()) => {}
         Err(e) if e == Errno::EOPNOTSUPP.0 => {
+            if unlocked {
+                // Re-validate flags, RLIMIT_FSIZE, and seals after releasing the BKL.
+                reject_flags(file_inode_flags(cx, &f)?, forbidden)?;
+                check_fsize(cx, end)?;
+                check_seals(cx, &f, false, |s| s.max(end))?;
+            }
             if zero {
                 let zeros = vec![0u8; IO_CHUNK];
                 let mut pos = offset;
@@ -11398,7 +11435,13 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
                     pos += n as u64;
                 }
             }
-            if !keep && end > size {
+            let cur_size = if unlocked {
+                let cur_host_size = host.metadata().map_err(host_errno)?.len();
+                cur_host_size.max(vfs.memfd_size(ino).unwrap_or(0))
+            } else {
+                size
+            };
+            if !keep && end > cur_size {
                 host.set_len(end).map_err(host_errno)?;
             }
         }
