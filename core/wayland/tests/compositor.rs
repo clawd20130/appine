@@ -3833,6 +3833,141 @@ fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_syn
     comp.stop();
 }
 
+#[test]
+fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
+    use wp_presentation_feedback::{EVT_PRESENTED, KIND_VSYNC};
+
+    let decode_mode = |evs: &[Event], oid: u32| -> Vec<(u32, i32, i32, i32)> {
+        evs.iter()
+            .filter(|e| e.object_id == oid && e.opcode == wl_output::EVT_MODE)
+            .map(|e| {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&e.payload, &mut q);
+                (
+                    dec.u32().unwrap(),
+                    dec.i32().unwrap(),
+                    dec.i32().unwrap(),
+                    dec.i32().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    let sink = MockSink::new();
+    let comp = Compositor::new(OutputConfig::new(1264, 2650, 240), sink);
+    comp.set_presenting(true);
+
+    let mut c1 = TestClient::connect(&comp);
+    let g1 = c1.bind_all_globals();
+    let (surf, _xs, tl, ..) = c1.create_configured_toplevel(&g1, "refresh", "refresh", None);
+    let (_pool, buf, _) = c1.create_shm_buffer(
+        g1.shm,
+        64,
+        64,
+        wl_shm::FORMAT_XRGB8888,
+        [10, 20, 30, 0],
+        true,
+    );
+    c1.attach_and_commit(surf, buf, None);
+    let _ = c1.roundtrip();
+
+    // Unchanged or invalid (0) refresh rates are no-ops.
+    comp.set_output_refresh_mhz(0);
+    comp.set_output_refresh_mhz(60_000);
+    let noop_evs = c1.roundtrip();
+    assert!(decode_mode(&noop_evs, g1.output).is_empty());
+    assert!(
+        !noop_evs
+            .iter()
+            .any(|e| e.object_id == g1.output && e.opcode == wl_output::EVT_DONE)
+    );
+
+    // Updating to 120_000 mHz emits wl_output.mode + wl_output.done without reconfiguring toplevels.
+    comp.set_output_refresh_mhz(120_000);
+    let evs1 = c1.roundtrip();
+    assert_eq!(
+        decode_mode(&evs1, g1.output),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            1264,
+            2650,
+            120_000
+        )]
+    );
+    assert!(
+        evs1.iter()
+            .any(|e| e.object_id == g1.output && e.opcode == wl_output::EVT_DONE)
+    );
+    assert!(
+        !evs1
+            .iter()
+            .any(|e| e.object_id == tl && e.opcode == xdg_toplevel::EVT_CONFIGURE)
+    );
+
+    // Newly-bound wl_output clients immediately receive 120_000 mHz.
+    let mut c2 = TestClient::connect(&comp);
+    let reg2 = c2.alloc_id();
+    let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
+    get_reg.u32(reg2);
+    c2.send(get_reg);
+    let reg_evs = c2.roundtrip();
+    let (out_name, out_ver) = reg_evs
+        .iter()
+        .find_map(|ev| {
+            if ev.object_id == reg2 && ev.opcode == wl_registry::EVT_GLOBAL {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&ev.payload, &mut q);
+                let name = dec.u32().unwrap();
+                let iface = dec.string().unwrap();
+                let ver = dec.u32().unwrap();
+                (iface == "wl_output").then_some((name, ver))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let new_out = c2.alloc_id();
+    let mut bind = WireEncoder::new(reg2, wl_registry::REQ_BIND);
+    bind.u32(out_name)
+        .string("wl_output")
+        .u32(out_ver.min(4))
+        .u32(new_out);
+    c2.send(bind);
+    let new_out_evs = c2.roundtrip();
+    assert_eq!(
+        decode_mode(&new_out_evs, new_out),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            1264,
+            2650,
+            120_000
+        )]
+    );
+
+    // wp_presentation.presented reports 8_333_333 ns (1_000_000_000_000 / 120_000).
+    let fb = c1.alloc_id();
+    let mut req = WireEncoder::new(g1.presentation, wp_presentation::REQ_FEEDBACK);
+    req.u32(surf).u32(fb);
+    c1.send(req);
+    c1.attach_and_commit(surf, buf, None);
+    let _ = c1.roundtrip();
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 5, nsec: 100 }),
+    );
+    let pres_evs = c1.roundtrip();
+    let presented = pres_evs
+        .iter()
+        .find(|e| e.object_id == fb && e.opcode == EVT_PRESENTED)
+        .unwrap();
+    let mut q = VecDeque::new();
+    let mut dec = WireDecoder::new(&presented.payload, &mut q);
+    let args: Vec<u32> = (0..7).map(|_| dec.u32().unwrap()).collect();
+    assert_eq!(args, vec![0, 5, 100, 8_333_333, 0, 0, KIND_VSYNC]);
+
+    comp.stop();
+}
+
 // ---- zwp_pointer_constraints_v1 / zwp_relative_pointer_manager_v1 ----
 
 impl TestClient {

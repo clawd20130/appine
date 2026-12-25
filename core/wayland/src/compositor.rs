@@ -184,6 +184,12 @@ impl Compositor {
         self.inner.deliver_effects(effects);
     }
 
+    /// Updates the virtual output refresh rate in millihertz (ignoring `0` or unchanged values),
+    /// emitting `wl_output.mode` + `wl_output.done` to all bound `wl_output` globals.
+    pub fn set_output_refresh_mhz(&self, refresh_mhz: u32) {
+        lock_unpoisoned(&self.inner.state).set_output_refresh_mhz(refresh_mhz);
+    }
+
     /// Captures an immutable snapshot of all currently visible committed layers in back-to-front
     /// order.
     pub fn snapshot(&self) -> SceneSnapshot {

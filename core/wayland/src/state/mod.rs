@@ -701,6 +701,18 @@ impl ClientState {
         }
     }
 
+    fn send_output_mode(&self, output_id: u32, version: u32, cfg: OutputConfig) {
+        let mut mode = WireEncoder::new(output_id, wl_output::EVT_MODE);
+        mode.u32(wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED)
+            .i32(cfg.physical_width as i32)
+            .i32(cfg.physical_height as i32)
+            .i32(cfg.refresh_mhz as i32);
+        self.send(mode);
+        if version >= 2 {
+            self.send(WireEncoder::new(output_id, wl_output::EVT_DONE));
+        }
+    }
+
     /// Answers `wp_presentation_feedback` `fb_id` with `sync_output` (one per bound `wl_output`) +
     /// `presented(time, refresh_ns)` when `presented` is `Some`, else `discarded`, then destroys it.
     fn send_presentation_feedback(&mut self, fb_id: u32, presented: Option<(PresentTime, u32)>) {

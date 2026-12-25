@@ -8,6 +8,8 @@ import android.content.ServiceConnection
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -16,6 +18,7 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.Surface
@@ -76,6 +79,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private val main = Handler(Looper.getMainLooper())
     private var service: TerminalService? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListening = false
     private var clipboardManager: ClipboardManager? = null
     private var clipboardListening = false
     private var bound = false
@@ -84,6 +89,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private var attachedMachine = 0L
+    private var lastRefreshMhz = 0
+    private var lastSurfaceFrameRateHz = 0f
     private var vsyncPosted = false
     private var toolbarExpanded = true
     private var appliedSecure = false
@@ -96,6 +103,17 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var hostClipboardActive = false
     private var activeDialog: AlertDialog? = null
     private var noticeToast: Toast? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (isFinishing || isDestroyed) return
+            if (display?.displayId != displayId) return
+            requestPreferredDisplayMode()
+            syncDisplayRefreshRate()
+        }
+    }
 
     private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
         main.post {
@@ -145,6 +163,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             activeSurface = null
             surfaceWidth = 0
             surfaceHeight = 0
+            lastSurfaceFrameRateHz = 0f
         }
     }
 
@@ -178,7 +197,11 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             isAppearanceLightNavigationBars = false
         }
 
+        displayManager = getSystemService(DisplayManager::class.java)
         clipboardManager = getSystemService(ClipboardManager::class.java)
+        requestPreferredDisplayMode()
+        displayManager?.registerDisplayListener(displayListener, main)
+        displayListening = true
         directTouch = Settings.displayDirectTouch(this)
         displayScale = Settings.displayScale(this)
 
@@ -312,6 +335,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     override fun onResume() {
         super.onResume()
         resumed = true
+        requestPreferredDisplayMode()
+        syncDisplayRefreshRate()
         syncSurfaceSecurity()
         registerClipboardListener()
         if (Privacy.locked(this)) {
@@ -358,6 +383,10 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     override fun onDestroy() {
         main.removeCallbacks(fadeToolbar)
+        if (displayListening) {
+            displayManager?.unregisterDisplayListener(displayListener)
+            displayListening = false
+        }
         unregisterClipboardListener()
         dismissActiveDialog()
         clearHostClipboardOffer()
@@ -527,7 +556,68 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         activeSurface = null
         surfaceWidth = 0
         surfaceHeight = 0
+        lastSurfaceFrameRateHz = 0f
         installSurfaceView(secure)
+    }
+
+    private fun preferredDisplayMode(): Display.Mode? {
+        val d = display ?: return null
+        val current = d.mode
+        val supported = d.supportedModes
+        if (supported.isEmpty()) return null
+        val candidates = supported.map { toModeCandidate(it) }
+        val bestId = selectPreferredDisplayModeId(toModeCandidate(current), candidates)
+            ?: return null
+        return supported.firstOrNull { it.modeId == bestId }
+    }
+
+    private fun toModeCandidate(mode: Display.Mode): DisplayModeCandidate {
+        val hasSeamlessGroup = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            mode.alternativeRefreshRates.isNotEmpty()
+        return DisplayModeCandidate(
+            modeId = mode.modeId,
+            physicalWidth = mode.physicalWidth,
+            physicalHeight = mode.physicalHeight,
+            refreshRate = mode.refreshRate,
+            hasSeamlessGroup = hasSeamlessGroup,
+        )
+    }
+
+    private fun requestPreferredDisplayMode() {
+        val best = preferredDisplayMode() ?: return
+        val lp = window.attributes
+        if (lp.preferredDisplayModeId != best.modeId) {
+            lp.preferredDisplayModeId = best.modeId
+            window.attributes = lp
+        }
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface) {
+        if (!surface.isValid) return
+        val targetHz = preferredDisplayMode()?.refreshRate ?: display?.refreshRate ?: return
+        if (!targetHz.isFinite() || targetHz <= 0f) return
+        if (lastSurfaceFrameRateHz == targetHz) return
+        lastSurfaceFrameRateHz = targetHz
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.setFrameRate(
+                targetHz,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+            )
+        } else {
+            surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        }
+    }
+
+    private fun syncDisplayRefreshRate(machine: Long = activeMachine()) {
+        activeSurface?.let { applySurfaceFrameRate(it) }
+        if (machine == 0L) return
+        val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
+        if (mhz <= 0) return
+        if (mhz != lastRefreshMhz || attachedMachine != machine) {
+            lastRefreshMhz = mhz
+            Native.displaySetRefreshRate(machine, mhz)
+        }
     }
 
     private fun attachSurfaceIfReady() {
@@ -542,6 +632,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             attachedMachine = 0L
         }
         attachedMachine = m
+        syncDisplayRefreshRate(m)
         Native.displaySetCursorVisible(m, !directTouch)
         Native.displayAttachSurface(
             m,
@@ -556,6 +647,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun detachSurface() {
         cancelVsync()
+        lastRefreshMhz = 0
         val m = attachedMachine
         if (m != 0L) {
             attachedMachine = 0L
@@ -911,6 +1003,40 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         private const val TOOLBAR_IDLE_ALPHA = 0.4f
         private const val TOOLBAR_IDLE_MS = 3_000L
         private const val TOOLBAR_FADE_MS = 250L
+
+        internal data class DisplayModeCandidate(
+            val modeId: Int,
+            val physicalWidth: Int,
+            val physicalHeight: Int,
+            val refreshRate: Float,
+            val hasSeamlessGroup: Boolean = false,
+        )
+
+        /**
+         * Selects the mode ID with the highest refresh rate matching [current]'s physical
+         * dimensions, preferring modes in a seamless-switching group (when any exist) so OEM
+         * non-seamless modes (e.g. game-only 165 Hz) do not trigger a fallback to a lower rate.
+         */
+        internal fun selectPreferredDisplayModeId(
+            current: DisplayModeCandidate,
+            supported: List<DisplayModeCandidate>,
+        ): Int? {
+            val matching = supported.filter {
+                it.physicalWidth == current.physicalWidth &&
+                    it.physicalHeight == current.physicalHeight &&
+                    it.refreshRate.isFinite() &&
+                    it.refreshRate > 0f
+            }
+            if (matching.isEmpty()) return null
+            val pool = matching.filter { it.hasSeamlessGroup }.ifEmpty { matching }
+            return pool.maxByOrNull { it.refreshRate }?.modeId
+        }
+
+        /** Converts a display refresh rate in Hz to Wayland millihertz, or `0` if invalid. */
+        internal fun refreshRateToMhz(refreshRateHz: Float): Int {
+            if (!refreshRateHz.isFinite() || refreshRateHz <= 0f) return 0
+            return (refreshRateHz * 1000f).roundToInt().coerceIn(1_000, 1_000_000)
+        }
 
         /** Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting code points. */
         internal fun truncateUtf8(text: String, maxBytes: Int): String {

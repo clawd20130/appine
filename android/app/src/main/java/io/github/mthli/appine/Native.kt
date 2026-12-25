@@ -283,6 +283,10 @@ internal object Native {
     @JvmStatic
     external fun displaySetScale(machine: Long, scaleOverride: Float)
 
+    /** Updates the active display refresh rate in millihertz (e.g. `120_000` for 120 Hz). */
+    @JvmStatic
+    external fun displaySetRefreshRate(machine: Long, refreshMhz: Int)
+
     /** Returns mapped Wayland toplevel summaries as `id\ttitle\tappId\tactive`, or null. */
     @JvmStatic
     external fun displayWindows(machine: Long): Array<String>?

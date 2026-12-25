@@ -1275,6 +1275,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetScale<'l>(
     })
 }
 
+/// Updates the reported display refresh rate in millihertz (ignoring `<= 0`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetRefreshRate<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    refresh_mhz: jint,
+) {
+    guarded!("Native.displaySetRefreshRate", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_refresh_rate(refresh_mhz);
+        }
+    })
+}
+
 /// Returns mapped Wayland toplevel windows as `id\ttitle\tappId\tactive` (`1` or `0`), or null
 /// when display support is unavailable.
 #[unsafe(no_mangle)]

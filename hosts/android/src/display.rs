@@ -326,6 +326,7 @@ struct SurfaceMetrics {
     height_px: i32,
     density: f32,
     scale_override: f32,
+    refresh_mhz: u32,
 }
 
 impl Default for SurfaceMetrics {
@@ -335,6 +336,7 @@ impl Default for SurfaceMetrics {
             height_px: 1920,
             density: 2.0,
             scale_override: 0.0,
+            refresh_mhz: OutputConfig::default().refresh_mhz,
         }
     }
 }
@@ -564,14 +566,15 @@ impl AndroidDisplay {
         };
         let w = width_px.max(1);
         let h = height_px.max(1);
-        {
+        let refresh_mhz = {
             let mut m = lock_unpoisoned(&self.shared.metrics);
             m.width_px = w;
             m.height_px = h;
             m.density = density;
             m.scale_override = scale_override;
-        }
-        let cfg = compute_output_config(w, h, density, scale_override);
+            m.refresh_mhz
+        };
+        let cfg = compute_output_config(w, h, density, scale_override).with_refresh_mhz(refresh_mhz);
         self.compositor.set_output(cfg);
         self.compositor.set_presenting(true);
 
@@ -632,8 +635,20 @@ impl AndroidDisplay {
             guard.scale_override = scale_override;
             *guard
         };
-        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override);
+        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override)
+            .with_refresh_mhz(m.refresh_mhz);
         self.compositor.set_output(cfg);
+    }
+
+    /// Updates the reported display refresh rate in millihertz (ignoring `<= 0`) and notifies
+    /// connected Wayland clients via `wl_output.mode` + `wl_output.done`.
+    pub fn set_refresh_rate(&self, refresh_mhz: i32) {
+        if refresh_mhz <= 0 {
+            return;
+        }
+        let mhz = (refresh_mhz as u32).clamp(1_000, 1_000_000);
+        lock_unpoisoned(&self.shared.metrics).refresh_mhz = mhz;
+        self.compositor.set_output_refresh_mhz(mhz);
     }
 
     pub fn windows(&self) -> Vec<WindowSummary> {
