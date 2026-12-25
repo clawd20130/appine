@@ -65,6 +65,7 @@ mod watchdog;
 pub use appine_engine::DbtStats;
 pub use appine_hal::net::Route as HostRoute;
 pub use bug::{KillReason, KillReport};
+pub use direct_arena::is_supported as direct_arena_supported;
 pub use inittab::Power;
 pub use loader::LoadError;
 pub use machine::{HostPoll, Machine, MachineOptions, SHUTDOWN_TIMEOUT, Stdio, run};

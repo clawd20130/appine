@@ -1893,9 +1893,7 @@ impl Mm {
 
     #[inline]
     pub(crate) fn any_user_in_guest(&self) -> bool {
-        self.users
-            .iter()
-            .any(|u| u.in_guest.load(Ordering::SeqCst))
+        self.users.iter().any(|u| u.in_guest.load(Ordering::SeqCst))
     }
 
     /// Cleanly demotes this address space off its Direct Arena back to soft-MMU (quiescing any
@@ -1924,8 +1922,7 @@ impl Mm {
         if !self.is_free(start, len) {
             return Err(Errno::EEXIST);
         }
-        let (region, host) =
-            self.private_anonymous_for_mm(len, prot, prot & prot::WRITE != 0)?;
+        let (region, host) = self.private_anonymous_for_mm(len, prot, prot & prot::WRITE != 0)?;
         self.insert(
             start,
             len,
@@ -2250,10 +2247,9 @@ impl Mm {
         if self.code_space.is_none() {
             self.disk_cache = disk_cache.cloned();
             if self.direct_arena_eligible && self.direct_arena.is_none() {
-                let fits_arena = self
-                    .vmas
-                    .last_key_value()
-                    .is_none_or(|(&s, v)| s.saturating_add(v.len) <= crate::direct_arena::ARENA_SIZE);
+                let fits_arena = self.vmas.last_key_value().is_none_or(|(&s, v)| {
+                    s.saturating_add(v.len) <= crate::direct_arena::ARENA_SIZE
+                });
                 if fits_arena {
                     let lease = match arenas.as_deref_mut() {
                         Some(owners) => owners.acquire_or_evict(self.id),
@@ -2354,12 +2350,17 @@ impl Mm {
     /// `(s, v)` with `guest_prot`. Returns `None` if this VMA cannot be coherently mirrored.
     fn arena_vma_fd(v: &Vma, s: u64, lo: u64, guest_prot: u32) -> Option<(i32, u64, bool)> {
         use std::os::fd::AsRawFd;
-        if v.reserved() || v.foreign() || v.region.gpu.is_some() || v.fill.is_some() || v.tmpfs().is_some() {
+        if v.reserved()
+            || v.foreign()
+            || v.region.gpu.is_some()
+            || v.fill.is_some()
+            || v.tmpfs().is_some()
+        {
             return None;
         }
         if let Some(backing) = &v.region.arena_backing {
-            let region_delta = (v.host.as_ptr() as usize)
-                .checked_sub(v.region.base.as_ptr() as usize)? as u64;
+            let region_delta =
+                (v.host.as_ptr() as usize).checked_sub(v.region.base.as_ptr() as usize)? as u64;
             let fd_off = backing.base_offset + region_delta + (lo - s);
             return Some((backing.fd.as_raw_fd(), fd_off, backing.shared));
         }
@@ -2367,9 +2368,7 @@ impl Mm {
             let (fd, file_off) = v.file.as_ref()?;
             return Some((fd.as_raw_fd(), file_off + (lo - s), true));
         }
-        if v.backing == Backing::PrivateFile
-            && !v.written.get()
-            && (guest_prot & prot::WRITE == 0)
+        if v.backing == Backing::PrivateFile && !v.written.get() && (guest_prot & prot::WRITE == 0)
         {
             let (fd, file_off) = v.file.as_ref()?;
             return Some((fd.as_raw_fd(), file_off + (lo - s), false));
@@ -5655,9 +5654,7 @@ impl Mm {
             }
             v.region.note_used(host, added as usize);
             let prefill_p = v.prefill_prot();
-            if let Err(e) =
-                Self::map_pages(&mut self.mmu, end, host, added, prefill_p, shared)
-            {
+            if let Err(e) = Self::map_pages(&mut self.mmu, end, host, added, prefill_p, shared) {
                 if v.prot & prot::EXEC != 0 {
                     self.code_ranges.push((end, added));
                     self.exec_changes.mark_full();
@@ -6504,7 +6501,8 @@ impl Mm {
                 // Establish the correct backing under the old permissions before exposing any
                 // new permission, including when fork left a PROT_NONE borrower without a PTE.
                 if new != 0
-                    && let Err(e) = Self::cow_entries(&self.mmu, &cow, s, v, &pages, old & !prot::WRITE)
+                    && let Err(e) =
+                        Self::cow_entries(&self.mmu, &cow, s, v, &pages, old & !prot::WRITE)
                 {
                     loop_err = Some(e);
                     break;
@@ -6582,13 +6580,12 @@ impl Mm {
                     self.arena_unmirror(s, v.len);
                     continue;
                 }
-                let eff = if (v.backing == Backing::Anonymous && !v.written.get())
-                    || v.pages.is_some()
-                {
-                    new_p & !prot::WRITE
-                } else {
-                    new_p
-                };
+                let eff =
+                    if (v.backing == Backing::Anonymous && !v.written.get()) || v.pages.is_some() {
+                        new_p & !prot::WRITE
+                    } else {
+                        new_p
+                    };
                 if was_none {
                     let eager = v.arena_eager_len(eff);
                     if eager != 0 {
@@ -12620,12 +12617,7 @@ impl HostRegion {
         })
     }
 
-    fn memfd(
-        base: NonNull<u8>,
-        len: usize,
-        fd: Arc<OwnedFd>,
-        full: bool,
-    ) -> Arc<HostRegion> {
+    fn memfd(base: NonNull<u8>, len: usize, fd: Arc<OwnedFd>, full: bool) -> Arc<HostRegion> {
         let (used_start, used_end) = if full { (0, len) } else { (len, 0) };
         Arc::new(HostRegion {
             return_to: None,
@@ -12757,9 +12749,17 @@ pub(crate) struct SharedMemory {
 
 impl SharedMemory {
     /// Creates zeroed memory, its length rounded up to a page.
+    #[cfg(test)]
     pub fn new(len: u64) -> Result<SharedMemory, Errno> {
+        Self::new_with_arena(len, false)
+    }
+
+    /// Creates zeroed memory, using `memfd` backing when `direct_arena` is enabled on a 4 KiB-page
+    /// host so attached processes can mirror the segment into their Direct Arena.
+    pub fn new_with_arena(len: u64, direct_arena: bool) -> Result<SharedMemory, Errno> {
         let len = page_up(len).ok_or(Errno::ENOMEM)?;
-        let (region, _) = if crate::direct_arena::enabled_global()
+        let (region, _) = if direct_arena
+            && crate::direct_arena::host_page_eligible()
             && let Ok(host_len) = usize::try_from(len)
             && let Ok((fd, base)) = crate::direct_arena::alloc_memfd_region(host_len)
         {

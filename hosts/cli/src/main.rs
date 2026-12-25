@@ -47,6 +47,7 @@ const USAGE: &str = "usage: appine-run [options] [--] <program> [args...]
 
   --tier 0             run in the interpreter (default)
   --tier 1             run in the dynamic binary translator (aarch64 Linux hosts only)
+  --tier 2             run in the DBT with 32 GiB Direct Arena (4 KiB aarch64 Linux hosts only)
   --rootfs <dir>       resolve <program> in the inode store at <dir>
   --import <tar.gz>    create the inode store at <dir> from a rootfs tarball, then exit
   --export <tar.gz>    export the inode store at <dir> as a backup tarball, then exit
@@ -64,7 +65,7 @@ const USAGE: &str = "usage: appine-run [options] [--] <program> [args...]
   --init               boot by /etc/inittab first (sysinit, wait, once entries; output in
                        /var/log/boot.log) and shut down by it when the program exits or
                        the guest asks to (reboot, halt, poweroff)
-  --stats              print Tier 1 statistics to stderr on exit";
+  --stats              print Tier 1 / Tier 2 statistics to stderr on exit";
 
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -123,6 +124,7 @@ fn main() -> ExitCode {
                 options.tier = match value().as_ref().and_then(|v| v.to_str()) {
                     Some("0") => Tier::Interpreter,
                     Some("1") => Tier::Dbt,
+                    Some("2") => Tier::DirectArena,
                     _ => return usage_error(),
                 };
             }
@@ -275,7 +277,7 @@ fn main() -> ExitCode {
         }
     };
     if let (true, Some(s)) = (stats, report.dbt_stats) {
-        print_stats(&s);
+        print_stats(options.tier, &s);
     }
     match report.status {
         ExitStatus::Exited(code) => ExitCode::from(code as u8),
@@ -360,9 +362,14 @@ fn usage_error() -> ExitCode {
     ExitCode::from(2)
 }
 
-fn print_stats(s: &DbtStats) {
+fn print_stats(tier: Tier, s: &DbtStats) {
     let pct = |n: u64| 100.0 * n as f64 / s.insns.max(1) as f64;
-    eprintln!("appine-run: tier 1 statistics");
+    let label = if tier.uses_direct_arena() {
+        "tier 2"
+    } else {
+        "tier 1"
+    };
+    eprintln!("appine-run: {label} statistics");
     eprintln!("  blocks translated   {:>12}", s.blocks);
     eprintln!("    from templates    {:>12}", s.blocks_shared);
     eprintln!("  guest instructions  {:>12}", s.insns);

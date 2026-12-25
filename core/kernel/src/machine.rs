@@ -149,7 +149,10 @@ impl Machine {
         display: Option<Arc<dyn crate::display::DisplayBackend>>,
     ) -> Result<Machine, RunError> {
         crate::bug::install_panic_hook();
-        if options.tier == Tier::Dbt && !Dbt::is_supported() {
+        if options.tier.uses_dbt() && !Dbt::is_supported() {
+            return Err(RunError::TierUnavailable);
+        }
+        if options.tier.uses_direct_arena() && !crate::direct_arena::is_supported() {
             return Err(RunError::TierUnavailable);
         }
         let vfs = match &options.rootfs {
@@ -174,7 +177,7 @@ impl Machine {
             let mut k = shared.lock();
             if let Some(vfs) = &vfs {
                 vfs.store().guard_with_bkl(shared.id());
-                if options.tier == Tier::Dbt {
+                if options.tier.uses_dbt() {
                     k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(
                         vfs.store().dbt_cache_dir(),
                     )));
@@ -331,8 +334,14 @@ impl Machine {
             Some(vfs) => read_executable(vfs, &offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p),
             None => Err(Errno::ENOENT),
         };
-        let image =
-            loader::load(&mut mm, &file, &args, &mut read_interp).map_err(RunError::Load)?;
+        let image = loader::load_with_arena(
+            &mut mm,
+            &file,
+            &args,
+            k.tier.uses_direct_arena(),
+            &mut read_interp,
+        )
+        .map_err(RunError::Load)?;
         if image.doomed {
             return Err(RunError::Load(loader::LoadError::Malformed(
                 "program image cannot be mapped",

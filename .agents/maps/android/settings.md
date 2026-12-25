@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full refresh; latest change: disabled `settings_gpu_dmabuf` with `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`, with matching change-listener guard)
+> Maintained: 2026-12-25 (targeted verification only since the full refresh; latest change: added experimental Tier 2 Direct Arena option to `settings_tier` on 4 KiB-page devices)
 
 ## Responsibilities
 
@@ -65,7 +65,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 - Terminal group rows (enabled whenever bound):
   - Terminal theme (`settings_theme`, `ChoiceDialog`: `THEME_SYSTEM`, `THEME_DARK`, `THEME_LIGHT`), CJK wide-cell fill (`settings_fill_wide`), Cursor shape (`settings_cursor_style`, `ChoiceDialog`: `CURSOR_BLOCK`, `CURSOR_BAR`, `CURSOR_UNDERLINE`), Blinking cursor (`settings_cursor_blink`), Show tab list button (`settings_show_tab_list`), Volume keys switch tabs (`settings_volume_keys`), and Default English keyboard (`settings_english_keyboard`).
 - Debugging group rows (enabled when `running && sw == null` except export):
-  - Execution mode (`settings_tier`): single-choice Tier 1 / Tier 0 dialog followed by restart confirmation calling `s.setTier`.
+  - Execution mode (`settings_tier`): single-choice Tier 1 / Tier 2 (shown only when `Settings.isTier2Supported()`, i.e. 4 KiB host pages) / Tier 0 dialog via `tierOptions`/`tierLabelRes`/`tierSummaryRes`/`tierRestartMessageRes`, followed by restart confirmation (`tier_2_enable_message` for Tier 2, else `restart_message`) calling `s.setTier`.
   - Graphical display (`settings_gui`): placed above Vulkan GPU; toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGui`.
   - Vulkan GPU (`settings_gpu`): toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpu`; summary switches to `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`.
   - GPU dma-buf (`settings_gpu_dmabuf`): placed below Vulkan GPU; enabled only when `idle && s.gpu && s.gpuAvailable` via shared `gpuDmabufEnabled`/`gpuDmabufSummary` helpers (showing `gpu_dmabuf_requires_gpu` while `Vulkan GPU` is off and `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`, preserving the saved toggle state); the change listener enforces the same guard, and toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpuDmabuf`.

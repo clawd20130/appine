@@ -84,89 +84,15 @@ pub(crate) enum ArenaMirrorOutcome {
     Unmirrorable,
 }
 
-fn parse_toggle(val: &[u8]) -> Option<bool> {
-    let val = val.strip_suffix(b"\0").unwrap_or(val);
-    if val.is_empty() {
-        return None;
-    }
-    if val == b"0" || val.eq_ignore_ascii_case(b"false") || val.eq_ignore_ascii_case(b"off") {
-        return Some(false);
-    }
-    if val == b"1" || val.eq_ignore_ascii_case(b"true") || val.eq_ignore_ascii_case(b"on") {
-        return Some(true);
-    }
-    None
+/// Whether this host has 4 KiB pages (the hard requirement for 1:1 Direct Arena mirroring).
+#[inline]
+pub(crate) fn host_page_eligible() -> bool {
+    appine_hal::page_size() == PAGE_SIZE as usize
 }
 
-#[cfg(target_os = "android")]
-fn android_prop_toggle() -> Option<bool> {
-    unsafe extern "C" {
-        fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
-    }
-    let mut buf = [0u8; 92];
-    let n = unsafe {
-        __system_property_get(
-            c"debug.appine.direct_arena".as_ptr(),
-            buf.as_mut_ptr().cast(),
-        )
-    };
-    if n <= 0 {
-        return None;
-    }
-    parse_toggle(&buf[..n as usize])
-}
-
-#[cfg(not(target_os = "android"))]
-fn android_prop_toggle() -> Option<bool> {
-    None
-}
-
-fn host_env_toggle() -> Option<bool> {
-    let val = std::env::var_os("APPINE_DIRECT_ARENA")?;
-    parse_toggle(val.as_encoded_bytes())
-}
-
-/// Evaluates whether Direct Arena should be enabled for a process starting with `envp`.
-///
-/// Precedence:
-/// 1. Host page size must be `4096` (hard requirement; 16 KiB hosts always use soft-MMU).
-/// 2. Guest `envp` `APPINE_DIRECT_ARENA=0|1` (allows zero-restart interleaved A/B benchmarks).
-/// 3. Android system property `debug.appine.direct_arena` (0|1).
-/// 4. Host environment variable `APPINE_DIRECT_ARENA` (0|1).
-/// 5. Default: enabled on 4 KiB-page `aarch64` hosts, disabled on non-`aarch64` unless explicitly
-///    requested (allowing unit tests on x86_64 hosts to exercise the arena pool and VMA mirror).
-pub(crate) fn enabled_for_envp(envp: &[Vec<u8>]) -> bool {
-    if appine_hal::page_size() != PAGE_SIZE as usize {
-        return false;
-    }
-    for entry in envp {
-        if let Some(val) = entry.strip_prefix(b"APPINE_DIRECT_ARENA=")
-            && let Some(b) = parse_toggle(val)
-        {
-            return b;
-        }
-    }
-    if let Some(b) = android_prop_toggle() {
-        return b;
-    }
-    if let Some(b) = host_env_toggle() {
-        return b;
-    }
-    cfg!(target_arch = "aarch64")
-}
-
-/// Global enabled check (without a per-process `envp`, e.g., for SysV `SharedMemory` backing).
-pub(crate) fn enabled_global() -> bool {
-    if appine_hal::page_size() != PAGE_SIZE as usize {
-        return false;
-    }
-    if let Some(b) = android_prop_toggle() {
-        return b;
-    }
-    if let Some(b) = host_env_toggle() {
-        return b;
-    }
-    cfg!(target_arch = "aarch64")
+/// Whether this host supports Tier 2 (`Tier::DirectArena`): aarch64 DBT and 4 KiB host pages.
+pub fn is_supported() -> bool {
+    appine_engine::Dbt::is_supported() && host_page_eligible()
 }
 
 struct PoolSlot {
@@ -231,7 +157,11 @@ impl ArenaPool {
             }
         }
         if !self.slots.is_empty() {
-            let bases: Vec<String> = self.slots.iter().map(|s| format!("{:#x}", s.base)).collect();
+            let bases: Vec<String> = self
+                .slots
+                .iter()
+                .map(|s| format!("{:#x}", s.base))
+                .collect();
             crate::debug::log(format_args!(
                 "direct_arena pool reserved {} slot(s): [{}]",
                 self.slots.len(),
@@ -354,7 +284,16 @@ impl ArenaLease {
         } else {
             libc::MAP_PRIVATE | libc::MAP_FIXED
         };
-        let ptr = unsafe { libc::mmap(target, len as usize, hp, flags, fd, fd_offset as libc::off_t) };
+        let ptr = unsafe {
+            libc::mmap(
+                target,
+                len as usize,
+                hp,
+                flags,
+                fd,
+                fd_offset as libc::off_t,
+            )
+        };
         if ptr == libc::MAP_FAILED {
             return false;
         }
@@ -389,7 +328,11 @@ impl ArenaLease {
                 let hi = end.min(e);
                 if lo < hi && old_hp != hp {
                     let rc = unsafe {
-                        libc::mprotect((self.base + lo) as *mut libc::c_void, (hi - lo) as usize, hp)
+                        libc::mprotect(
+                            (self.base + lo) as *mut libc::c_void,
+                            (hi - lo) as usize,
+                            hp,
+                        )
                     };
                     if rc == 0 {
                         updated.push((lo, hi));
@@ -567,9 +510,15 @@ struct OwnerEntry {
 static OWNER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl ArenaOwners {
-    pub(crate) fn record(&mut self, slot_idx: usize, mm_id: u64, mm: Weak<crate::cell::RefCell<Mm>>) {
+    pub(crate) fn record(
+        &mut self,
+        slot_idx: usize,
+        mm_id: u64,
+        mm: Weak<crate::cell::RefCell<Mm>>,
+    ) {
         let seq = OWNER_SEQ.fetch_add(1, Ordering::Relaxed);
-        self.owners.retain(|e| e.slot_idx != slot_idx && e.mm.strong_count() > 0);
+        self.owners
+            .retain(|e| e.slot_idx != slot_idx && e.mm.strong_count() > 0);
         self.owners.push(OwnerEntry {
             slot_idx,
             mm_id,
@@ -587,7 +536,8 @@ impl ArenaOwners {
 
     #[cfg(test)]
     pub(crate) fn remove(&mut self, mm_id: u64) {
-        self.owners.retain(|e| e.mm_id != mm_id && e.mm.strong_count() > 0);
+        self.owners
+            .retain(|e| e.mm_id != mm_id && e.mm.strong_count() > 0);
     }
 
     /// Acquires a free arena slot, or evicts the least-recently-used sleeping (`!any_user_in_guest`)
@@ -638,17 +588,19 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn toggle_precedence_honors_guest_env_override() {
-        if appine_hal::page_size() != PAGE_SIZE as usize {
-            assert!(!enabled_for_envp(&[b"APPINE_DIRECT_ARENA=1".to_vec()]));
-            return;
-        }
-        assert!(!enabled_for_envp(&[b"APPINE_DIRECT_ARENA=0".to_vec()]));
-        assert!(!enabled_for_envp(&[b"APPINE_DIRECT_ARENA=false".to_vec()]));
-        assert!(!enabled_for_envp(&[b"APPINE_DIRECT_ARENA=off".to_vec()]));
-        assert!(enabled_for_envp(&[b"APPINE_DIRECT_ARENA=1".to_vec()]));
-        assert!(enabled_for_envp(&[b"APPINE_DIRECT_ARENA=true".to_vec()]));
-        assert!(enabled_for_envp(&[b"APPINE_DIRECT_ARENA=on".to_vec()]));
+    fn tier_capabilities_match_execution_modes() {
+        use crate::process::Tier;
+
+        assert!(!Tier::Interpreter.uses_dbt());
+        assert!(!Tier::Interpreter.uses_direct_arena());
+        assert!(Tier::Dbt.uses_dbt());
+        assert!(!Tier::Dbt.uses_direct_arena());
+        assert!(Tier::DirectArena.uses_dbt());
+        assert!(Tier::DirectArena.uses_direct_arena());
+        assert_eq!(
+            is_supported(),
+            appine_engine::Dbt::is_supported() && host_page_eligible()
+        );
     }
 
     #[test]
@@ -658,14 +610,20 @@ mod tests {
             return;
         }
         let n = reserved_slot_count();
-        assert!(n >= 1 && n <= MAX_SLOTS, "expected 1..={MAX_SLOTS} slots, got {n}");
+        assert!(
+            (1..=MAX_SLOTS).contains(&n),
+            "expected 1..={MAX_SLOTS} slots, got {n}"
+        );
         let mut leases = Vec::new();
         for _ in 0..n {
             let lease = ArenaLease::try_acquire().expect("free slot");
             assert_eq!(lease.base() & (ARENA_SIZE - 1), 0);
             leases.push(lease);
         }
-        assert!(ArenaLease::try_acquire().is_none(), "pool should be exhausted");
+        assert!(
+            ArenaLease::try_acquire().is_none(),
+            "pool should be exhausted"
+        );
         let freed_base = leases.pop().unwrap().base();
         let reacquired = ArenaLease::try_acquire().expect("released slot reused");
         assert_eq!(reacquired.base(), freed_base);
@@ -691,10 +649,19 @@ mod tests {
             // 1. Anonymous mmap mirrored coherently between H_BASE+gva and kernel read/write.
             let rw = prot::READ | prot::WRITE;
             let addr = mm
-                .mmap(0, 4 * PAGE_SIZE, rw, flags::MAP_PRIVATE | flags::MAP_ANONYMOUS, None)
+                .mmap(
+                    0,
+                    4 * PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
                 .unwrap();
             assert!(addr + 4 * PAGE_SIZE <= ARENA_SIZE);
-            assert_eq!(mm.ensure_arena_mirrored(addr, prot::WRITE), ArenaMirrorOutcome::Mirrored);
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
             unsafe {
                 let p = (base + addr) as *mut u64;
                 p.write_volatile(0x1122_3344_5566_7788);
@@ -785,7 +752,11 @@ mod tests {
             parent.enable_direct_arena_layout();
             let lease = owners.acquire_or_evict(parent.id).expect("arena slot");
             let base = lease.base();
-            owners.record(lease.slot_idx(), parent.id, std::rc::Rc::downgrade(&parent_rc));
+            owners.record(
+                lease.slot_idx(),
+                parent.id,
+                std::rc::Rc::downgrade(&parent_rc),
+            );
             parent.attach_direct_arena_for_test(lease);
 
             let addr = parent
@@ -806,7 +777,11 @@ mod tests {
         };
 
         let child_rc = parent_rc.borrow_mut().fork().expect("fork");
-        assert_eq!(child_rc.borrow().direct_arena_base(), 0, "forked child starts on soft-MMU");
+        assert_eq!(
+            child_rc.borrow().direct_arena_base(),
+            0,
+            "forked child starts on soft-MMU"
+        );
 
         // Child must see every page parent wrote via H_BASE + addr.
         for page in 0..(len / PAGE_SIZE) {
@@ -916,7 +891,11 @@ mod tests {
             parent.enable_direct_arena_layout();
             let lease = owners.acquire_or_evict(parent.id).expect("arena slot");
             let base = lease.base();
-            owners.record(lease.slot_idx(), parent.id, std::rc::Rc::downgrade(&parent_rc));
+            owners.record(
+                lease.slot_idx(),
+                parent.id,
+                std::rc::Rc::downgrade(&parent_rc),
+            );
             parent.attach_direct_arena_for_test(lease);
 
             let addr = parent
@@ -988,7 +967,11 @@ mod tests {
             parent.enable_direct_arena_layout();
             let lease = owners.acquire_or_evict(parent.id).expect("arena slot");
             let base = lease.base();
-            owners.record(lease.slot_idx(), parent.id, std::rc::Rc::downgrade(&parent_rc));
+            owners.record(
+                lease.slot_idx(),
+                parent.id,
+                std::rc::Rc::downgrade(&parent_rc),
+            );
             parent.attach_direct_arena_for_test(lease);
 
             let addr = parent
@@ -1021,7 +1004,10 @@ mod tests {
                 ArenaMirrorOutcome::Mirrored
             );
             assert!(
-                parent.mmu().translate(addr + page512_off, prot::WRITE).is_some(),
+                parent
+                    .mmu()
+                    .translate(addr + page512_off, prot::WRITE)
+                    .is_some(),
                 "page 512 must have a writable soft-MMU entry before fork"
             );
             unsafe {
@@ -1050,7 +1036,11 @@ mod tests {
 
         parent_rc.borrow_mut().mprotect(addr, len, rw).unwrap();
         assert!(
-            parent_rc.borrow().mmu().translate(addr, prot::WRITE).is_none(),
+            parent_rc
+                .borrow()
+                .mmu()
+                .translate(addr, prot::WRITE)
+                .is_none(),
             "CoW-lent page 0 must stay read-only in soft-MMU after mprotect(RW)"
         );
         assert!(

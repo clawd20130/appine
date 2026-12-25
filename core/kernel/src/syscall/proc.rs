@@ -963,10 +963,11 @@ fn exec(
     // ends of a pipe or exec'ing at once in a parallel build used to queue. Meanwhile only the new
     // address space and the read-only file mappings shared by every address space (FileMaps,
     // which has its own lock) are touched
+    let direct_arena = cx.kr().tier.uses_direct_arena();
     let built = cx.unlocked(|| {
         let mut mm = Mm::new();
         mm.share_files(&files);
-        loader::load_prepared(&mut mm, &prepared, &args).map(|image| (mm, image))
+        loader::load_prepared(&mut mm, &prepared, &args, direct_arena).map(|image| (mm, image))
     });
     // Ended while waiting for the BKL (another thread's exit_group or execve, or a fatal signal)
     if cx.task.killed.get() {

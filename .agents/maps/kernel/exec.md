@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 4 confirmed, 6 partial patched)
 >
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `max_align` tracking and `canonical_library_reserve_key` for glibc aligned reservations, and cleared `Task::last_ro_regular_fd` on exec commit)
+> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: `load_with_arena` / `load_prepared(..., direct_arena)` enables the 32 GiB Direct Arena layout when `direct_arena && host_page_eligible()` and the binary fits)
 
 ## Responsibilities
 
@@ -22,7 +22,7 @@ Implements `execve`/`execveat` (Linux 6.1 `fs/exec.c` / `binfmt_elf.c` with Linu
 ## Public entry points
 
 - Syscalls: `execve` (221), `execveat` (281) via `syscall::dispatch` + `exec_done`.
-- Loader/helpers (`loader`, `syscall::proc`): `load`, `prepare`, `load_prepared`, `arg_limit`, `Executable::{open, ephemeral, from_bytes}`, `ExeCache::{open, forget, clear}`, `bundled_libc`, `BundledLibc::{snapshot_id, size, map, register}`, `canonical_library_key`, `canonical_library_reserve_key`, `interp_label`, `label_image`.
+- Loader/helpers (`loader`, `syscall::proc`): `load`, `load_with_arena`, `prepare`, `load_prepared`, `arg_limit`, `Executable::{open, ephemeral, from_bytes}`, `ExeCache::{open, forget, clear}`, `bundled_libc`, `BundledLibc::{snapshot_id, size, map, register}`, `canonical_library_key`, `canonical_library_reserve_key`, `interp_label`, `label_image`.
 
 ## Data flow / lifecycle
 

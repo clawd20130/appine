@@ -623,7 +623,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         exportBackup.set(getString(R.string.export_backup_summary), s.canExport && !backupPending.exportBusy)
         importBackup.set(getString(R.string.import_backup_summary), s.canImport && !backupPending.importBusy)
         reset.set(getString(R.string.reset_summary), s.canSwitch)
-        tier.set(getString(if (s.tier == 0) R.string.tier_0_summary else R.string.tier_1_summary), idle)
+        tier.set(getString(tierSummaryRes(s.tier)), idle)
         val gpuSummary = if (running && s.gpu && !s.gpuAvailable) R.string.gpu_unavailable else R.string.gpu_summary
         gpu.set(getString(gpuSummary), idle, s.gpu)
         gpuDmabuf.set(
@@ -912,14 +912,15 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private fun onTier() {
         val s = service ?: return
-        val tiers = intArrayOf(1, 0)
-        val labels = arrayOf(getString(R.string.tier_1), getString(R.string.tier_0))
+        val tiers = tierOptions(Settings.isTier2Supported())
+        val labels = Array(tiers.size) { getString(tierLabelRes(tiers[it])) }
+        val checked = tiers.indexOf(s.tier).coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.settings_tier)
-            .setSingleChoiceItems(labels, tiers.indexOf(s.tier)) { dialog, i ->
+            .setSingleChoiceItems(labels, checked) { dialog, i ->
                 dialog.dismiss()
                 if (tiers[i] == s.tier) return@setSingleChoiceItems
-                confirmRestart(R.string.restart_message) { it.setTier(tiers[i]) }
+                confirmRestart(tierRestartMessageRes(tiers[i])) { it.setTier(tiers[i]) }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
@@ -961,6 +962,24 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             "application/x-compressed-tar",
             "application/octet-stream",
         )
+
+        internal fun tierOptions(tier2Supported: Boolean): IntArray =
+            if (tier2Supported) intArrayOf(1, 2, 0) else intArrayOf(1, 0)
+
+        internal fun tierLabelRes(tier: Int): Int = when (tier) {
+            0 -> R.string.tier_0
+            2 -> R.string.tier_2
+            else -> R.string.tier_1
+        }
+
+        internal fun tierSummaryRes(tier: Int): Int = when (tier) {
+            0 -> R.string.tier_0_summary
+            2 -> R.string.tier_2_summary
+            else -> R.string.tier_1_summary
+        }
+
+        internal fun tierRestartMessageRes(tier: Int): Int =
+            if (tier == 2) R.string.tier_2_enable_message else R.string.restart_message
 
         internal fun gpuDmabufEnabled(
             running: Boolean,

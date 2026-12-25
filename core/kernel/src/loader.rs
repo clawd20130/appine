@@ -668,16 +668,30 @@ pub type ReadInterp<'a> = dyn FnMut(&[u8]) -> Result<Executable, Errno> + 'a;
 /// Loads ELF file `file` into `mm` and builds the initial stack by Linux's conventions.
 ///
 /// When the program has `PT_INTERP`, `read_interp` reads the interpreter file by guest path.
+#[cfg(test)]
 pub fn load(
     mm: &mut Mm,
     file: &Executable,
     args: &Args<'_>,
     read_interp: &mut ReadInterp<'_>,
 ) -> Result<Image, LoadError> {
+    load_with_arena(mm, file, args, false, read_interp)
+}
+
+/// Like [`load`], enabling the 32 GiB Direct Arena layout when `direct_arena` is true and the
+/// program fits inside the arena.
+pub fn load_with_arena(
+    mm: &mut Mm,
+    file: &Executable,
+    args: &Args<'_>,
+    direct_arena: bool,
+    read_interp: &mut ReadInterp<'_>,
+) -> Result<Image, LoadError> {
     load_prepared(
         mm,
         &prepare(file, &mut |path, _| read_interp(path), &mut 0)?,
         args,
+        direct_arena,
     )
 }
 
@@ -726,9 +740,11 @@ pub fn load_prepared(
     mm: &mut Mm,
     prepared: &Prepared<'_>,
     args: &Args<'_>,
+    direct_arena: bool,
 ) -> Result<Image, LoadError> {
     let exe = &prepared.exe;
-    if crate::direct_arena::enabled_for_envp(args.envp)
+    if direct_arena
+        && crate::direct_arena::host_page_eligible()
         && (exe.e_type == ET_DYN
             || exe.span().1 <= crate::direct_arena::STACK_TOP_DIRECT - STACK_SIZE)
     {

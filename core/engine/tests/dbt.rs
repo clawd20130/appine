@@ -13621,7 +13621,12 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     const ARENA_SIZE: usize = 32 << 30;
     const GUARD_BYTES: usize = 64 << 10;
     const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
-    let candidates = [0x40_0000_0000u64, 0x60_0000_0000, 0x30_0000_0000, 0x20_0000_0000];
+    let candidates = [
+        0x40_0000_0000u64,
+        0x60_0000_0000,
+        0x30_0000_0000,
+        0x20_0000_0000,
+    ];
     let mut arena_base = 0u64;
     for base in candidates {
         let start = (base - GUARD_BYTES as u64) as *mut libc::c_void;
@@ -13643,7 +13648,10 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             unsafe { libc::munmap(ptr, ARENA_SIZE + 2 * GUARD_BYTES) };
         }
     }
-    assert_ne!(arena_base, 0, "could not reserve a 32 GiB Direct Arena slot");
+    assert_ne!(
+        arena_base, 0,
+        "could not reserve a 32 GiB Direct Arena slot"
+    );
 
     struct ArenaDrop(u64);
     impl Drop for ArenaDrop {
@@ -13662,7 +13670,10 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     let memfd = unsafe { libc::memfd_create(c"direct-arena-test".as_ptr(), libc::MFD_CLOEXEC) };
     assert!(memfd >= 0);
     let data_len = 4 * PAGE_SIZE as usize;
-    assert_eq!(unsafe { libc::ftruncate(memfd, data_len as libc::off_t) }, 0);
+    assert_eq!(
+        unsafe { libc::ftruncate(memfd, data_len as libc::off_t) },
+        0
+    );
     let host_data = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -13783,9 +13794,17 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             },
             "{regs:?} direct-arena SIGSEGV must report exact fault_addr"
         );
-        assert_eq!(g.cpu.state().pc, fault_prog + 4, "{regs:?} exact faulting pc");
+        assert_eq!(
+            g.cpu.state().pc,
+            fault_prog + 4,
+            "{regs:?} exact faulting pc"
+        );
         assert_eq!(g.cpu.state().nzcv, 0xa000_0000, "{regs:?} nzcv preserved");
-        assert_eq!(g.cpu.state().x[11], 0xdead_beef_1234_5678, "{regs:?} GPR preserved");
+        assert_eq!(
+            g.cpu.state().x[11],
+            0xdead_beef_1234_5678,
+            "{regs:?} GPR preserved"
+        );
         assert_eq!(
             g.cpu.state().v[0],
             [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321],
@@ -13841,8 +13860,16 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             "{regs:?} expected hot trace compilation before fault (traces={})",
             dbt.stats().traces
         );
-        assert_eq!(g.cpu.state().pc, trace_prog + 0x18, "{regs:?} exact trace fault pc");
-        assert_eq!(g.cpu.state().x[1], 100, "{regs:?} exact trace iteration count");
+        assert_eq!(
+            g.cpu.state().pc,
+            trace_prog + 0x18,
+            "{regs:?} exact trace fault pc"
+        );
+        assert_eq!(
+            g.cpu.state().x[1],
+            100,
+            "{regs:?} exact trace iteration count"
+        );
         assert_eq!(
             g.cpu.state().v[0],
             [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
@@ -13940,7 +13967,11 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
         }
     });
     let final_sum = unsafe { host_data.cast::<u64>().read_volatile() };
-    assert_eq!(final_sum, THREADS * ITERS, "8-thread direct-arena LDADDAL lost updates");
+    assert_eq!(
+        final_sum,
+        THREADS * ITERS,
+        "8-thread direct-arena LDADDAL lost updates"
+    );
 
     unsafe {
         libc::munmap(code_host, PAGE_SIZE as usize);
