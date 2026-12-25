@@ -15847,9 +15847,13 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
     let data_len = DATA_PAGES * PAGE_SIZE as usize;
 
     let data = SharedMemfd::new(c"appine-da-hoist-memop", DATA_PAGES);
-    let host_data = data.host.cast::<libc::c_void>();
     let high = SharedMemfd::new(c"appine-da-high", 2);
-    let high_host = high.host.cast::<libc::c_void>();
+    let write_u64s = |base: *mut u8, off: usize, vals: &[u64]| unsafe {
+        let p = base.add(off).cast::<u64>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
 
     let mirror_map = |gva: u64, off: u64, len: usize, prot_flags: i32| {
         assert_eq!(off % PAGE_SIZE, 0);
@@ -15883,7 +15887,7 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
             g.mmu
                 .map(
                     DATA_GVA,
-                    std::ptr::NonNull::new(host_data.cast()).unwrap(),
+                    data.page_non_null(0),
                     data_len as u64,
                     prot::READ | prot::WRITE,
                 )
@@ -15891,7 +15895,7 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
             g.mmu
                 .map(
                     HIGH_OVER_32G,
-                    std::ptr::NonNull::new(high_host.cast()).unwrap(),
+                    high.page_non_null(0),
                     2 * PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -15957,20 +15961,9 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
         );
         g.code(done, &[SVC]);
 
-        unsafe {
-            let p0 = host_data.cast::<u64>();
-            p0.add(0).write_volatile(10); // [DATA+0]
-            p0.add(1).write_volatile(20); // [DATA+8]
-            let p1 = host_data.cast::<u8>().add(PAGE_SIZE as usize).cast::<u64>();
-            p1.add(0).write_volatile(30); // [xB+0]
-            p1.add(1).write_volatile(0); // [xB+8] (written)
-            p1.add(2).write_volatile(40); // [xB+16] (M_REG x4=2)
-            let sp_p = host_data
-                .cast::<u8>()
-                .add(2 * PAGE_SIZE as usize)
-                .cast::<u64>();
-            sp_p.write_volatile(5); // [sp+0]
-        }
+        write_u64s(data.page_ptr(0), 0, &[10, 20]); // [DATA+0], [DATA+8]
+        write_u64s(data.page_ptr(1), 0, &[30, 0, 40]); // [xB+0], [xB+8] (written), [xB+16] (M_REG x4=2)
+        write_u64s(data.page_ptr(2), 0, &[5]); // [sp+0]
 
         let traces_before = dbt.stats().traces;
         let grouped_before = dbt.stats().insns_grouped;
@@ -16000,10 +15993,10 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
         );
         assert_eq!(g.cpu.state().x[2], 4300 * (10 + 5 + 20 + 30 + 40));
         assert_eq!(f64::from_bits(g.cpu.state().v[0][0]), 4300.0 * 1.5);
-        unsafe {
-            let p1 = host_data.cast::<u8>().add(PAGE_SIZE as usize).cast::<u64>();
-            assert_eq!(p1.add(1).read_volatile(), 4300 * (10 + 5 + 20 + 30 + 40));
-        }
+        assert_eq!(
+            unsafe { data.page_ptr(1).cast::<u64>().add(1).read_volatile() },
+            4300 * (10 + 5 + 20 + 30 + 40)
+        );
 
         // A2: Side-exit inside compiled Direct Arena trace (x3 == 0 takes cold path!)
         {
@@ -16082,11 +16075,7 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
 
         // A4: Re-enter compiled trace with base >= 32 GiB (HIGH_OVER_32G): preheader R_UNGROUP
         //     must exit cleanly and execute via Tier 0 with exact values!
-        unsafe {
-            let hp = high_host.cast::<u64>();
-            hp.add(0).write_volatile(7);
-            hp.add(1).write_volatile(8);
-        }
+        write_u64s(high.page_ptr(0), 0, &[7, 8]);
         {
             let s = g.cpu.state_mut();
             s.pc = head;
@@ -16141,16 +16130,9 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
                 ],
             );
             g.code(ldp_done, &[SVC]);
-            unsafe {
-                data.page_ptr(0).add(0xcf0).cast::<u64>().write_volatile(3);
-                data.page_ptr(0)
-                    .add(0xff8)
-                    .cast::<u64>()
-                    .write_volatile(0x1111_2222_3333_4444);
-                data.page_ptr(1)
-                    .cast::<u64>()
-                    .write_volatile(0x5555_6666_7777_8888);
-            }
+            write_u64s(data.page_ptr(0), 0xcf0, &[3]);
+            write_u64s(data.page_ptr(0), 0xff8, &[0x1111_2222_3333_4444]);
+            write_u64s(data.page_ptr(1), 0, &[0x5555_6666_7777_8888]);
             let traces_before_ldp = dbt.stats().traces;
             {
                 let s = g.cpu.state_mut();
@@ -16388,7 +16370,7 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
             },
         ]);
 
-        // Helper: invoke memop via BL at `call_site`, checking NZCV and X3..X7 preservation!
+        // Helper: invoke memop via BL at `call_site`, checking NZCV and X3..X8 preservation!
         let call_memop =
             |g: &mut Guest, dbt: &mut Dbt, target: u64, x0: u64, x1: u64, x2: u64| -> (u64, u64) {
                 g.code(call_site, &[bl_imm(call_site, target), SVC]);
@@ -16405,6 +16387,7 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
                     s.x[5] = 0x5555_0000_0000_0005;
                     s.x[6] = 0x6666_0000_0000_0006;
                     s.x[7] = 0x7777_0000_0000_0007;
+                    s.x[8] = 0x8888_0000_0000_0008;
                     s.nzcv = 0xa000_0000;
                 }
                 run_to_svc(dbt, &mut g.cpu);
@@ -16414,14 +16397,15 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
                 assert_eq!(s.x[5], 0x5555_0000_0000_0005, "{regs:?} x5 clobbered");
                 assert_eq!(s.x[6], 0x6666_0000_0000_0006, "{regs:?} x6 clobbered");
                 assert_eq!(s.x[7], 0x7777_0000_0000_0007, "{regs:?} x7 clobbered");
+                assert_eq!(s.x[8], 0x8888_0000_0000_0008, "{regs:?} x8 clobbered");
                 (s.x[0], dbt.stats().exits_interp - interp_before)
             };
 
         let host_slice = |off: usize, len: usize| -> &[u8] {
-            unsafe { std::slice::from_raw_parts(host_data.cast::<u8>().add(off), len) }
+            unsafe { std::slice::from_raw_parts(data.host.add(off), len) }
         };
         let host_slice_mut = |off: usize, len: usize| -> &mut [u8] {
-            unsafe { std::slice::from_raw_parts_mut(host_data.cast::<u8>().add(off), len) }
+            unsafe { std::slice::from_raw_parts_mut(data.host.add(off), len) }
         };
 
         // B1: memset (tiny 0/17, in-cache 32/33/4096 cross-page, large 8192 via exec_memop)
@@ -16795,12 +16779,12 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
 
             // B6: OOB >= 32 GiB (HIGH_OVER_32G) succeeds via exec_memop fallback!
             unsafe {
-                std::ptr::write_bytes(high_host.cast::<u8>(), 0x77, 256);
+                std::ptr::write_bytes(high.page_ptr(0), 0x77, 256);
             }
             let (ret, _) = call_memop(&mut g, &mut dbt, fn_memset, HIGH_OVER_32G, 0x99, 256);
             assert_eq!(ret, HIGH_OVER_32G);
             unsafe {
-                let s = std::slice::from_raw_parts(high_host.cast::<u8>(), 256);
+                let s = std::slice::from_raw_parts(high.page_ptr(0), 256);
                 assert!(s.iter().all(|&b| b == 0x99));
             }
             // 64-bit wraparound dst = u64::MAX - 15, n = 64 -> must fault cleanly (never HostFault!)
@@ -16831,12 +16815,7 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
                     SVC,
                 ],
             );
-            unsafe {
-                data.page_ptr(0)
-                    .add(0x200)
-                    .cast::<u64>()
-                    .write_volatile(0x1122_3344_5566_7788);
-            }
+            write_u64s(data.page_ptr(0), 0x200, &[0x1122_3344_5566_7788]);
             mirror_map(
                 DATA_GVA + PAGE_SIZE,
                 PAGE_SIZE,
@@ -16903,12 +16882,7 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
             ],
         );
         g.code(leaf_caller, &[bl_imm(leaf_caller, leaf_fn), SVC]);
-        unsafe {
-            let p = host_data.cast::<u64>();
-            p.add(0).write_volatile(100);
-            p.add(1).write_volatile(200);
-            p.add(2).write_volatile(300);
-        }
+        write_u64s(data.page_ptr(0), 0, &[100, 200, 300]);
         let blocks_before_leaf = dbt.stats().blocks;
         g.cpu.state_mut().pc = leaf_caller;
         g.cpu.state_mut().x[0] = DATA_GVA;

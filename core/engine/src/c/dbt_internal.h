@@ -616,8 +616,6 @@ struct appine_dbt {
     _Atomic size_t arena_fast_fixup_count;
     size_t arena_fast_fixup_high;
     /* Prebuilt immutable guard.c Direct Arena context (constant for an active space). */
-    struct appine_arena_memop_range arena_memop_ranges[ARENA_MEMOP_MAX_RANGES];
-    uint8_t narena_memop_ranges;
     struct appine_arena_guard_ctx arena_ctx;
     uint32_t *cache;    /* address for execution; every code pointer points here */
     intptr_t rw_delta;  /* writable alias minus execution address; 0 when mapped directly as RWX */

@@ -781,6 +781,19 @@ static inline bool xlate_budget_full(const struct xlate *x, unsigned pend)
            x->nfaults + INSN_MAX_FAULTS > MAX_BLOCK_FAULTS;
 }
 
+/* Emit the in-cache memop routine call (with embedded `.quad pc` for Direct Arena guard.c
+ * recovery). */
+static inline void emit_memop_call(struct xlate *x, uint8_t routine, uint64_t pc)
+{
+    bool da = x->d->direct_arena_base != 0;
+    emit(x, enc_adr(T0, da ? 16 : 8));
+    emit_to_routine(x, routine);
+    if (da) {
+        emit(x, (uint32_t)pc);
+        emit(x, (uint32_t)(pc >> 32));
+    }
+}
+
 /*
  * Without the lock: translate the block starting at pc into `scratch` (or copy a template of at
  * most `max_host` words), recording the result in `t->prep[index]`. When `template_only` is true,
@@ -940,7 +953,6 @@ retry_prepare:
          * overflow, or watchpoints, fall back to R_INTERP (exec_memop) or guest code. In Direct
          * Arena mode, embed `.quad pc` immediately after the branch (`adr T0, +16`) so guard.c
          * recovers exact guest entry PC on any demand-paging or CoW fault inside the helper. */
-        bool da_memop = d->direct_arena_base != 0;
         switch (memop_kind) {
         case APPINE_MEMOP_MEMSET:
         case APPINE_MEMOP_MEMCPY:
@@ -948,12 +960,8 @@ retry_prepare:
             emit(x, enc_ubfx(T1, 2, 5, 59)); /* n >= 32 */
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(T1));
-            emit(x, enc_adr(T0, da_memop ? 16 : 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_MEMSET ? TO_MEMOP_MEMSET : TO_MEMOP_MEMMOVE);
-            if (da_memop) {
-                emit(x, (uint32_t)pc);
-                emit(x, (uint32_t)(pc >> 32));
-            }
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_MEMSET ? TO_MEMOP_MEMSET : TO_MEMOP_MEMMOVE, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -963,12 +971,7 @@ retry_prepare:
             emit(x, enc_ubfx(T1, 2, 3, 61)); /* n >= 8 */
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(T1));
-            emit(x, enc_adr(T0, da_memop ? 16 : 8));
-            emit_to_routine(x, TO_MEMOP_MEMCMP);
-            if (da_memop) {
-                emit(x, (uint32_t)pc);
-                emit(x, (uint32_t)(pc >> 32));
-            }
+            emit_memop_call(x, TO_MEMOP_MEMCMP, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -978,12 +981,8 @@ retry_prepare:
         case APPINE_MEMOP_STRNCMP: {
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(2)); /* n == 0 stays in guest code */
-            emit(x, enc_adr(T0, da_memop ? 16 : 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_MEMCHR ? TO_MEMOP_MEMCHR : TO_MEMOP_STRNCMP);
-            if (da_memop) {
-                emit(x, (uint32_t)pc);
-                emit(x, (uint32_t)(pc >> 32));
-            }
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_MEMCHR ? TO_MEMOP_MEMCHR : TO_MEMOP_STRNCMP, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -991,12 +990,8 @@ retry_prepare:
         }
         case APPINE_MEMOP_STRLEN:
         case APPINE_MEMOP_STRCMP:
-            emit(x, enc_adr(T0, da_memop ? 16 : 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_STRLEN ? TO_MEMOP_STRLEN : TO_MEMOP_STRCMP);
-            if (da_memop) {
-                emit(x, (uint32_t)pc);
-                emit(x, (uint32_t)(pc >> 32));
-            }
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_STRLEN ? TO_MEMOP_STRLEN : TO_MEMOP_STRCMP, pc);
             emit_exit_stub(x, R_INTERP, pc);
             break;
         }
@@ -1420,37 +1415,23 @@ static bool init_direct_arena(struct appine_dbt *d, uint64_t arena_base, uint8_t
 
 static void dbt_refresh_arena_ctx(struct appine_dbt *d)
 {
+    struct appine_arena_guard_ctx *a = &d->arena_ctx;
     if (!d->direct_arena_base) {
-        memset(&d->arena_ctx, 0, sizeof(d->arena_ctx));
+        memset(a, 0, sizeof(*a));
         return;
     }
-    uint32_t min_w = UINT32_MAX, max_w = 0;
-    for (unsigned i = 0; i < d->narena_memop_ranges; i++) {
-        if (d->arena_memop_ranges[i].start_word < min_w)
-            min_w = d->arena_memop_ranges[i].start_word;
-        if (d->arena_memop_ranges[i].end_word > max_w)
-            max_w = d->arena_memop_ranges[i].end_word;
-    }
-    d->arena_ctx = (struct appine_arena_guard_ctx){
-        .arena_base = d->direct_arena_base,
-        .arena_size = APPINE_DIRECT_ARENA_SIZE,
-        .guard_bytes = APPINE_DIRECT_ARENA_GUARD,
-        .cache_start = (uintptr_t)d->cache,
-        .cache_end = (uintptr_t)d->cache + CODE_CACHE_BYTES,
-        .faults = d->arena_faults,
-        .fault_count = &d->arena_fault_count,
-        .fast_fixups = d->arena_fast_fixups,
-        .fast_fixup_count = &d->arena_fast_fixup_count,
-        .memop_min_word = min_w,
-        .memop_max_word = max_w,
-        .stolen_mask = d->r->stolen_mask,
-        .sp_host_reg = (uint8_t)d->r->sp,
-        .nmemop_ranges = d->narena_memop_ranges,
-    };
-    if (d->narena_memop_ranges) {
-        memcpy(d->arena_ctx.memop_ranges, d->arena_memop_ranges,
-               (size_t)d->narena_memop_ranges * sizeof(d->arena_memop_ranges[0]));
-    }
+    /* memop_ranges/min/max/nmemop_ranges are populated directly by dbt_emit_routines. */
+    a->arena_base = d->direct_arena_base;
+    a->arena_size = APPINE_DIRECT_ARENA_SIZE;
+    a->guard_bytes = APPINE_DIRECT_ARENA_GUARD;
+    a->cache_start = (uintptr_t)d->cache;
+    a->cache_end = (uintptr_t)d->cache + CODE_CACHE_BYTES;
+    a->faults = d->arena_faults;
+    a->fault_count = &d->arena_fault_count;
+    a->fast_fixups = d->arena_fast_fixups;
+    a->fast_fixup_count = &d->arena_fast_fixup_count;
+    a->stolen_mask = d->r->stolen_mask;
+    a->sp_host_reg = (uint8_t)d->r->sp;
 }
 
 struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,

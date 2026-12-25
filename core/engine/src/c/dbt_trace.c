@@ -1732,48 +1732,42 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
         }
     }
 
-    if (!nplans) {
-        if (da_extra_ok_out) {
-            for (unsigned j = 0; j < tb->nsteps; j++) {
-                if (cand[j].kind == HOIST_CAND_REG && cand[j].base_reg < 32 &&
-                    ((inv_mask >> cand[j].base_reg) & 1u))
-                    *da_extra_ok_out |= UINT32_C(1) << cand[j].base_reg;
-            }
-        }
+    if (!nplans && !da_extra_ok_out)
         return;
-    }
 
     /* Select up to TRACE_HOIST_MAX groups ranked by hoisted access count descending. */
     int8_t plan_to_slot[TRACE_HOIST_PLAN_MAX];
-    memset(plan_to_slot, -1, nplans);
-    for (unsigned slot = 0; slot < TRACE_HOIST_MAX && slot < nplans; slot++) {
-        int best = -1;
-        for (unsigned p = 0; p < nplans; p++) {
-            if (plan_to_slot[p] >= 0)
-                continue;
-            if (best < 0 || plans[p].count > plans[best].count ||
-                (plans[p].count == plans[best].count &&
-                 plans[p].kind != TRACE_HOIST_CONST && plans[best].kind == TRACE_HOIST_CONST))
-                best = (int)p;
+    if (nplans) {
+        memset(plan_to_slot, -1, nplans);
+        for (unsigned slot = 0; slot < TRACE_HOIST_MAX && slot < nplans; slot++) {
+            int best = -1;
+            for (unsigned p = 0; p < nplans; p++) {
+                if (plan_to_slot[p] >= 0)
+                    continue;
+                if (best < 0 || plans[p].count > plans[best].count ||
+                    (plans[p].count == plans[best].count &&
+                     plans[p].kind != TRACE_HOIST_CONST && plans[best].kind == TRACE_HOIST_CONST))
+                    best = (int)p;
+            }
+            if (best < 0)
+                break;
+            plan_to_slot[best] = (int8_t)slot;
+            hoist->groups[slot] = (struct trace_hoist_group){
+                .kind = plans[best].kind,
+                .rn = plans[best].rn,
+                .rm = plans[best].rm,
+                .option = plans[best].option,
+                .shift = plans[best].shift,
+                .slot = (uint8_t)slot,
+                .write = plans[best].write,
+                .lo = (int32_t)plans[best].lo,
+                .anchor = (int32_t)plans[best].anchor,
+                .bytes = (uint32_t)(plans[best].hi - plans[best].lo),
+                .kval = plans[best].kval,
+            };
+            hoist->slot_mask |= (uint8_t)(1u << slot);
+            hoist->ngroups++;
         }
-        if (best < 0)
-            break;
-        plan_to_slot[best] = (int8_t)slot;
-        hoist->groups[slot] = (struct trace_hoist_group){
-            .kind = plans[best].kind,
-            .rn = plans[best].rn,
-            .rm = plans[best].rm,
-            .option = plans[best].option,
-            .shift = plans[best].shift,
-            .slot = (uint8_t)slot,
-            .write = plans[best].write,
-            .lo = (int32_t)plans[best].lo,
-            .anchor = (int32_t)plans[best].anchor,
-            .bytes = (uint32_t)(plans[best].hi - plans[best].lo),
-            .kval = plans[best].kval,
-        };
-        hoist->slot_mask |= (uint8_t)(1u << slot);
-        hoist->ngroups++;
     }
 
     for (unsigned j = 0; j < tb->nsteps; j++) {
@@ -1788,6 +1782,46 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
             *da_extra_ok_out |= UINT32_C(1) << cand[j].base_reg;
         }
     }
+}
+
+static inline void emit_trace_hoist_sp_check(struct xlate *x, uint64_t head_pc, bool *sp_checked)
+{
+    if (*sp_checked)
+        return;
+    emit(x, enc_and_low(T1, SP_HOST, 4));
+    emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
+    *sp_checked = true;
+}
+
+/* Load a non-constant hoisted group's base address (TPIDR, SP, GPR, or M_REG) into a host register,
+ * checking 16 B SP alignment once if `g->rn == 31`. */
+static unsigned emit_trace_hoist_base(struct xlate *x, const struct trace_hoist_group *g,
+                                      uint64_t head_pc, bool *sp_checked)
+{
+    if (g->rn == 31)
+        emit_trace_hoist_sp_check(x, head_pc, sp_checked);
+    unsigned base;
+    if (g->rn == HOIST_BASE_TPIDR) {
+        emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, tpidr_el0)));
+        base = T0;
+    } else if (g->rn == 31) {
+        base = SP_HOST;
+    } else if (is_stolen(g->rn)) {
+        emit_load_guest(x, T0, g->rn);
+        base = T0;
+    } else {
+        base = g->rn;
+    }
+    if (g->kind == TRACE_HOIST_MREG) {
+        unsigned idx = g->rm;
+        if (idx != 31 && is_stolen(idx)) {
+            emit_load_guest(x, T1, idx);
+            idx = T1;
+        }
+        emit(x, enc_add_ext(T0, base, idx, g->option, g->shift));
+        base = T0;
+    }
+    return base;
 }
 
 /* Emit NZCV-free Direct Arena pre-header checks for hoisted groups and loop-invariant bases:
@@ -1811,32 +1845,7 @@ static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
         if (g->kind == TRACE_HOIST_CONST) {
             emit_mov_const(x, T2, g->kval | h_base);
         } else {
-            if (g->rn == 31 && !sp_checked) {
-                emit(x, enc_and_low(T1, SP_HOST, 4));
-                emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
-                sp_checked = true;
-            }
-            unsigned base;
-            if (g->rn == HOIST_BASE_TPIDR) {
-                emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, tpidr_el0)));
-                base = T0;
-            } else if (g->rn == 31) {
-                base = SP_HOST;
-            } else if (is_stolen(g->rn)) {
-                emit_load_guest(x, T0, g->rn);
-                base = T0;
-            } else {
-                base = g->rn;
-            }
-            if (g->kind == TRACE_HOIST_MREG) {
-                unsigned idx = g->rm;
-                if (idx != 31 && is_stolen(idx)) {
-                    emit_load_guest(x, T1, idx);
-                    idx = T1;
-                }
-                emit(x, enc_add_ext(T0, base, idx, g->option, g->shift));
-                base = T0;
-            }
+            unsigned base = emit_trace_hoist_base(x, g, head_pc, &sp_checked);
             unsigned addr_reg = base;
             if (g->lo != 0) {
                 emit_add_const(x, T0, base, g->lo);
@@ -1855,11 +1864,8 @@ static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
 
     for (uint32_t bits = da_extra_ok & ~loop_arena_ok; bits; bits &= bits - 1) {
         unsigned r = (unsigned)__builtin_ctz(bits);
-        if (r == 31 && !sp_checked) {
-            emit(x, enc_and_low(T1, SP_HOST, 4));
-            emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
-            sp_checked = true;
-        }
+        if (r == 31)
+            emit_trace_hoist_sp_check(x, head_pc, &sp_checked);
         unsigned base = r == 31 ? SP_HOST : r;
         if (r < 31 && is_stolen(r)) {
             emit_load_guest(x, T0, r);
@@ -1895,36 +1901,11 @@ static void emit_trace_hoist_preheader(struct xlate *x, const struct trace_hoist
             emit(x, enc_add_lsl(T2, T2, T0, 0));
             emit_add_const(x, T2, T2, -(int64_t)g->lo);
         } else {
-            if (g->rn == 31 && !sp_checked) {
-                emit(x, enc_and_low(T1, SP_HOST, 4));
-                emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
-                sp_checked = true;
+            unsigned base = emit_trace_hoist_base(x, g, head_pc, &sp_checked);
+            if (sp_checked)
                 x->sp_aligned = true;
-            }
-            unsigned base;
-            if (g->rn == HOIST_BASE_TPIDR) {
-                emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, tpidr_el0)));
-                base = T0;
-            } else if (g->rn == 31) {
-                base = SP_HOST;
-            } else if (is_stolen(g->rn)) {
-                emit_load_guest(x, T0, g->rn);
-                base = T0;
-            } else {
-                base = g->rn;
-            }
-            bool in_granule = false;
-            if (g->kind == TRACE_HOIST_MREG) {
-                unsigned idx = g->rm;
-                if (idx != 31 && is_stolen(idx)) {
-                    emit_load_guest(x, T1, idx);
-                    idx = T1;
-                }
-                emit(x, enc_add_ext(T0, base, idx, g->option, g->shift));
-                base = T0;
-            } else {
-                in_granule = g->rn == 31 && (g->lo & 15) + g->bytes <= 16;
-            }
+            bool in_granule = g->kind != TRACE_HOIST_MREG && g->rn == 31 &&
+                              (g->lo & 15) + g->bytes <= 16;
             unsigned addr_reg = T0;
             bool last_ready =
                 dbt_emit_address_imm_reg(x, base, g->lo, g->bytes, in_granule, &addr_reg);

@@ -225,6 +225,22 @@ static void save_ucontext_fpsimd(struct appine_cpu *cpu, const ucontext_t *u)
     }
 }
 
+static void save_arena_ucontext_state(struct appine_cpu *cpu,
+                                      const struct appine_arena_guard_ctx *a, const ucontext_t *u,
+                                      uint32_t borrow_mask, uint64_t guest_pc)
+{
+    uint32_t skip = a->stolen_mask | borrow_mask;
+    for (unsigned r = 0; r < 31; r++) {
+        if (!((skip >> r) & 1u))
+            cpu->x[r] = u->uc_mcontext.regs[r];
+    }
+    cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
+    cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
+    if (cpu->dbt_fp_loaded)
+        save_ucontext_fpsimd(cpu, u);
+    cpu->pc = guest_pc;
+}
+
 /* Attempt to recover a synchronous SIGSEGV/SIGBUS from a direct-arena Tier 1 memory instruction.
  * Returns APPINE_ARENA_RECOVER_FAULT (fault fields populated for APPINE_EXIT_FAULT),
  * APPINE_ARENA_RECOVER_STEP_TIER0 (step one instruction in Tier 0), or APPINE_ARENA_RECOVER_NONE
@@ -236,7 +252,8 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
     struct appine_cpu *cpu = g->arena_cpu;
     if (!a || !cpu || !a->faults || !a->fault_count)
         return APPINE_ARENA_RECOVER_NONE;
-    uint64_t host_pc = ((const ucontext_t *)uc)->uc_mcontext.pc;
+    const ucontext_t *u = (const ucontext_t *)uc;
+    uint64_t host_pc = u->uc_mcontext.pc;
     if (host_pc < a->cache_start || host_pc >= a->cache_end || ((host_pc - a->cache_start) & 3u))
         return APPINE_ARENA_RECOVER_NONE;
     uint64_t fault_host_addr = (uint64_t)(uintptr_t)info->si_addr;
@@ -251,20 +268,10 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
                 continue;
             uint64_t fb = cpu->dbt_site;
             if (fb < a->cache_start + 8 || fb >= a->cache_end || (fb & 3u))
-                break;
+                return APPINE_ARENA_RECOVER_NONE;
             uint64_t gpc;
             memcpy(&gpc, (const void *)(uintptr_t)(fb - 8), sizeof(gpc));
-            const ucontext_t *u = (const ucontext_t *)uc;
-            uint32_t skip = a->stolen_mask | (uint32_t)mr->borrow_mask;
-            for (unsigned r = 0; r < 31; r++) {
-                if (!((skip >> r) & 1u))
-                    cpu->x[r] = u->uc_mcontext.regs[r];
-            }
-            cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
-            cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
-            if (cpu->dbt_fp_loaded)
-                save_ucontext_fpsimd(cpu, u);
-            cpu->pc = gpc;
+            save_arena_ucontext_state(cpu, a, u, (uint32_t)mr->borrow_mask, gpc);
             return APPINE_ARENA_RECOVER_STEP_TIER0;
         }
     }
@@ -272,7 +279,6 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
     if (!e)
         return APPINE_ARENA_RECOVER_NONE;
 
-    const ucontext_t *u = (const ucontext_t *)uc;
     const struct appine_arena_fast_fixup *fx = NULL;
     if (UNLIKELY(e->flags & ARENA_FAULT_FAST_LOOP)) {
         size_t nfx = a->fast_fixup_count
@@ -282,12 +288,8 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
             return APPINE_ARENA_RECOVER_NONE;
         fx = &a->fast_fixups[e->borrow_mask];
     }
-    uint32_t skip = a->stolen_mask | (fx ? fx->borrow_mask : (uint32_t)e->borrow_mask);
-    for (unsigned r = 0; r < 31; r++) {
-        if (!((skip >> r) & 1u))
-            cpu->x[r] = u->uc_mcontext.regs[r];
-    }
-    cpu->sp = u->uc_mcontext.regs[a->sp_host_reg];
+    save_arena_ucontext_state(cpu, a, u, fx ? fx->borrow_mask : (uint32_t)e->borrow_mask,
+                              e->guest_pc);
     if (UNLIKELY(fx)) {
         for (unsigned k = 0; k < fx->npin && k < ARENA_FAST_FIXUP_MAX_PINS; k++) {
             unsigned gr = fx->pin_reg[k];
@@ -303,10 +305,6 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
         if (sh & UINT32_C(0x80000000))
             cpu->sp -= a->arena_base;
     }
-    cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
-    if (cpu->dbt_fp_loaded)
-        save_ucontext_fpsimd(cpu, u);
-    cpu->pc = e->guest_pc;
 
     if (sig == SIGSEGV && fault_host_addr >= a->arena_base &&
         fault_host_addr < a->arena_base + a->arena_size) {
