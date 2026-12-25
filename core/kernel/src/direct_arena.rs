@@ -1359,29 +1359,36 @@ mod tests {
         drop(blocker);
     }
 
+    /// Collects `/proc/self/maps` regions overlapping `[addr, addr + len)`.
+    fn regions_in(mm: &Mm, addr: u64, len: u64) -> Vec<(u64, u64)> {
+        mm.regions()
+            .into_iter()
+            .filter(|r| r.end > addr && r.start < addr + len)
+            .map(|r| (r.start, r.end))
+            .collect()
+    }
+
+    /// Creates a `memfd` filled with `pages` pages of `byte`.
+    fn filled_memfd(name: &std::ffi::CStr, byte: u8, pages: usize) -> std::fs::File {
+        use std::io::Write;
+        let mut f = appine_hal::memfd(name).unwrap();
+        f.write_all(&vec![byte; pages * PAGE_SIZE as usize])
+            .unwrap();
+        f
+    }
+
     #[test]
     fn private_file_memfd_fork_vma_merge_tracks_actual_writes() {
-        use std::io::Write;
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !host_page_eligible() {
             return;
         }
         let rw = prot::READ | prot::WRITE;
 
-        // Helper: collect `/proc/self/maps` regions overlapping `[addr, addr + len)`.
-        let regions_in = |mm: &Mm, addr: u64, len: u64| -> Vec<(u64, u64)> {
-            mm.regions()
-                .into_iter()
-                .filter(|r| r.end > addr && r.start < addr + len)
-                .map(|r| (r.start, r.end))
-                .collect()
-        };
-
         // 1. Untouched writable PrivateFile (memfd): split via mprotect(PROT_READ), fork, then
         //    restore RW in child and parent -> both MUST merge back into one 2-page VMA
         //    (reproduces starnix MMapProcTest.PrivateFileMappingCowModifiedIndependentAcrossFork).
-        let mut f1 = appine_hal::memfd(c"direct-arena-pf-untouched").unwrap();
-        f1.write_all(&vec![0u8; 2 * PAGE_SIZE as usize]).unwrap();
+        let f1 = filled_memfd(c"direct-arena-pf-untouched", 0u8, 2);
         let mut owners = ArenaOwners::default();
         let (parent_rc, base) = new_arena_mm(&mut owners);
         let (addr1, child1_rc) = {
@@ -1443,6 +1450,7 @@ mod tests {
                 parent.ensure_arena_mirrored(addr1 + PAGE_SIZE, prot::WRITE),
                 ArenaMirrorOutcome::Mirrored
             );
+            // SAFETY: `ensure_arena_mirrored(..., prot::WRITE)` just mirrored this page RW.
             unsafe {
                 ((base + addr1 + PAGE_SIZE) as *mut u8).write_volatile(0xaa);
             }
@@ -1451,6 +1459,7 @@ mod tests {
                 parent.ensure_arena_mirrored(addr1, prot::WRITE),
                 ArenaMirrorOutcome::Mirrored
             );
+            // SAFETY: `ensure_arena_mirrored(..., prot::WRITE)` just mirrored this page RW.
             unsafe {
                 ((base + addr1) as *mut u8).write_volatile(0xbb);
             }
@@ -1465,8 +1474,7 @@ mod tests {
         // 3. CoW-modified 3-page PrivateFile (written before mprotect + fork): child MUST keep
         //    3 separate VMAs after restoring RW, while parent merges back into 1 VMA
         //    (matches starnix MMapProcTest.PrivateFileMappingCowModifiedPreservedAcrossFork).
-        let mut f2 = appine_hal::memfd(c"direct-arena-pf-modified").unwrap();
-        f2.write_all(&vec![0x11u8; 3 * PAGE_SIZE as usize]).unwrap();
+        let f2 = filled_memfd(c"direct-arena-pf-modified", 0x11u8, 3);
         let (addr2, child2_rc) = {
             let mut parent = parent_rc.borrow_mut();
             let addr = parent
@@ -1484,6 +1492,7 @@ mod tests {
                 parent.ensure_arena_mirrored(addr, prot::WRITE),
                 ArenaMirrorOutcome::Mirrored
             );
+            // SAFETY: `ensure_arena_mirrored(..., prot::WRITE)` just mirrored this page RW.
             unsafe {
                 ((base + addr) as *mut u8).write_volatile(0x22);
             }
@@ -1524,8 +1533,7 @@ mod tests {
 
         // 4. RO -> RW unshare into memfd on an untouched PrivateFile must still stay unwritten
         //    until an actual write occurs.
-        let mut f3 = appine_hal::memfd(c"direct-arena-pf-unshare").unwrap();
-        f3.write_all(&vec![0x33u8; 2 * PAGE_SIZE as usize]).unwrap();
+        let f3 = filled_memfd(c"direct-arena-pf-unshare", 0x33u8, 2);
         let (addr3, child3_rc) = {
             let mut parent = parent_rc.borrow_mut();
             let addr = parent
@@ -1557,27 +1565,18 @@ mod tests {
 
     #[test]
     fn private_file_memfd_with_file_pages_tracks_writes_across_fork() {
-        use std::io::Write;
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !host_page_eligible() {
             return;
         }
         let rw = prot::READ | prot::WRITE;
-        let regions_in = |mm: &Mm, addr: u64, len: u64| -> Vec<(u64, u64)> {
-            mm.regions()
-                .into_iter()
-                .filter(|r| r.end > addr && r.start < addr + len)
-                .map(|r| (r.start, r.end))
-                .collect()
-        };
 
         let mut owners = ArenaOwners::default();
         let (parent_rc, base) = new_arena_mm(&mut owners);
 
         // 1. Write via `Mm::write` (`for_each_page` -> `v.pages` -> `fault_range`) on a
         //    software-tracked `memfd` PrivateFile (simulating `!pagemap_readable()` Android).
-        let mut f1 = appine_hal::memfd(c"direct-arena-pf-pages-write").unwrap();
-        f1.write_all(&vec![0x11u8; 3 * PAGE_SIZE as usize]).unwrap();
+        let f1 = filled_memfd(c"direct-arena-pf-pages-write", 0x11u8, 3);
         let (addr1, child1_rc) = {
             let mut parent = parent_rc.borrow_mut();
             let addr = parent
@@ -1620,8 +1619,7 @@ mod tests {
 
         // 2. Write via `try_fault_in(prot::WRITE)` (Tier 0 / unattached-arena / futex path) +
         //    store on a software-tracked `memfd` PrivateFile.
-        let mut f2 = appine_hal::memfd(c"direct-arena-pf-pages-fault").unwrap();
-        f2.write_all(&vec![0x22u8; 3 * PAGE_SIZE as usize]).unwrap();
+        let f2 = filled_memfd(c"direct-arena-pf-pages-fault", 0x22u8, 3);
         let (addr2, child2_rc) = {
             let mut parent = parent_rc.borrow_mut();
             let addr = parent
@@ -1640,6 +1638,7 @@ mod tests {
                 parent.ensure_arena_mirrored(addr, prot::WRITE),
                 ArenaMirrorOutcome::Mirrored
             );
+            // SAFETY: `ensure_arena_mirrored(..., prot::WRITE)` just mirrored this page RW.
             unsafe {
                 ((base + addr) as *mut u8).write_volatile(0x88);
             }

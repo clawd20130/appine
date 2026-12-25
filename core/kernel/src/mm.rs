@@ -1387,16 +1387,22 @@ impl Vma {
             })
     }
 
+    /// Direct-Arena `memfd`-backed `PrivateFile` VMA (eagerly materialized on `mmap`/`unshare`).
+    #[inline]
+    fn is_memfd_private_file(&self) -> bool {
+        self.backing == Backing::PrivateFile && self.region.is_memfd()
+    }
+
+    /// True while a Direct-Arena `memfd`-backed `PrivateFile` mapping has not yet observed a
+    /// write, so PTEs and arena mirrors stay read-only until the first store.
+    #[inline]
+    fn tracks_memfd_private_write(&self) -> bool {
+        self.is_memfd_private_file() && !self.region.is_memfd_written()
+    }
+
     /// Keep first writes observable for anonymous pieces, software-tracked file pages, and
     /// Direct-Arena `memfd`-backed `PrivateFile` mappings whose `HostRegion` has not yet seen a
     /// write.
-    #[inline]
-    fn tracks_memfd_private_write(&self) -> bool {
-        self.backing == Backing::PrivateFile
-            && self.region.is_memfd()
-            && !self.region.is_memfd_written()
-    }
-
     fn prefill_prot(&self) -> u32 {
         let prot = mmu_prot(self.prot);
         if self.pages.is_some()
@@ -1500,7 +1506,7 @@ impl Vma {
             if self.backing != Backing::Shared {
                 self.written.set(true);
             }
-            if self.backing == Backing::PrivateFile && self.region.is_memfd() {
+            if self.is_memfd_private_file() {
                 self.region.mark_memfd_written();
             }
             unsafe { populate_write_host(host, len) };
@@ -2648,8 +2654,7 @@ impl Mm {
                     ArenaMirrorOutcome::Unmirrorable
                 };
             }
-        } else if v.backing == Backing::PrivateFile
-            && v.region.is_memfd()
+        } else if v.is_memfd_private_file()
             && v.pages.is_none()
             && need & prot::WRITE != 0
             && self.prepare_memfd_private_write(s, v, page).is_err()
@@ -3861,7 +3866,7 @@ impl Mm {
     /// piece whose PTEs are still read-only), record that the backing `HostRegion` now holds
     /// private writes and enable write permission on existing entries.
     fn prepare_memfd_private_write(&self, s: u64, v: &Vma, page: u64) -> Result<(), Errno> {
-        if v.backing == Backing::PrivateFile && v.region.is_memfd() {
+        if v.is_memfd_private_file() {
             let was_written = v.region.mark_memfd_written();
             if v.pages.is_none()
                 && v.prot & prot::WRITE != 0
@@ -3901,7 +3906,7 @@ impl Mm {
             let limit = ((page | (LEAF_SPAN - 1)) + 1).min(end);
             let (len, writable) =
                 t.admit(v, page - s, demand.min(limit - page), limit - page, write)?;
-            if write && v.backing == Backing::PrivateFile && v.region.is_memfd() {
+            if write && v.is_memfd_private_file() {
                 v.region.mark_memfd_written();
             }
             let flags = if writable { p } else { p & !prot::WRITE };
@@ -3956,7 +3961,7 @@ impl Mm {
                 return Ok(upgraded);
             }
         }
-        if v.backing == Backing::PrivateFile && v.region.is_memfd() && need & prot::WRITE != 0 {
+        if v.is_memfd_private_file() && need & prot::WRITE != 0 {
             if present && self.mmu.translate(page, need).is_some() {
                 return Ok(false);
             }
@@ -4671,7 +4676,7 @@ impl Mm {
                         stop_after = true;
                     }
                 }
-            } else if write && v.backing == Backing::PrivateFile && v.region.is_memfd() {
+            } else if write && v.is_memfd_private_file() {
                 let page = cur & !(PAGE_SIZE - 1);
                 if self.prepare_memfd_private_write(s, v, page).is_err() {
                     break;
@@ -7124,7 +7129,7 @@ impl Mm {
             if v.backing == Backing::Anonymous && write {
                 self.cow_settle(cursor, in_eof)?;
                 self.prepare_anon_write(s, v)?;
-            } else if write && v.backing == Backing::PrivateFile && v.region.is_memfd() {
+            } else if write && v.is_memfd_private_file() {
                 self.prepare_memfd_private_write(s, v, cursor)?;
             }
             if v.backing == Backing::Anonymous && !write {
