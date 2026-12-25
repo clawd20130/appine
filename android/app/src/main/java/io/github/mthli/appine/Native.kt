@@ -285,6 +285,17 @@ internal object Native {
     @JvmStatic
     external fun displayVsync(machine: Long, timestampMs: Long)
 
+    /**
+     * Drives one phase-aligned VSync tick with `CLOCK_MONOTONIC` nanosecond `frameTimeNanos` from
+     * Choreographer; returns `true` when Choreographer should stay self-armed for the next VSync.
+     */
+    @JvmStatic
+    external fun displayVsyncNanos(machine: Long, frameTimeNanos: Long): Boolean
+
+    /** Returns Linux thread IDs (`appine-gles`, `appine-wayland`) for ADPF PerformanceHintSession. */
+    @JvmStatic
+    external fun displayPerfThreadIds(machine: Long): IntArray?
+
     /** Updates display scaling (`<= 0f` = Auto) and reconfigures outputs and windows. */
     @JvmStatic
     external fun displaySetScale(machine: Long, scaleOverride: Float)
