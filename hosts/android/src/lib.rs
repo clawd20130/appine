@@ -1223,10 +1223,19 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayAttachSurface<'
     height_px: jint,
     density: jfloat,
     scale_override: jfloat,
+    refresh_mhz: jint,
 ) {
     guarded!("Native.displayAttachSurface", (), {
         if let Some(d) = display_of(handle) {
-            d.attach_surface(&env, &surface, width_px, height_px, density, scale_override);
+            d.attach_surface(
+                &env,
+                &surface,
+                width_px,
+                height_px,
+                density,
+                scale_override,
+                refresh_mhz,
+            );
         }
     })
 }

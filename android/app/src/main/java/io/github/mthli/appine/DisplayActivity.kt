@@ -89,7 +89,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private var attachedMachine = 0L
+    private var lastRefreshMachine = 0L
     private var lastRefreshMhz = 0
+    private var lastFrameRateSurface: Surface? = null
     private var lastSurfaceFrameRateHz = 0f
     private var vsyncPosted = false
     private var toolbarExpanded = true
@@ -108,7 +110,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
-            if (isFinishing || isDestroyed) return
+            if (isFinishing || isDestroyed || !resumed || Privacy.locked(this@DisplayActivity)) return
             if (display?.displayId != displayId) return
             requestPreferredDisplayMode()
             syncDisplayRefreshRate()
@@ -163,6 +165,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             activeSurface = null
             surfaceWidth = 0
             surfaceHeight = 0
+            lastFrameRateSurface = null
             lastSurfaceFrameRateHz = 0f
         }
     }
@@ -200,8 +203,6 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         displayManager = getSystemService(DisplayManager::class.java)
         clipboardManager = getSystemService(ClipboardManager::class.java)
         requestPreferredDisplayMode()
-        displayManager?.registerDisplayListener(displayListener, main)
-        displayListening = true
         directTouch = Settings.displayDirectTouch(this)
         displayScale = Settings.displayScale(this)
 
@@ -335,8 +336,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     override fun onResume() {
         super.onResume()
         resumed = true
+        registerDisplayListener()
         requestPreferredDisplayMode()
-        syncDisplayRefreshRate()
         syncSurfaceSecurity()
         registerClipboardListener()
         if (Privacy.locked(this)) {
@@ -355,6 +356,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     override fun onPause() {
         resumed = false
+        unregisterDisplayListener()
         unregisterClipboardListener()
         dismissActiveDialog()
         clearHostClipboardOffer()
@@ -365,6 +367,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     }
 
     override fun onStop() {
+        unregisterDisplayListener()
         unregisterClipboardListener()
         dismissActiveDialog()
         clearHostClipboardOffer()
@@ -383,15 +386,14 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     override fun onDestroy() {
         main.removeCallbacks(fadeToolbar)
-        if (displayListening) {
-            displayManager?.unregisterDisplayListener(displayListener)
-            displayListening = false
-        }
+        unregisterDisplayListener()
         unregisterClipboardListener()
         dismissActiveDialog()
         clearHostClipboardOffer()
         noticeToast?.cancel()
         noticeToast = null
+        lastFrameRateSurface = null
+        lastSurfaceFrameRateHz = 0f
         Privacy.removeListener(privacyListener)
         detachSurface()
         super.onDestroy()
@@ -415,6 +417,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun resumeUnlockedSession(requestFocus: Boolean) {
         if (requestFocus) inputView.requestFocus()
+        requestPreferredDisplayMode()
         attachSurfaceIfReady()
         scheduleVsync()
         syncHostClipboardToGuest()
@@ -556,8 +559,21 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         activeSurface = null
         surfaceWidth = 0
         surfaceHeight = 0
+        lastFrameRateSurface = null
         lastSurfaceFrameRateHz = 0f
         installSurfaceView(secure)
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListening) return
+        displayManager?.registerDisplayListener(displayListener, main)
+        displayListening = true
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListening) return
+        displayManager?.unregisterDisplayListener(displayListener)
+        displayListening = false
     }
 
     private fun preferredDisplayMode(): Display.Mode? {
@@ -596,7 +612,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         if (!surface.isValid) return
         val targetHz = preferredDisplayMode()?.refreshRate ?: display?.refreshRate ?: return
         if (!targetHz.isFinite() || targetHz <= 0f) return
-        if (lastSurfaceFrameRateHz == targetHz) return
+        if (lastFrameRateSurface === surface && lastSurfaceFrameRateHz == targetHz) return
+        lastFrameRateSurface = surface
         lastSurfaceFrameRateHz = targetHz
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             surface.setFrameRate(
@@ -609,13 +626,15 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         }
     }
 
-    private fun syncDisplayRefreshRate(machine: Long = activeMachine()) {
+    private fun syncDisplayRefreshRate() {
         activeSurface?.let { applySurfaceFrameRate(it) }
+        val machine = attachedMachine
         if (machine == 0L) return
         val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
         if (mhz <= 0) return
-        if (mhz != lastRefreshMhz || attachedMachine != machine) {
+        if (mhz != lastRefreshMhz || lastRefreshMachine != machine) {
             lastRefreshMhz = mhz
+            lastRefreshMachine = machine
             Native.displaySetRefreshRate(machine, mhz)
         }
     }
@@ -630,9 +649,19 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         if (attachedMachine != 0L && attachedMachine != m) {
             Native.displayDetachSurface(attachedMachine)
             attachedMachine = 0L
+            lastRefreshMachine = 0L
+            lastRefreshMhz = 0
         }
         attachedMachine = m
-        syncDisplayRefreshRate(m)
+        applySurfaceFrameRate(surface)
+        val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
+        if (mhz > 0) {
+            lastRefreshMhz = mhz
+            lastRefreshMachine = m
+        } else {
+            lastRefreshMhz = 0
+            lastRefreshMachine = 0L
+        }
         Native.displaySetCursorVisible(m, !directTouch)
         Native.displayAttachSurface(
             m,
@@ -641,12 +670,14 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             surfaceHeight,
             resources.displayMetrics.density,
             displayScale,
+            mhz,
         )
         scheduleVsync()
     }
 
     private fun detachSurface() {
         cancelVsync()
+        lastRefreshMachine = 0L
         lastRefreshMhz = 0
         val m = attachedMachine
         if (m != 0L) {
@@ -1029,7 +1060,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             }
             if (matching.isEmpty()) return null
             val pool = matching.filter { it.hasSeamlessGroup }.ifEmpty { matching }
-            return pool.maxByOrNull { it.refreshRate }?.modeId
+            val maxRate = pool.maxOf { it.refreshRate }
+            return pool.firstOrNull { it.modeId == current.modeId && it.refreshRate == maxRate }?.modeId
+                ?: pool.first { it.refreshRate == maxRate }.modeId
         }
 
         /** Converts a display refresh rate in Hz to Wayland millihertz, or `0` if invalid. */

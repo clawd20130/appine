@@ -107,6 +107,8 @@ impl CompositorState {
         let mut effects = CompositorEffects::default();
         if output.refresh_mhz == 0 {
             output.refresh_mhz = self.output.refresh_mhz;
+        } else {
+            output.refresh_mhz = output.refresh_mhz.min(i32::MAX as u32);
         }
         if output == self.output {
             return effects;
@@ -161,7 +163,11 @@ impl CompositorState {
     }
 
     pub(crate) fn set_output_refresh_mhz(&mut self, refresh_mhz: u32) {
-        if refresh_mhz == 0 || refresh_mhz == self.output.refresh_mhz {
+        if refresh_mhz == 0 {
+            return;
+        }
+        let refresh_mhz = refresh_mhz.min(i32::MAX as u32);
+        if refresh_mhz == self.output.refresh_mhz {
             return;
         }
         self.output.refresh_mhz = refresh_mhz;

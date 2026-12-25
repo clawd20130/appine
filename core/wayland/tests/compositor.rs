@@ -3968,6 +3968,164 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
     comp.stop();
 }
 
+#[test]
+fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
+    let decode_mode = |evs: &[Event], oid: u32| -> Vec<(u32, i32, i32, i32)> {
+        evs.iter()
+            .filter(|e| e.object_id == oid && e.opcode == wl_output::EVT_MODE)
+            .map(|e| {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&e.payload, &mut q);
+                (
+                    dec.u32().unwrap(),
+                    dec.i32().unwrap(),
+                    dec.i32().unwrap(),
+                    dec.i32().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        OutputConfig::new(1080, 1920, 240)
+            .with_refresh_mhz(0)
+            .refresh_mhz,
+        60_000
+    );
+    assert_eq!(
+        OutputConfig::new(1080, 1920, 240)
+            .with_refresh_mhz(u32::MAX)
+            .refresh_mhz,
+        i32::MAX as u32
+    );
+
+    let sink = MockSink::new();
+    let comp = Compositor::new(OutputConfig::new(1264, 2650, 240), sink);
+
+    // v4 client with a configured toplevel.
+    let mut c4 = TestClient::connect(&comp);
+    let g4 = c4.bind_all_globals();
+    let (surf, _xs, tl, ..) = c4.create_configured_toplevel(&g4, "refresh2", "refresh2", None);
+    let (_pool, buf, _) =
+        c4.create_shm_buffer(g4.shm, 32, 32, wl_shm::FORMAT_XRGB8888, [1, 2, 3, 0], true);
+    c4.attach_and_commit(surf, buf, None);
+    let _ = c4.roundtrip();
+
+    // v1 client binding wl_output at version 1 (must not receive wl_output.done).
+    let mut c1 = TestClient::connect(&comp);
+    let reg1 = c1.alloc_id();
+    let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
+    get_reg.u32(reg1);
+    c1.send(get_reg);
+    let reg_evs = c1.roundtrip();
+    let out_name = reg_evs
+        .iter()
+        .find_map(|ev| {
+            if ev.object_id == reg1 && ev.opcode == wl_registry::EVT_GLOBAL {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&ev.payload, &mut q);
+                let name = dec.u32().unwrap();
+                let iface = dec.string().unwrap();
+                let _ver = dec.u32().unwrap();
+                (iface == "wl_output").then_some(name)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let out_v1 = c1.alloc_id();
+    let mut bind = WireEncoder::new(reg1, wl_registry::REQ_BIND);
+    bind.u32(out_name).string("wl_output").u32(1).u32(out_v1);
+    c1.send(bind);
+    let _ = c1.roundtrip();
+
+    // Refresh-only set_output delegates to set_output_refresh_mhz without reconfiguring toplevels,
+    // and omits wl_output.done for v1 clients.
+    comp.set_output(OutputConfig::new(1264, 2650, 240).with_refresh_mhz(90_000));
+    let evs4 = c4.roundtrip();
+    assert_eq!(
+        decode_mode(&evs4, g4.output),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            1264,
+            2650,
+            90_000
+        )]
+    );
+    assert!(
+        evs4.iter()
+            .any(|e| e.object_id == g4.output && e.opcode == wl_output::EVT_DONE)
+    );
+    assert!(
+        !evs4
+            .iter()
+            .any(|e| e.object_id == g4.output && e.opcode == wl_output::EVT_GEOMETRY)
+    );
+    assert!(
+        !evs4
+            .iter()
+            .any(|e| e.object_id == tl && e.opcode == xdg_toplevel::EVT_CONFIGURE)
+    );
+
+    let evs1 = c1.roundtrip();
+    assert_eq!(
+        decode_mode(&evs1, out_v1),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            1264,
+            2650,
+            90_000
+        )]
+    );
+    assert!(
+        !evs1
+            .iter()
+            .any(|e| e.object_id == out_v1 && e.opcode == wl_output::EVT_DONE)
+    );
+
+    // set_output with refresh_mhz == 0 preserves the current 90_000 mHz across a resize.
+    comp.set_output(OutputConfig {
+        physical_width: 1080,
+        physical_height: 2400,
+        scale_120: 240,
+        refresh_mhz: 0,
+    });
+    let resize_evs = c4.roundtrip();
+    assert_eq!(
+        decode_mode(&resize_evs, g4.output),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            1080,
+            2400,
+            90_000
+        )]
+    );
+    assert!(
+        resize_evs
+            .iter()
+            .any(|e| e.object_id == tl && e.opcode == xdg_toplevel::EVT_CONFIGURE)
+    );
+    let _ = c1.roundtrip();
+
+    // Values above i32::MAX clamp to i32::MAX (positive on the wire) and deduplicate on repeat.
+    comp.set_output_refresh_mhz(u32::MAX);
+    let clamped_evs = c4.roundtrip();
+    assert_eq!(
+        decode_mode(&clamped_evs, g4.output),
+        vec![(
+            wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
+            1080,
+            2400,
+            i32::MAX
+        )]
+    );
+    comp.set_output_refresh_mhz(u32::MAX);
+    let repeat_evs = c4.roundtrip();
+    assert!(decode_mode(&repeat_evs, g4.output).is_empty());
+
+    comp.stop();
+}
+
 // ---- zwp_pointer_constraints_v1 / zwp_relative_pointer_manager_v1 ----
 
 impl TestClient {

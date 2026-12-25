@@ -320,6 +320,10 @@ pub fn compute_output_config(
 
 // ---- Shared state & DisplaySink bridge ----
 
+fn normalize_refresh_mhz(refresh_mhz: i32) -> Option<u32> {
+    (refresh_mhz > 0).then(|| (refresh_mhz as u32).clamp(1_000, 1_000_000))
+}
+
 #[derive(Clone, Copy)]
 struct SurfaceMetrics {
     width_px: i32,
@@ -552,6 +556,7 @@ impl AndroidDisplay {
 
     /// Attaches or resizes the Android `Surface`, lazily spawning `appine-gles` on demand and
     /// updating Wayland `wl_output` / `wp_fractional_scale_v1` / `xdg_toplevel.configure`.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_surface(
         &self,
         env: &JNIEnv<'_>,
@@ -560,6 +565,7 @@ impl AndroidDisplay {
         height_px: i32,
         density: f32,
         scale_override: f32,
+        refresh_mhz: i32,
     ) {
         let Some(window) = NativeWindowHandle::from_surface(env, surface) else {
             return;
@@ -572,9 +578,13 @@ impl AndroidDisplay {
             m.height_px = h;
             m.density = density;
             m.scale_override = scale_override;
+            if let Some(mhz) = normalize_refresh_mhz(refresh_mhz) {
+                m.refresh_mhz = mhz;
+            }
             m.refresh_mhz
         };
-        let cfg = compute_output_config(w, h, density, scale_override).with_refresh_mhz(refresh_mhz);
+        let cfg =
+            compute_output_config(w, h, density, scale_override).with_refresh_mhz(refresh_mhz);
         self.compositor.set_output(cfg);
         self.compositor.set_presenting(true);
 
@@ -643,10 +653,9 @@ impl AndroidDisplay {
     /// Updates the reported display refresh rate in millihertz (ignoring `<= 0`) and notifies
     /// connected Wayland clients via `wl_output.mode` + `wl_output.done`.
     pub fn set_refresh_rate(&self, refresh_mhz: i32) {
-        if refresh_mhz <= 0 {
+        let Some(mhz) = normalize_refresh_mhz(refresh_mhz) else {
             return;
-        }
-        let mhz = (refresh_mhz as u32).clamp(1_000, 1_000_000);
+        };
         lock_unpoisoned(&self.shared.metrics).refresh_mhz = mhz;
         self.compositor.set_output_refresh_mhz(mhz);
     }

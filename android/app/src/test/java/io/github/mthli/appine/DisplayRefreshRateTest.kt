@@ -41,6 +41,39 @@ class DisplayRefreshRateTest {
     }
 
     @Test
+    fun preservesCurrentModeOnHighestRefreshRateTie() {
+        val current = DisplayModeCandidate(
+            modeId = 2,
+            physicalWidth = 1264,
+            physicalHeight = 2780,
+            refreshRate = 120f,
+            hasSeamlessGroup = true,
+        )
+        val supported = listOf(
+            DisplayModeCandidate(1, 1264, 2780, 120f, hasSeamlessGroup = true),
+            current,
+            DisplayModeCandidate(3, 1264, 2780, 60f, hasSeamlessGroup = true),
+        )
+        assertEquals(2, selectPreferredDisplayModeId(current, supported))
+    }
+
+    @Test
+    fun prefersSeamlessModeOverNonSeamlessCurrentAtSameRate() {
+        val current = DisplayModeCandidate(
+            modeId = 2,
+            physicalWidth = 1264,
+            physicalHeight = 2780,
+            refreshRate = 120f,
+            hasSeamlessGroup = false,
+        )
+        val supported = listOf(
+            DisplayModeCandidate(1, 1264, 2780, 120f, hasSeamlessGroup = true),
+            current,
+        )
+        assertEquals(1, selectPreferredDisplayModeId(current, supported))
+    }
+
+    @Test
     fun preservesResolutionWhenHigherRateDiffersInSize() {
         val current = DisplayModeCandidate(modeId = 10, physicalWidth = 1440, physicalHeight = 3200, refreshRate = 60f)
         val supported = listOf(

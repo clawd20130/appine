@@ -675,12 +675,7 @@ impl ClientState {
             .i32(wl_output::TRANSFORM_NORMAL);
         self.send(geo);
 
-        let mut mode = WireEncoder::new(output_id, wl_output::EVT_MODE);
-        mode.u32(wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED)
-            .i32(cfg.physical_width as i32)
-            .i32(cfg.physical_height as i32)
-            .i32(cfg.refresh_mhz as i32);
-        self.send(mode);
+        self.send_output_mode_event(output_id, cfg);
 
         if version >= 2 {
             let mut scale = WireEncoder::new(output_id, wl_output::EVT_SCALE);
@@ -701,13 +696,17 @@ impl ClientState {
         }
     }
 
-    fn send_output_mode(&self, output_id: u32, version: u32, cfg: OutputConfig) {
+    fn send_output_mode_event(&self, output_id: u32, cfg: OutputConfig) {
         let mut mode = WireEncoder::new(output_id, wl_output::EVT_MODE);
         mode.u32(wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED)
             .i32(cfg.physical_width as i32)
             .i32(cfg.physical_height as i32)
-            .i32(cfg.refresh_mhz as i32);
+            .i32(cfg.refresh_mhz.min(i32::MAX as u32) as i32);
         self.send(mode);
+    }
+
+    fn send_output_mode(&self, output_id: u32, version: u32, cfg: OutputConfig) {
+        self.send_output_mode_event(output_id, cfg);
         if version >= 2 {
             self.send(WireEncoder::new(output_id, wl_output::EVT_DONE));
         }

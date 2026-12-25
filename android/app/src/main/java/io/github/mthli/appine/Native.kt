@@ -269,6 +269,7 @@ internal object Native {
         heightPx: Int,
         density: Float,
         scaleOverride: Float,
+        refreshMhz: Int,
     )
 
     /** Detaches the display [Surface], tearing down EGL/GLES and pausing frame callbacks. */

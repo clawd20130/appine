@@ -5,13 +5,13 @@
 >
 > Verified: 2026-12-13 (full mapping, 12 claims independently verified across DisplayActivity, DisplayInputView, DisplayTouchpad, DisplayExtraKeysView, DisplayKeys, manifest/Privacy integration, and DisplayInputUnitTest)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: DisplayTouchpad scrollStop emission on finger lift, third finger, or cancel and atomic X/Y DisplayInputView scroll forwarding)
+> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: native display refresh-rate mode selection, Surface.setFrameRate, foreground DisplayListener tracking, and DisplayRefreshRateTest)
 
 ## Responsibilities
 
-`android/display` owns the Android UI, input translation, IME bridge, and clipboard/Privacy integration for Appine's experimental Wayland graphical display (`DisplayActivity.kt`, `DisplayInputView.kt`, `DisplayTouchpad.kt`, `DisplayExtraKeysView.kt`, `DisplayKeys.kt`, and JVM unit tests in `DisplayInputUnitTest.kt`).
+`android/display` owns the Android UI, input translation, IME bridge, and clipboard/Privacy integration for Appine's experimental Wayland graphical display (`DisplayActivity.kt`, `DisplayInputView.kt`, `DisplayTouchpad.kt`, `DisplayExtraKeysView.kt`, `DisplayKeys.kt`, and JVM unit tests in `DisplayInputUnitTest.kt` and `DisplayRefreshRateTest.kt`).
 
-- Hosts the fullscreen `SurfaceView` backing `hosts/android/src/display.rs`'s lazy EGL/GLES 3.0 renderer, recreating the `SurfaceView` whenever Privacy Mode's `setSecure` flag changes and synchronously detaching on `surfaceDestroyed`.
+- Hosts the fullscreen `SurfaceView` backing `hosts/android/src/display.rs`'s lazy EGL/GLES 3.0 renderer, recreating the `SurfaceView` whenever Privacy Mode's `setSecure` flag changes, requesting the native highest seamless display mode and `Surface.setFrameRate`, forwarding active display refresh rates via `DisplayManager.DisplayListener`, and synchronously detaching on `surfaceDestroyed`.
 - Drives on-demand `Choreographer` VSync pacing while resumed, attached, and unlocked, and handles `WindowInsetsCompat` padding (system bars, display cutout, IME) plus IME-gated visibility of the single-row extra-keys bar.
 - Captures touchscreen fingers (virtual touchpad by default or toggleable direct `wl_touch`), hardware mice/trackpads, hardware keyboards, and Android soft-keyboard/IME `InputConnection` events, merging latched extra-key modifiers and dropping input under Privacy Mode lock.
 - Mediates foreground-only, unlocked, 1 MiB UTF-8-bounded bidirectional `ClipboardManager` sync with echo/multi-MIME deduplication.
@@ -21,12 +21,13 @@ Outside the module: native EGL/GLES rendering, scaling math, and JNI live in `an
 
 ## Key types
 
-- `DisplayActivity` (`FragmentActivity`, `TerminalService.Listener`, `Privacy.Listener`): Non-exported `singleTop` activity owning `SurfaceView`, `DisplayInputView`, `DisplayExtraKeysView`, floating toolbar, `showPrivate()`-protected dialogs, `Choreographer` VSync, and foreground clipboard sync. `DisplayActivity.Companion` exposes constants (`AUTO_SCALE_OVERRIDE = 0f`, `AUTO_IME_WINDOW_MS = 1_500L`, `MAX_CLIPBOARD_BYTES = 1 MiB`) and `truncateUtf8`.
+- `DisplayActivity` (`FragmentActivity`, `TerminalService.Listener`, `Privacy.Listener`): Non-exported `singleTop` activity owning `SurfaceView`, `DisplayInputView`, `DisplayExtraKeysView`, floating toolbar, `showPrivate()`-protected dialogs, native refresh-rate mode selection and `DisplayManager.DisplayListener`, `Choreographer` VSync, and foreground clipboard sync. `DisplayActivity.Companion` exposes constants (`AUTO_SCALE_OVERRIDE = 0f`, `AUTO_IME_WINDOW_MS = 1_500L`, `MAX_CLIPBOARD_BYTES = 1 MiB`), `DisplayModeCandidate`, `selectPreferredDisplayModeId`, `refreshRateToMhz`, and `truncateUtf8`.
 - `DisplayInputView` (and inner `DisplayInputConnection : BaseInputConnection`, `DisplayInputView.Host`): Transparent focusable `View` layered over `SurfaceView`, routing hardware pointers, direct `wl_touch`, virtual touchpad gestures, hardware keys, and Android IME sessions to `Native.display*`.
 - `DisplayTouchpad` (and `DisplayTouchpad.Sink`): View-decoupled gesture state machine translating touchscreen streams into relative pointer deltas with velocity acceleration, 1/2/3-finger tap clicks, double-tap-drag left hold, and two-finger natural scrolling.
 - `DisplayExtraKeysView` (and `DisplayExtraKeysView.Target`): 36 dp single-row IME-attached modifier/navigation bar (`ESC`, `TAB`, `CTRL`, `ALT`, `SUPER`, `←`, `↓`, `↑`, `→`) with one-shot latch, long-press lock + indicator bar, and 80 ms arrow key repeat.
 - `DisplayKeys`: Stateless `internal object` defining Linux evdev mouse/key scancode constants, Wayland `wl_pointer::axis_source` constants, `Native.displayTouch` action constants, XKB modifier bitmasks aligned with `core/wayland/src/keymap.rs`, Android `KeyEvent` → evdev/XKB translation helpers, and UTF-16 → UTF-8 byte-offset conversion.
 - `DisplayInputUnitTest`: Pure-JVM JUnit 4 suite (10 cases) testing `DisplayTouchpad`, `DisplayKeys`, `Settings.normalizeDisplayScale`, and `DisplayActivity.truncateUtf8`.
+- `DisplayRefreshRateTest`: Pure-JVM JUnit 4 suite (7 cases) testing `DisplayActivity.selectPreferredDisplayModeId` (highest matching-resolution rate, seamless-switching group preference, current-mode tie-breaking, invalid rates) and `DisplayActivity.refreshRateToMhz`.
 
 ## Public entry points
 
@@ -37,24 +38,25 @@ Outside the module: native EGL/GLES rendering, scaling math, and JNI live in `an
 - **`DisplayTouchpad` hooks**: `onMotionEvent` and internal `onPointerDown`, `onPointersMove`, `onPointerUp`, `cancel` (also used directly by `DisplayInputUnitTest`).
 - **`DisplayExtraKeysView` hooks**: `ctrl`/`alt`/`superKey`, `modsMask()`, `modifiersUsed()`, `clearAll()`, `cancelPresses()`.
 - **`DisplayKeys` helpers**: `evdevOf(androidKeyCode)`, `isModifier(androidKeyCode)`, `depressedMods(metaState)`, `lockedMods(metaState)`, `utf16OffsetToUtf8Bytes(text, utf16Offset)`.
-- **Test-visible hooks on `DisplayActivity`**: `displaySurfaceView`, `displayInputView`, `displayExtraKeysView`, `displayWindowsButton`, `displayScaleButton`, `isSurfaceSecure`, `syncHostClipboardToGuest()`, `clearHostClipboardOffer()`, `showSoftKeyboard()`, `hideSoftKeyboard()`, `applyDisplayScale(scale)`, `showScalePicker()`, `showWindowSwitcher()`, `truncateUtf8`.
+- **Test-visible hooks on `DisplayActivity`**: `displaySurfaceView`, `displayInputView`, `displayExtraKeysView`, `displayWindowsButton`, `displayScaleButton`, `isSurfaceSecure`, `syncHostClipboardToGuest()`, `clearHostClipboardOffer()`, `showSoftKeyboard()`, `hideSoftKeyboard()`, `applyDisplayScale(scale)`, `showScalePicker()`, `showWindowSwitcher()`, `DisplayModeCandidate`, `selectPreferredDisplayModeId`, `refreshRateToMhz`, `truncateUtf8`.
 
 ## Data flow / lifecycle
 
 ### Activity, service binding, and auto-close
 
-- `onCreate` enables edge-to-edge layout (`decorFitsSystemWindows = false`), loads persisted `Settings.displayDirectTouch` and `Settings.displayScale`, builds `contentColumn` (`surfaceContainer` stacking `SurfaceView` beneath `DisplayInputView`, above `DisplayExtraKeysView`) plus the top-right floating `toolbar`, registers `Privacy.addListener`, and starts the 3 s toolbar idle fade timer (`alpha = 0.4f` over 250 ms).
+- `onCreate` enables edge-to-edge layout (`decorFitsSystemWindows = false`), requests the preferred high-refresh display mode, loads persisted `Settings.displayDirectTouch` and `Settings.displayScale`, builds `contentColumn` (`surfaceContainer` stacking `SurfaceView` beneath `DisplayInputView`, above `DisplayExtraKeysView`) plus the top-right floating `toolbar`, registers `Privacy.addListener`, and starts the 3 s toolbar idle fade timer (`alpha = 0.4f` over 250 ms).
 - `OnApplyWindowInsetsListener` pads `contentColumn` with `systemBars | displayCutout | ime` (shrinking the Wayland surface and lifting `DisplayExtraKeysView` above the IME), positions `toolbar` using `systemBars | displayCutout` + `8 dp`, sets `extraKeysView` visible only when `imeVisible && !Privacy.locked(this)`, cancels active extra-key presses when `!imeVisible`, and consumes the insets.
 - `onStart` starts and binds `TerminalService`. `onServiceConnected` registers `DisplayActivity` as a listener and immediately calls `finish()` if `machine == 0L || !guiAvailable || displayWindowCount <= 0`; otherwise it updates toolbar state, attaches the surface if ready, and syncs the host clipboard.
 - `onDisplayWindowsChanged` calls `finish()` (after dismissing active dialogs and detaching the surface) when `count <= 0`; `onRestarting` and `onExitAll` run `closeForServiceStop()` (dismiss dialogs, clear host clipboard offer, reset input, detach surface, `finish()`).
-- `onPause` stops clipboard listening, dismisses dialogs, clears the host clipboard offer, cancels VSync, resets `DisplayInputView`, and calls `extraKeysView.cancelPresses()` (preserving locked modifiers). `onStop` additionally calls `extraKeysView.clearAll()`, detaches the surface, removes the listener, and unbinds `TerminalService` while guest Wayland clients keep running inside the service.
+- `onPause` stops display and clipboard listening, dismisses dialogs, clears the host clipboard offer, cancels VSync, resets `DisplayInputView`, and calls `extraKeysView.cancelPresses()` (preserving locked modifiers). `onStop` additionally calls `extraKeysView.clearAll()`, detaches the surface, removes the listener, and unbinds `TerminalService` while guest Wayland clients keep running inside the service.
 
-### Surface attachment, `setSecure`, and VSync
+### Surface attachment, `setSecure`, refresh rate, and VSync
 
 - `installSurfaceView(secure)` sets `SurfaceView.setSecure(secure)` before inserting it at `surfaceContainer` index `0` and installing `SurfaceHolder.Callback`.
-- `syncSurfaceSecurity()` runs on `onResume`, `onPrivacyUnlocked`, and `Privacy.addListener` broadcasts; when `Settings.privacyMode(this)` differs from `appliedSecure`, `recreateSurfaceView` detaches the native surface, removes the old view, zeroes surface dimensions, and inserts a new `SurfaceView`.
-- `surfaceChanged` calls `attachSurfaceIfReady()`, which checks unlocked state, valid non-zero `Surface`, and active GUI machine handle, pushes `Native.displaySetCursorVisible(m, !directTouch)`, calls `Native.displayAttachSurface(m, surface, w, h, density, displayScale)`, and posts a VSync frame.
-- `surfaceDestroyed` calls `detachSurface()` synchronously before returning so native code releases `EGLSurface` and `ANativeWindow` before SurfaceFlinger reclaims the buffer queue.
+- `syncSurfaceSecurity()` runs on `onResume`, `onPrivacyUnlocked`, and `Privacy.addListener` broadcasts; when `Settings.privacyMode(this)` differs from `appliedSecure`, `recreateSurfaceView` detaches the native surface, removes the old view, zeroes surface dimensions and cached frame-rate surface state, and inserts a new `SurfaceView`.
+- `requestPreferredDisplayMode()` runs on `onCreate`, `onResume`, unlock resume, and foreground `DisplayManager.DisplayListener.onDisplayChanged`, setting `window.attributes.preferredDisplayModeId` via `selectPreferredDisplayModeId` (highest refresh rate matching current physical dimensions, preferring API 31+ modes with non-empty `alternativeRefreshRates`, preserving `current.modeId` on ties). `displayListener` is registered between `onResume` and `onPause` (with `onStop`/`onDestroy` cleanup) and ignores callbacks while finishing, destroyed, paused, or Privacy-locked.
+- `surfaceChanged` calls `attachSurfaceIfReady()`, which checks unlocked state, valid non-zero `Surface`, and active GUI machine handle, applies `Surface.setFrameRate` (`FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` plus `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS` on API 31+, deduplicated per `(Surface, targetHz)`), pushes `Native.displaySetCursorVisible(m, !directTouch)`, passes the active `display.refreshRate` in mHz (`refreshRateToMhz`, clamped `1_000..=1_000_000`) atomically into `Native.displayAttachSurface(m, surface, w, h, density, displayScale, mhz)`, and posts a VSync frame. Subsequent foreground `onDisplayChanged` events re-apply `Surface.setFrameRate` and call `Native.displaySetRefreshRate(machine, mhz)` when `(attachedMachine, mhz)` changes.
+- `surfaceDestroyed` calls `detachSurface()` synchronously (clearing `lastRefreshMachine`/`lastRefreshMhz` and cached `lastFrameRateSurface`) before returning so native code releases `EGLSurface` and `ANativeWindow` before SurfaceFlinger reclaims the buffer queue.
 - `Choreographer` VSync is strictly on-demand: `onDisplayFrameRequested` calls `scheduleVsync()`, which posts one `FrameCallback` only while `resumed && attachedMachine != 0L && !Privacy.locked(this)`; the callback invokes `Native.displayVsync(m, frameTimeNanos / 1_000_000L)` without self-reposting.
 
 ### Touch, pointer, hardware keyboard, and IME input

@@ -146,10 +146,11 @@ impl OutputConfig {
         }
     }
 
-    /// Returns a copy with `refresh_mhz` updated when non-zero.
+    /// Returns a copy with `refresh_mhz` updated when non-zero (clamped to `i32::MAX` for the
+    /// Wayland `wl_output.mode` wire format).
     pub fn with_refresh_mhz(mut self, refresh_mhz: u32) -> Self {
         if refresh_mhz > 0 {
-            self.refresh_mhz = refresh_mhz;
+            self.refresh_mhz = refresh_mhz.min(i32::MAX as u32);
         }
         self
     }
