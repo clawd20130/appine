@@ -3497,6 +3497,7 @@ fn presentation_feedback_presents_newest_commit_and_discards_superseded() {
         Some(PresentTime {
             sec: 0x1_0000_0002,
             nsec: 345,
+            seq: 0,
         }),
     );
     let evs = c.roundtrip();
@@ -3528,7 +3529,11 @@ fn presentation_feedback_presents_newest_commit_and_discards_superseded() {
     // The next frame presents the late update.
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 3, nsec: 0 }),
+        Some(PresentTime {
+            sec: 3,
+            nsec: 0,
+            seq: 0,
+        }),
     );
     let evs = c.roundtrip();
     assert_eq!(
@@ -3611,7 +3616,11 @@ fn presentation_feedback_discarded_when_hidden_dropped_background_or_destroyed()
     let _ = c.roundtrip();
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 7, nsec: 0 }),
+        Some(PresentTime {
+            sec: 7,
+            nsec: 0,
+            seq: 0,
+        }),
     );
     let evs = c.roundtrip();
     assert_eq!(
@@ -3679,7 +3688,11 @@ fn presentation_feedback_of_sync_subsurface_waits_for_parent_commit() {
     assert!(!comp.presentation_pending());
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 1, nsec: 0 }),
+        Some(PresentTime {
+            sec: 1,
+            nsec: 0,
+            seq: 0,
+        }),
     );
     let evs = c.roundtrip();
     assert!(events_for(&evs, &[fb_child]).is_empty());
@@ -3689,7 +3702,11 @@ fn presentation_feedback_of_sync_subsurface_waits_for_parent_commit() {
     assert!(comp.presentation_pending());
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 2, nsec: 0 }),
+        Some(PresentTime {
+            sec: 2,
+            nsec: 0,
+            seq: 0,
+        }),
     );
     let evs = c.roundtrip();
     assert_eq!(
@@ -3745,7 +3762,11 @@ fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_syn
     let _ = c.roundtrip();
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 1, nsec: 0 }),
+        Some(PresentTime {
+            sec: 1,
+            nsec: 0,
+            seq: 0,
+        }),
     );
     let evs = c.roundtrip();
     assert_eq!(
@@ -3761,7 +3782,14 @@ fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_syn
     let snap = comp.snapshot();
     c.attach_and_commit(surf, buf2, Some(Rect::new(0, 0, 10, 10)));
     let _ = c.roundtrip();
-    comp.frame_presented(snap.commit_seq, Some(PresentTime { sec: 2, nsec: 0 }));
+    comp.frame_presented(
+        snap.commit_seq,
+        Some(PresentTime {
+            sec: 2,
+            nsec: 0,
+            seq: 0,
+        }),
+    );
     let evs = c.roundtrip();
     assert_eq!(
         events_for(&evs, &[fb_shown]),
@@ -3779,7 +3807,11 @@ fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_syn
     let _ = c.roundtrip();
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 3, nsec: 0 }),
+        Some(PresentTime {
+            sec: 3,
+            nsec: 0,
+            seq: 0,
+        }),
     );
     let evs = c.roundtrip();
     assert_eq!(
@@ -3821,7 +3853,11 @@ fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_syn
     let _ = c.roundtrip();
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 4, nsec: 0 }),
+        Some(PresentTime {
+            sec: 4,
+            nsec: 0,
+            seq: 0,
+        }),
     );
     let evs = c.roundtrip();
     assert_eq!(
@@ -3951,7 +3987,11 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
     let _ = c1.roundtrip();
     comp.frame_presented(
         comp.snapshot().commit_seq,
-        Some(PresentTime { sec: 5, nsec: 100 }),
+        Some(PresentTime {
+            sec: 5,
+            nsec: 100,
+            seq: 0x1_0000_002a,
+        }),
     );
     let pres_evs = c1.roundtrip();
     let presented = pres_evs
@@ -3961,7 +4001,73 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
     let mut q = VecDeque::new();
     let mut dec = WireDecoder::new(&presented.payload, &mut q);
     let args: Vec<u32> = (0..7).map(|_| dec.u32().unwrap()).collect();
-    assert_eq!(args, vec![0, 5, 100, 8_333_333, 0, 0, KIND_VSYNC]);
+    assert_eq!(args, vec![0, 5, 100, 8_333_333, 1, 0x2a, KIND_VSYNC]);
+
+    assert_eq!(
+        PresentTime::from_nanos(12_345_678_901, 42),
+        PresentTime {
+            sec: 12,
+            nsec: 345_678_901,
+            seq: 42,
+        }
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn has_pending_frame_callbacks_tracks_only_visible_mapped_surfaces() {
+    let comp = Compositor::new(OutputConfig::new(200, 200, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (bg_surf, ..) = c.create_configured_toplevel(&g, "Bg", "bg", None);
+    let (_p1, bg_buf, _f1) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        true,
+    );
+    c.attach_and_commit(bg_surf, bg_buf, None);
+    let _ = c.roundtrip();
+
+    let (fg_surf, ..) = c.create_configured_toplevel(&g, "Fg", "fg", None);
+    let (_p2, fg_buf, _f2) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 0],
+        true,
+    );
+    c.attach_and_commit(fg_surf, fg_buf, None);
+    let _ = c.roundtrip();
+
+    // Queue a frame callback on the occluded background window only.
+    let cb_bg = c.alloc_id();
+    let mut fr = WireEncoder::new(bg_surf, wl_surface::REQ_FRAME);
+    fr.u32(cb_bg);
+    c.send(fr);
+    c.send(WireEncoder::new(bg_surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(
+        !comp.has_pending_frame_callbacks(),
+        "hidden background window must not keep VSync armed"
+    );
+
+    // Queue a frame callback on the visible foreground window.
+    let cb_fg = c.alloc_id();
+    let mut fr2 = WireEncoder::new(fg_surf, wl_surface::REQ_FRAME);
+    fr2.u32(cb_fg);
+    c.send(fr2);
+    c.send(WireEncoder::new(fg_surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(comp.has_pending_frame_callbacks());
+
+    comp.on_vsync(16);
+    assert!(!comp.has_pending_frame_callbacks());
 
     comp.stop();
 }

@@ -374,6 +374,15 @@ impl CompositorState {
         })
     }
 
+    pub(crate) fn has_pending_frame_callbacks(&self) -> bool {
+        self.visible_surface_keys().into_iter().any(|skey| {
+            self.clients
+                .get(&skey.client_id)
+                .and_then(|c| c.surfaces.get(&skey.surface_id))
+                .is_some_and(|s| s.is_mapped() && !s.committed.frame_callbacks.is_empty())
+        })
+    }
+
     pub(crate) fn report_shm_error(
         &mut self,
         token: &BufferReleaseToken,
