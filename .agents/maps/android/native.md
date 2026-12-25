@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/native.md` for the paired decision history, including pre-split decisions for `android/build`, `android/tests`, and `android/gpu`.
 >
 > Verified: 2026-12-24 (full refresh: direct source inspection across retained runtime JNI, audio, display, and import.rs files; 16 adversarial claims independently verified — 14 confirmed, 1 partial and 1 refuted patched)
+>
+> Maintained: 2026-12-25 (targeted verification only since the full refresh; latest change: `Native.start` maps `tier == 2` to `Tier::DirectArena` when `direct_arena_supported()`, else `Tier::Dbt`)
 
 ## Responsibilities
 
@@ -54,7 +56,7 @@ Paths encode `%`, controls, and invalid UTF-8 as `%XX`; new names are literal UT
 
 | Signature | Contract |
 | --- | --- |
-| `start(store, tier, gpu, gui=false, dmabuf=false): Long` | Starts `Tier::Dbt` (`tier==1`) or `Tier::Interpreter` with unconditional audio and optional `gpu::renderer` (`android/gpu`) and `AndroidDisplay` (`dmabuf` active only when `gpu` and forward AHB route both hold). |
+| `start(store, tier, gpu, gui=false, dmabuf=false): Long` | Starts `Tier::DirectArena` (`tier==2` when `direct_arena_supported()`, else `Tier::Dbt`), `Tier::Dbt` (`tier==1`), or `Tier::Interpreter` with unconditional audio and optional `gpu::renderer` (`android/gpu`) and `AndroidDisplay` (`dmabuf` active only when `gpu` and forward AHB route both hold). |
 | `hasGpu(machine)` / `hasGui(machine)` | Capability flags recorded at machine registration (`false` when missing). |
 | `displaySetListener` / `displayAttachSurface` / `displayDetachSurface` / `displayVsync` / `displaySetScale` | Registers global-ref `DisplayListener`; attaches/detaches `ANativeWindow` (`appine-gles` join); drives VSync and scale overrides (`<= 0f` = Auto). |
 | `displayWindows` / `readDisplayWindows` / `displayActivateWindow` / `displayCloseWindow` | Snapshots toplevels (`id\ttitle\tappId\tactive`) and activates or closes positive window IDs. |

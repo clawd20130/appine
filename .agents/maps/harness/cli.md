@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 9 confirmed, 1 partial patched)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `hosts/cli/tests/gpu.rs` and `tests/guest/prime.c` verify PRIME and dma-buf ABI on Tier 0 and Tier 1)
+> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: `appine-run` accepts `--tier 2` for Tier 2 Direct Arena and labels Tier 1 / Tier 2 `--stats`)
 
 ## Responsibilities
 
@@ -22,7 +22,7 @@ Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `
 
 ## Public entry points
 
-- Binary `appine-run [options] [--] <program> [args...]`, `--rootfs <dir> --import <tar.gz>`, `--rootfs <dir> --export <tar.gz>` (`--tier 0|1`, `--env`, `--pty`/`--no-pty`, `--memory-limit`, `--low-port-offset`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`, `--version` printing AGPLv3+ notice).
+- Binary `appine-run [options] [--] <program> [args...]`, `--rootfs <dir> --import <tar.gz>`, `--rootfs <dir> --export <tar.gz>` (`--tier 0|1|2`, `--env`, `--pty`/`--no-pty`, `--memory-limit`, `--low-port-offset`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`, `--version` printing AGPLv3+ notice).
 - Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` plus 8 `linux`/`aarch64`-gated suites (`audio` 5, `bench` 1, `display` 2, `gpu` 2, `guest` 51, `rootfs` 75, `wayland` 1, `wayland_apps` 4).
 
 ## Data flow / lifecycle

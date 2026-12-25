@@ -1720,8 +1720,8 @@ class TerminalService : Service() {
 
     /** The execution tier was changed in Settings: record it and restart the kernel. */
     fun setTier(value: Int) {
-        if (value == tier) return
-        Settings.setTier(this, value)
+        val normalized = tierChangeTarget(tier, value, Settings.isTier2Supported()) ?: return
+        Settings.setTier(this, normalized)
         restart()
     }
 
@@ -2237,6 +2237,15 @@ class TerminalService : Service() {
 
     companion object {
         private const val TAG = "TerminalService"
+
+        /**
+         * Returns the normalized tier to persist and apply, or null when [requested] resolves to
+         * [current] (e.g. requesting Tier 2 on a non-4 KiB device already running Tier 1).
+         */
+        internal fun tierChangeTarget(current: Int, requested: Int, tier2Supported: Boolean): Int? {
+            val normalized = Settings.normalizeTier(requested, tier2Supported)
+            return if (normalized == current) null else normalized
+        }
 
         /**
          * Finds the tab that owned [console] when kill reports were taken at [epoch]; disjoint

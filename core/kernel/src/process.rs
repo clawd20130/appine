@@ -174,8 +174,23 @@ pub enum Tier {
     /// Tier 0: the interpreter.
     #[default]
     Interpreter,
-    /// Tier 1: a same-ISA pass-through DBT (only on aarch64 Linux hosts).
+    /// Tier 1: a same-ISA pass-through DBT with soft-MMU (only on aarch64 Linux hosts).
     Dbt,
+    /// Tier 2: Tier 1 DBT with a 32 GiB hardware-sandboxed Direct Arena (only on 4 KiB-page
+    /// aarch64 Linux hosts).
+    DirectArena,
+}
+
+impl Tier {
+    /// Whether this tier runs the dynamic binary translator (Tier 1 or Tier 2).
+    pub const fn uses_dbt(self) -> bool {
+        matches!(self, Tier::Dbt | Tier::DirectArena)
+    }
+
+    /// Whether this tier enables the 32 GiB Direct Arena memory backend (Tier 2).
+    pub const fn uses_direct_arena(self) -> bool {
+        matches!(self, Tier::DirectArena)
+    }
 }
 
 /// Run options.

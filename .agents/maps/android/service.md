@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 2 external-verification residuals)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: added `gpu_dmabuf` setting and `setGpuDmabuf`, passed to `Native.start` as `gpu && gpuDmabuf`)
+> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: `Settings.tier` supports Tier 2 Direct Arena on 4 KiB-page hosts, defaulting to Tier 1 and normalizing Tier 2 to Tier 1 on non-4 KiB hosts)
 
 ## Responsibilities
 
@@ -42,7 +42,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 | Preference | Default and service behavior |
 | --- | --- |
-| `tier`, `gpu`, `gpu_dmabuf`, `gui` | Tier 1, GPU off, GPU dma-buf off, GUI off. `setTier`/`setGpu`/`setGpuDmabuf`/`setGui` persist changes and `restart()` a live kernel (`setGpuDmabuf` notifies without restart when `gpu` is off); `gpuAvailable`/`guiAvailable` reflect startup probes and clear on detach/destroy. |
+| `tier`, `gpu`, `gpu_dmabuf`, `gui` | Tier 1 (`0` = Tier 0, `1` = Tier 1 default, `2` = experimental Tier 2 Direct Arena on 4 KiB-page hosts, normalized to `1` on other page sizes), GPU off, GPU dma-buf off, GUI off. `setTier`/`setGpu`/`setGpuDmabuf`/`setGui` persist changes and `restart()` a live kernel (`setGpuDmabuf` notifies without restart when `gpu` is off); `gpuAvailable`/`guiAvailable` reflect startup probes and clear on detach/destroy. |
 | `login` | `auto` (or `root`/named). `setLogin` updates new tabs, refreshes Files roots, notifies listeners; `clearLogin` clears on replace/import. |
 | `run_policy`, `idle_policy`, `keep_awake` | `sleep`/`busy`/`always` (absent falls back to legacy `keep_awake`: `true -> ALWAYS`, else `SLEEP`). Policy writes clear `keep_awake`; non-`ALWAYS` updates `idle_policy`. |
 | `privacy_mode`, `file_access` | Both off (legacy `system_documents` ignored). Enabling privacy clears `file_access`; `setFileAccess(true)` no-ops while privacy is on. Toggling `file_access` (or `privacyChanged`) revokes grants, clears `Native.setTrackChangedDirs(m, false)` on disable, refreshes roots, and notifies listeners. |

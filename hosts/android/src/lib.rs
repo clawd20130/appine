@@ -1118,10 +1118,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             return 0;
         };
         let options = MachineOptions {
-            tier: if tier == 1 {
-                Tier::Dbt
-            } else {
-                Tier::Interpreter
+            tier: match tier {
+                2 if appine_kernel::direct_arena_supported() => Tier::DirectArena,
+                1 | 2 => Tier::Dbt,
+                _ => Tier::Interpreter,
             },
             rootfs: Some(PathBuf::from(store)),
             memory_limit: None,

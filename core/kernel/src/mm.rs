@@ -46,13 +46,18 @@ use std::ops::Range;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::dbt_cache::{DbtDiskCache, DiskSource};
 use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 
 use crate::cell::RefCell;
+use crate::direct_arena::{
+    self, ARENA_SIZE, ArenaBacking, ArenaLease, ArenaMirrorOutcome, ArenaOwners,
+    CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT, ET_DYN_BASE_DIRECT, MAX_GAP_DIRECT,
+    STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
+};
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
 use crate::task::TaskSync;
@@ -98,6 +103,8 @@ pub(crate) mod mdwe {
 /// Minimum gap between the stack top and the upper bound of the mmap area: the default stack size
 /// limit plus 1 GiB. Linux uses 128 MB plus the stack's random offset (up to about 1 GB on arm64).
 const MIN_GAP: u64 = STACK_SIZE + (1 << 30);
+/// Default upper bound of the 47-bit mmap area (page-aligned).
+const DEFAULT_MMAP_TOP: u64 = (STACK_TOP - MIN_GAP) & !(PAGE_SIZE - 1);
 /// Upper bound of that gap, the same as Linux's `MAX_GAP`.
 const MAX_GAP: u64 = STACK_TOP / 6 * 5;
 /// Canonical virtual-address window `[96 TiB, 126 TiB)` for position-independent shared libraries
@@ -1336,6 +1343,10 @@ impl Vma {
         }
     }
 
+    fn arena_eager_len(&self, prot: u32) -> u64 {
+        Mm::eager_fill_len(self.eager_len(), prot, self.backing != Backing::Anonymous).min(self.len)
+    }
+
     fn tmpfs(&self) -> Option<&Rc<crate::vfs::TmpfsMapping>> {
         self.pages.as_ref()?.tmpfs.as_ref()
     }
@@ -1376,11 +1387,29 @@ impl Vma {
             })
     }
 
-    /// Keep first writes observable for anonymous pieces and software-tracked file pages.
+    /// Direct-Arena `memfd`-backed `PrivateFile` VMA (eagerly materialized on `mmap`/`unshare`).
+    #[inline]
+    fn is_memfd_private_file(&self) -> bool {
+        self.backing == Backing::PrivateFile && self.region.is_memfd()
+    }
+
+    /// True while a Direct-Arena `memfd`-backed `PrivateFile` mapping has not yet observed a
+    /// write, so PTEs and arena mirrors stay read-only until the first store.
+    #[inline]
+    fn tracks_memfd_private_write(&self) -> bool {
+        self.is_memfd_private_file() && !self.region.is_memfd_written()
+    }
+
+    /// Keep first writes observable for anonymous pieces, software-tracked file pages, and
+    /// Direct-Arena `memfd`-backed `PrivateFile` mappings whose `HostRegion` has not yet seen a
+    /// write.
     fn prefill_prot(&self) -> u32 {
         let prot = mmu_prot(self.prot);
         if self.pages.is_some()
-            || self.backing == Backing::Anonymous && !self.probe_writes.get() && !self.written.get()
+            || (self.backing == Backing::Anonymous
+                && !self.probe_writes.get()
+                && !self.written.get())
+            || self.tracks_memfd_private_write()
         {
             prot & !prot::WRITE
         } else {
@@ -1476,6 +1505,9 @@ impl Vma {
         if write {
             if self.backing != Backing::Shared {
                 self.written.set(true);
+            }
+            if self.is_memfd_private_file() {
+                self.region.mark_memfd_written();
             }
             unsafe { populate_write_host(host, len) };
         } else {
@@ -1639,7 +1671,8 @@ pub struct Mm {
     users: Vec<Arc<TaskSync>>,
     disk_cache: Option<Arc<DbtDiskCache>>,
     pending_disk_loads: Vec<DiskSource>,
-    /// Tier 1 translations, created when the first thread starts running ([`Mm::code_space`]).
+    /// Tier 1 translations, created when the first thread starts running
+    /// ([`Mm::code_space_with_arenas`]).
     code_space: Option<Arc<CodeSpace>>,
     /// The translation-sharing group ([`CodeGroup`]) and the tag in it.
     code_group: Option<Rc<CodeGroup>>,
@@ -1729,6 +1762,17 @@ pub struct Mm {
     /// A mapping read on demand ([`Fill`]) has been made here (or in the parent before fork).
     fills: bool,
     unmapped_fills: Vec<(Rc<Fill>, u64, u64)>,
+    /// Whether this address space uses the `32 GiB` Direct Arena VA layout and `memfd` backing.
+    direct_arena_eligible: bool,
+    /// Active `32 GiB` hardware-sandboxed Direct Arena slot lease (if currently attached).
+    direct_arena: Option<ArenaLease>,
+}
+
+struct ArenaCowInterval {
+    start: u64,
+    len: u64,
+    prot: Option<u32>,
+    borrowed: bool,
 }
 
 struct PrivateFile {
@@ -1790,7 +1834,7 @@ impl Mm {
             auxv: Rc::from([]),
             mdwe: 0,
             memory_merge: false,
-            mmap_top: STACK_TOP - MIN_GAP,
+            mmap_top: DEFAULT_MMAP_TOP,
             start_stack: 0,
             stack_low: 0,
             cow: RefCell::default(),
@@ -1800,6 +1844,8 @@ impl Mm {
             private_files: Default::default(),
             fills: false,
             unmapped_fills: Vec::new(),
+            direct_arena_eligible: false,
+            direct_arena: None,
         }
     }
 
@@ -1814,10 +1860,40 @@ impl Mm {
     /// is unlimited Linux switches to bottom-up allocation (the legacy layout); here allocation
     /// stays top-down with a gap of [`MAX_GAP`].
     pub fn set_layout(&mut self, stack_limit: u64) {
+        let max_gap = if self.direct_arena_eligible {
+            MAX_GAP_DIRECT
+        } else {
+            MAX_GAP
+        };
         let gap = stack_limit
             .saturating_add(STACK_GUARD_GAP)
-            .clamp(MIN_GAP, MAX_GAP);
-        self.mmap_top = (STACK_TOP - gap) & !(PAGE_SIZE - 1);
+            .clamp(MIN_GAP, max_gap);
+        self.mmap_top = (self.stack_top() - gap) & !(PAGE_SIZE - 1);
+    }
+
+    /// Enables the `32 GiB` Direct Arena virtual-address layout and `memfd` region backing for
+    /// this newly created address space (called during `execve` / `spawn_process`).
+    pub(crate) fn enable_direct_arena_layout(&mut self) {
+        self.direct_arena_eligible = true;
+        self.mmap_top = (STACK_TOP_DIRECT - MIN_GAP) & !(PAGE_SIZE - 1);
+    }
+
+    #[inline]
+    pub(crate) fn stack_top(&self) -> u64 {
+        if self.direct_arena_eligible {
+            STACK_TOP_DIRECT
+        } else {
+            STACK_TOP
+        }
+    }
+
+    #[inline]
+    pub(crate) fn et_dyn_base(&self) -> u64 {
+        if self.direct_arena_eligible {
+            ET_DYN_BASE_DIRECT
+        } else {
+            crate::loader::ET_DYN_BASE
+        }
     }
 
     /// Creates a zeroed anonymous mapping at a fixed address (used by the loader); the range must
@@ -1833,7 +1909,7 @@ impl Mm {
         if !self.is_free(start, len) {
             return Err(Errno::EEXIST);
         }
-        let (region, host) = Self::private_anonymous(len, prot, prot & prot::WRITE != 0)?;
+        let (region, host) = self.private_anonymous_for_mm(len, prot, prot & prot::WRITE != 0)?;
         self.insert(
             start,
             len,
@@ -1866,9 +1942,11 @@ impl Mm {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: true,
             gpu: None,
+            arena_backing: None,
         });
         self.insert(
             start,
@@ -1938,11 +2016,11 @@ impl Mm {
     /// bytes in all (taking no memory until touched), and while the stack grows within that range
     /// the same VMA is only lengthened in place.
     pub fn map_stack(&mut self, len: u64, reserve: u64) -> Result<(), Errno> {
-        let start = STACK_TOP - len;
+        let start = self.stack_top() - len;
         if !self.is_free(start, len) {
             return Err(Errno::EEXIST);
         }
-        let (region, base) = Self::new_anonymous_reserved(reserve.max(len))?;
+        let (region, base) = self.new_anonymous_reserved_for_mm(reserve.max(len))?;
         // SAFETY: this host memory is at least len bytes
         let host = unsafe { NonNull::new_unchecked(base.as_ptr().add(region.len - len as usize)) };
         let rw = prot::READ | prot::WRITE;
@@ -2139,13 +2217,68 @@ impl Mm {
     /// support Tier 1. Shared with other address spaces of the same program that map consistently
     /// ([`CodeGroup`]); otherwise the translations the same program (by executable inode) left in
     /// the pool are preferred, and they are checked block by block before their first run.
-    pub(crate) fn code_space(
+    pub(crate) fn code_space_with_arenas(
         &mut self,
         groups: &CodeGroups,
         disk_cache: Option<&Arc<DbtDiskCache>>,
+        mut arenas: Option<&mut ArenaOwners>,
     ) -> Option<Arc<CodeSpace>> {
         if self.code_space.is_none() {
             self.disk_cache = disk_cache.cloned();
+            if self.direct_arena_eligible && self.direct_arena.is_none() {
+                let fits_arena = self
+                    .vmas
+                    .last_key_value()
+                    .is_none_or(|(&s, v)| s.saturating_add(v.len) <= ARENA_SIZE);
+                if fits_arena {
+                    let lease = match arenas.as_deref_mut() {
+                        Some(owners) => owners.acquire_or_evict(self.id),
+                        None => ArenaLease::try_acquire(),
+                    };
+                    if let Some(lease) = lease {
+                        if let Some(owners) = arenas.as_deref_mut() {
+                            owners.record(lease.slot_idx(), self.id, self.me.clone());
+                        }
+                        self.direct_arena = Some(lease);
+                        self.arena_mirror_all_vmas();
+                    }
+                } else {
+                    self.demote_direct_arena();
+                }
+            }
+            if let Some(arena) = &self.direct_arena {
+                let arena_base = arena.base();
+                if let Some(owners) = arenas.as_deref_mut() {
+                    owners.touch(self.id);
+                }
+                // SAFETY: `ArenaPool` permanently reserves `[arena_base - 64 KiB, arena_base +
+                // 32 GiB + 64 KiB)` with 64 KiB `PROT_NONE` guard bands on both ends, and
+                // `demote_direct_arena()` quiesces all guest threads before releasing the lease.
+                if let Some(space) = unsafe {
+                    appine_engine::DbtSpace::new_with_arena(
+                        self.exe.unwrap_or(0),
+                        self.dbt_regs,
+                        arena_base,
+                    )
+                } {
+                    space.trust(&self.code_sources());
+                    self.code_space = Some(Arc::new(CodeSpace {
+                        space,
+                        tag: 0,
+                        private_only: false,
+                        seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
+                    }));
+                    self.ro_changed = true;
+                    self.sync_ro_sources();
+                    return self.code_space.clone();
+                }
+                // `DbtSpace::new_with_arena` failed: release the 32 GiB slot and remove our
+                // `ArenaOwners` entry before falling back to soft-MMU so the slot is not leaked.
+                if let Some(owners) = arenas {
+                    owners.remove(self.id);
+                }
+                self.demote_direct_arena();
+            }
             let space = match self.join_group(groups) {
                 Some(space) => space,
                 None => {
@@ -2188,6 +2321,374 @@ impl Mm {
             }
         }
         self.code_space.clone()
+    }
+
+    // ---- Direct Arena lifecycle and VMA mirroring ----
+
+    #[inline]
+    pub(crate) fn direct_arena_base(&self) -> u64 {
+        self.direct_arena.as_ref().map_or(0, |a| a.base())
+    }
+
+    #[inline]
+    pub(crate) fn any_user_in_guest(&self) -> bool {
+        self.users.iter().any(|u| u.in_guest.load(Ordering::SeqCst))
+    }
+
+    /// Cleanly demotes this address space off its Direct Arena back to soft-MMU (quiescing any
+    /// running threads before resetting the arena slot to `PROT_NONE`), and restores the standard
+    /// 47-bit `mmap_top` so future unhinted and canonical mappings can place above `32 GiB`.
+    pub(crate) fn demote_direct_arena(&mut self) {
+        if self.direct_arena.is_some() {
+            self.space_generation.fetch_add(1, Ordering::SeqCst);
+            self.quiesce_except(None);
+            let _ = self.direct_arena.take();
+            self.code_space = None;
+            self.dirty = true;
+        }
+        if self.direct_arena_eligible {
+            self.direct_arena_eligible = false;
+            self.mmap_top = DEFAULT_MMAP_TOP;
+        }
+    }
+
+    /// Demotes off the Direct Arena when `end` exceeds [`ARENA_SIZE`]. Returns `true` if demoted.
+    fn demote_if_above_arena(&mut self, end: u64) -> bool {
+        if end > ARENA_SIZE && (self.direct_arena.is_some() || self.direct_arena_eligible) {
+            self.demote_direct_arena();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn arena_unmirror(&mut self, gva: u64, len: u64) {
+        if let Some(arena) = &self.direct_arena
+            && !arena.unmirror(gva, len)
+        {
+            self.demote_direct_arena();
+        }
+    }
+
+    fn arena_protect(&mut self, gva: u64, len: u64, guest_prot: u32) {
+        if let Some(arena) = &self.direct_arena
+            && !arena.protect(gva, len, guest_prot)
+        {
+            self.demote_direct_arena();
+        }
+    }
+
+    /// Resolves the backing `(raw_fd, fd_offset_at_lo, shared)` for mirroring `[lo, hi)` of VMA
+    /// `(s, v)` with `guest_prot`. Returns `None` if this VMA cannot be coherently mirrored.
+    fn arena_vma_fd(v: &Vma, s: u64, lo: u64, guest_prot: u32) -> Option<(i32, u64, bool)> {
+        use std::os::fd::AsRawFd;
+        if v.reserved()
+            || v.foreign()
+            || v.region.gpu.is_some()
+            || v.fill.is_some()
+            || v.tmpfs().is_some()
+        {
+            return None;
+        }
+        if let Some(backing) = &v.region.arena_backing {
+            let region_delta =
+                (v.host.as_ptr() as usize).checked_sub(v.region.base.as_ptr() as usize)? as u64;
+            let fd_off = backing.base_offset + region_delta + (lo - s);
+            return Some((backing.fd.as_raw_fd(), fd_off, backing.shared));
+        }
+        if v.backing == Backing::Shared {
+            let (fd, file_off) = v.file.as_ref()?;
+            return Some((fd.as_raw_fd(), file_off + (lo - s), true));
+        }
+        if v.backing == Backing::PrivateFile && !v.written.get() && (guest_prot & prot::WRITE == 0)
+        {
+            let (fd, file_off) = v.file.as_ref()?;
+            return Some((fd.as_raw_fd(), file_off + (lo - s), false));
+        }
+        None
+    }
+
+    /// Splits `[lo, hi)` of an anonymous VMA around CoW lent/borrowed ranges into
+    /// [`ArenaCowInterval`] entries: non-CoW runs receive `Some(full_prot)`, lent-only runs
+    /// receive `(ro_prot != 0).then_some(ro_prot)`, and borrowed runs receive `None` (with
+    /// `borrowed = true`) so they stay unmirrored. Returns `None` when `[lo, hi)` has no CoW
+    /// overlap.
+    fn arena_cow_intervals(
+        &self,
+        lo: u64,
+        hi: u64,
+        full_prot: u32,
+        ro_prot: u32,
+    ) -> Option<Vec<ArenaCowInterval>> {
+        let cow = self.cow.borrow();
+        let cow_ranges = cow.cow_ranges(lo, hi);
+        if cow_ranges.is_empty() {
+            return None;
+        }
+        let mut ops = Vec::new();
+        for (start, len) in Self::non_cow_runs(lo, hi, cow_ranges.iter().copied()) {
+            ops.push(ArenaCowInterval {
+                start,
+                len,
+                prot: Some(full_prot),
+                borrowed: false,
+            });
+        }
+        let ro = (ro_prot != 0).then_some(ro_prot);
+        for (cow_s, cow_len) in cow_ranges {
+            let cow_end = cow_s + cow_len;
+            let mut at = cow_s;
+            for (b_gva, b_len, _, _) in cow.borrowed_in(cow_s, cow_end) {
+                if at < b_gva {
+                    ops.push(ArenaCowInterval {
+                        start: at,
+                        len: b_gva - at,
+                        prot: ro,
+                        borrowed: false,
+                    });
+                }
+                ops.push(ArenaCowInterval {
+                    start: b_gva,
+                    len: b_len,
+                    prot: None,
+                    borrowed: true,
+                });
+                at = b_gva + b_len;
+            }
+            if at < cow_end {
+                ops.push(ArenaCowInterval {
+                    start: at,
+                    len: cow_end - at,
+                    prot: ro,
+                    borrowed: false,
+                });
+            }
+        }
+        Some(ops)
+    }
+
+    /// Mirrors `[lo, hi)` of VMA `(s, v)` into the Direct Arena with `guest_prot`, respecting
+    /// past-EOF bounds and anonymous CoW lent/borrowed pages.
+    fn arena_mirror_vma_range(&self, s: u64, v: &Vma, lo: u64, hi: u64, guest_prot: u32) -> bool {
+        let Some(arena) = &self.direct_arena else {
+            return false;
+        };
+        let end = s + v.contents_len().min(v.len);
+        let lo = lo.max(s);
+        let hi = hi.min(end).min(ARENA_SIZE);
+        if lo >= hi {
+            return false;
+        }
+        if mmu_prot(guest_prot) == 0 {
+            return arena.unmirror(lo, hi - lo);
+        }
+        let Some((fd, base_fd_off, shared)) = Self::arena_vma_fd(v, s, lo, guest_prot) else {
+            return false;
+        };
+        if v.backing == Backing::Anonymous
+            && let Some(ops) = self.arena_cow_intervals(lo, hi, guest_prot, Self::read_only(v))
+        {
+            let mut ok = true;
+            for op in ops {
+                let step_ok = match op.prot {
+                    Some(p) => arena.mirror_fd(
+                        op.start,
+                        op.len,
+                        fd,
+                        base_fd_off + (op.start - lo),
+                        p,
+                        shared,
+                    ),
+                    None => arena.unmirror(op.start, op.len) && !op.borrowed,
+                };
+                ok &= step_ok;
+            }
+            return ok;
+        }
+        arena.mirror_fd(lo, hi - lo, fd, base_fd_off, guest_prot, shared)
+    }
+
+    fn arena_mirror_present_range(
+        &self,
+        s: u64,
+        v: &Vma,
+        lo: u64,
+        hi: u64,
+        guest_prot: u32,
+    ) -> bool {
+        let Some(arena) = &self.direct_arena else {
+            return false;
+        };
+        let end = s + v.contents_len().min(v.len);
+        let lo = lo.max(s);
+        let hi = hi.min(end).min(ARENA_SIZE);
+        if lo >= hi {
+            return false;
+        }
+        let want = mmu_prot(guest_prot);
+        if want == 0 {
+            return arena.unmirror(lo, hi - lo);
+        }
+        let want_write = want & prot::WRITE != 0;
+        let ro_prot = want & !prot::WRITE;
+        if Self::arena_vma_fd(v, s, lo, want).is_none()
+            && (ro_prot == 0 || Self::arena_vma_fd(v, s, lo, ro_prot).is_none())
+        {
+            return false;
+        }
+        let page_prot = |addr: u64| -> u32 {
+            if want_write && self.mmu.translate(addr, prot::WRITE).is_some() {
+                want
+            } else if ro_prot != 0 && self.mmu.translate(addr, prot::READ).is_some() {
+                ro_prot
+            } else {
+                0
+            }
+        };
+        let mut ok = false;
+        let mut cur = lo;
+        while cur < hi {
+            let p = self.mmu.next_present(cur, hi);
+            if p >= hi {
+                break;
+            }
+            let run_prot = page_prot(p);
+            if run_prot == 0 {
+                cur = p + PAGE_SIZE;
+                continue;
+            }
+            let mut run_end = p + PAGE_SIZE;
+            while run_end < hi && page_prot(run_end) == run_prot {
+                run_end += PAGE_SIZE;
+            }
+            ok |= self.arena_mirror_vma_range(s, v, p, run_end, run_prot);
+            cur = run_end;
+        }
+        ok
+    }
+
+    fn arena_protect_vma(&mut self, s: u64, eff: u32) {
+        if self.direct_arena.is_none() {
+            return;
+        }
+        let Some(v) = self.vmas.get(&s) else {
+            return;
+        };
+        let eff = mmu_prot(eff);
+        let len = v.len;
+        if eff == 0 || Self::arena_vma_fd(v, s, s, eff).is_none() {
+            self.arena_unmirror(s, len);
+            return;
+        }
+        if v.backing == Backing::Anonymous
+            && eff & prot::WRITE != 0
+            && let Some(ops) = self.arena_cow_intervals(s, s + len, eff, eff & !prot::WRITE)
+        {
+            for op in ops {
+                match op.prot {
+                    Some(p) => self.arena_protect(op.start, op.len, p),
+                    None => self.arena_unmirror(op.start, op.len),
+                }
+            }
+            return;
+        }
+        self.arena_protect(s, len, eff);
+    }
+
+    fn arena_mirror_all_vmas(&self) {
+        if self.direct_arena.is_none() {
+            return;
+        }
+        for (&s, v) in &self.vmas {
+            let p = v.prefill_prot();
+            let end = s + v.contents_len().min(v.len);
+            if p != 0 && s < end {
+                self.arena_mirror_present_range(s, v, s, end, p);
+            }
+        }
+    }
+
+    pub(crate) fn ensure_arena_mirrored(&self, addr: u64, need: u32) -> ArenaMirrorOutcome {
+        let Some(arena) = &self.direct_arena else {
+            return ArenaMirrorOutcome::NotArena;
+        };
+        let page = addr & !(PAGE_SIZE - 1);
+        if page >= ARENA_SIZE {
+            return ArenaMirrorOutcome::Unmirrorable;
+        }
+        if arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
+            && self.mmu.translate(page, need).is_some()
+        {
+            return ArenaMirrorOutcome::Mirrored;
+        }
+        let Some((&s, v)) = self.vmas.range(..=page).next_back() else {
+            return ArenaMirrorOutcome::Unmirrorable;
+        };
+        let end = s + v.contents_len().min(v.len);
+        let p = mmu_prot(v.prot);
+        if page >= end || p == 0 || p & need != need {
+            return ArenaMirrorOutcome::Unmirrorable;
+        }
+        if self.mmu.next_present(page, page + PAGE_SIZE) != page {
+            return ArenaMirrorOutcome::Unmirrorable;
+        }
+        if v.backing == Backing::Anonymous {
+            if need & prot::WRITE != 0 && !v.written.get() && self.prepare_anon_write(s, v).is_err()
+            {
+                return ArenaMirrorOutcome::Unmirrorable;
+            }
+            let cow = self.cow.borrow();
+            if cow.borrowed_at(page).is_some() {
+                return ArenaMirrorOutcome::Unmirrorable;
+            }
+            if cow.contains_lent(page) {
+                if need & prot::WRITE != 0 {
+                    return ArenaMirrorOutcome::Unmirrorable;
+                }
+                let ro = Self::read_only(v);
+                return if self.arena_mirror_present_range(s, v, page, page + PAGE_SIZE, ro)
+                    && arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
+                {
+                    ArenaMirrorOutcome::Mirrored
+                } else {
+                    ArenaMirrorOutcome::Unmirrorable
+                };
+            }
+        } else if v.is_memfd_private_file()
+            && v.pages.is_none()
+            && need & prot::WRITE != 0
+            && self.prepare_memfd_private_write(s, v, page).is_err()
+        {
+            return ArenaMirrorOutcome::Unmirrorable;
+        }
+        if self.mmu.translate(page, need).is_none() {
+            return ArenaMirrorOutcome::Unmirrorable;
+        }
+        let effective = if (v.backing == Backing::Anonymous && !v.written.get())
+            || v.tracks_memfd_private_write()
+            || (v.pages.is_some() && need & prot::WRITE == 0)
+        {
+            p & !prot::WRITE
+        } else {
+            p
+        };
+        if effective & need != need {
+            return ArenaMirrorOutcome::Unmirrorable;
+        }
+        let span = if v.file_id.is_some() && v.fill.is_none() && v.prot & prot::WRITE == 0 {
+            FILE_FAULT_SPAN
+        } else {
+            LEAF_SPAN
+        };
+        let lo = (page & !(span - 1)).max(s);
+        let hi = ((page | (span - 1)) + 1).min(end).min(ARENA_SIZE);
+        if self.arena_mirror_present_range(s, v, lo, hi, effective)
+            && arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
+        {
+            ArenaMirrorOutcome::Mirrored
+        } else {
+            ArenaMirrorOutcome::Unmirrorable
+        }
     }
 
     /// Joins a consistently mapped group of the same program and returns its translations.
@@ -3031,6 +3532,7 @@ impl Mm {
             self.dirty = true;
         }
         if !relro_prewarm.is_empty()
+            && self.direct_arena.is_none()
             && self.deferred_relro_spans.is_empty()
             && let Some(cache) = &self.disk_cache
         {
@@ -3353,9 +3855,27 @@ impl Mm {
             v.probe_writes.set(false);
             self.attach_anon_vma(s);
             if v.prot & prot::WRITE != 0 {
-                self.mmu
-                    .protect_shared(s, v.len, mmu_prot(v.prot))
-                    .map_err(map_err)?;
+                let p = mmu_prot(v.prot);
+                self.mmu.protect_shared(s, v.len, p).map_err(map_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Before the first store to a Direct-Arena `memfd`-backed `PrivateFile` VMA (or a sibling
+    /// piece whose PTEs are still read-only), record that the backing `HostRegion` now holds
+    /// private writes and enable write permission on existing entries.
+    fn prepare_memfd_private_write(&self, s: u64, v: &Vma, page: u64) -> Result<(), Errno> {
+        if v.is_memfd_private_file() {
+            let was_written = v.region.mark_memfd_written();
+            if v.pages.is_none()
+                && v.prot & prot::WRITE != 0
+                && (!was_written
+                    || (self.mmu.next_present(page, page + PAGE_SIZE) == page
+                        && self.mmu.translate(page, prot::WRITE).is_none()))
+            {
+                let p = mmu_prot(v.prot);
+                self.mmu.protect_shared(s, v.len, p).map_err(map_err)?;
             }
         }
         Ok(())
@@ -3386,6 +3906,9 @@ impl Mm {
             let limit = ((page | (LEAF_SPAN - 1)) + 1).min(end);
             let (len, writable) =
                 t.admit(v, page - s, demand.min(limit - page), limit - page, write)?;
+            if write && v.is_memfd_private_file() {
+                v.region.mark_memfd_written();
+            }
             let flags = if writable { p } else { p & !prot::WRITE };
             // Fill skips existing entries, including already-writable private copies.
             if !present || len > PAGE_SIZE {
@@ -3424,11 +3947,37 @@ impl Mm {
             }
             self.prepare_anon_write(s, v)?;
             if present {
-                if self.mmu.translate(page, need).is_some() {
-                    return Ok(true);
+                let upgraded = if self.mmu.translate(page, need).is_some() {
+                    true
+                } else {
+                    // A partial superpage demotion may have failed during the first upgrade.
+                    self.mmu.protect_shared(page, PAGE_SIZE, p).is_ok()
+                };
+                if upgraded && self.direct_arena.is_some() {
+                    let lo = (page & !(LEAF_SPAN - 1)).max(s);
+                    let hi = ((page | (LEAF_SPAN - 1)) + 1).min(end);
+                    self.arena_mirror_present_range(s, v, lo, hi, p);
                 }
-                // A partial superpage demotion may have failed during the first upgrade.
-                return Ok(self.mmu.protect_shared(page, PAGE_SIZE, p).is_ok());
+                return Ok(upgraded);
+            }
+        }
+        if v.is_memfd_private_file() && need & prot::WRITE != 0 {
+            if present && self.mmu.translate(page, need).is_some() {
+                return Ok(false);
+            }
+            self.prepare_memfd_private_write(s, v, page)?;
+            if present {
+                let upgraded = if self.mmu.translate(page, need).is_some() {
+                    true
+                } else {
+                    self.mmu.protect_shared(page, PAGE_SIZE, p).is_ok()
+                };
+                if upgraded && self.direct_arena.is_some() {
+                    let lo = (page & !(LEAF_SPAN - 1)).max(s);
+                    let hi = ((page | (LEAF_SPAN - 1)) + 1).min(end);
+                    self.arena_mirror_present_range(s, v, lo, hi, p);
+                }
+                return Ok(upgraded);
             }
         }
         if present {
@@ -3442,15 +3991,21 @@ impl Mm {
         let lo = (page & !(span - 1)).max(s);
         let hi = ((page | (span - 1)) + 1).min(end);
         if v.backing == Backing::Anonymous {
-            return Ok(self.fill_anon_non_cow(s, v, lo, hi).is_ok());
+            let ok = self.fill_anon_non_cow(s, v, lo, hi).is_ok();
+            if ok && self.direct_arena.is_some() {
+                self.arena_mirror_vma_range(s, v, lo, hi, v.prefill_prot());
+            }
+            return Ok(ok);
         }
         let Some(fill) = &v.fill else {
             // SAFETY: [lo, hi) is inside the part of this VMA with contents, and it holds the host
             // memory
             let host = unsafe { v.host.add((lo - s) as usize) };
-            return Ok(
-                unsafe { self.mmu.fill_shared(lo, host, hi - lo, v.prefill_prot()) }.is_ok(),
-            );
+            let ok = unsafe { self.mmu.fill_shared(lo, host, hi - lo, v.prefill_prot()) }.is_ok();
+            if ok && self.direct_arena.is_some() {
+                self.arena_mirror_vma_range(s, v, lo, hi, v.prefill_prot());
+            }
+            return Ok(ok);
         };
         // Read on demand: only the pages already read
         if v.unread(s, page).is_some() {
@@ -3573,22 +4128,26 @@ impl Mm {
         }
         let from = v.file_len;
         let start = s + from;
-        // Fork or mprotect may have copied private pages to anonymous memory. A cached
+        // Fork or mprotect may have copied private pages to anonymous or memfd memory. A cached
         // read-only mapping can also refer to an immutable snapshot. Keep its existing
         // pages and give the previously inaccessible tail a private mapping of the file.
-        if v.backing == Backing::PrivateFile && (v.region.anonymous.is_some() || v.cow) {
+        if v.backing == Backing::PrivateFile
+            && (v.region.anonymous.is_some() || v.region.is_memfd() || v.cow)
+        {
             if from != 0 {
                 self.room_for(1).ok()?;
             }
+            let tail_len = v.len - from;
             let mapping = appine_hal::map_file(
                 raw,
                 offset.checked_add(from)?,
-                (v.len - from) as usize,
+                tail_len as usize,
                 false,
                 true,
             )
             .ok()?;
             let region = HostRegion::file(mapping.base, mapping.len);
+            self.arena_unmirror(start, tail_len);
             self.split_at(start);
             let tail = self.vmas.get_mut(&start)?;
             tail.host = mapping.ptr;
@@ -3692,8 +4251,9 @@ impl Mm {
         v.region.note_used(host, grow as usize);
         // The bottom of the stack grows back after being unmapped: what was written before must
         // read as zero again
-        unsafe { discard_host(host, grow as usize) };
-        if Self::map_pages(&mut self.mmu, page, host, grow, v.prefill_prot(), false).is_err() {
+        unsafe { discard_region_host(&v.region, host, grow as usize) };
+        let prefill_p = v.prefill_prot();
+        if Self::map_pages(&mut self.mmu, page, host, grow, prefill_p, false).is_err() {
             return false;
         }
         if prot & prot::EXEC != 0 {
@@ -3709,6 +4269,10 @@ impl Mm {
         v.len += grow;
         v.file_len += grow;
         self.put_vma(page, v);
+        if self.direct_arena.is_some() && grow <= EAGER_MAX && prefill_p != 0 {
+            let v = &self.vmas[&page];
+            self.arena_mirror_vma_range(page, v, page, page + grow, prefill_p);
+        }
         self.join_anon_vmas_at(page);
         true
     }
@@ -3719,8 +4283,9 @@ impl Mm {
     /// allocated, only `grow` bytes.
     fn new_stack_chunk(&mut self, page: u64, grow: u64, reserve: u64, above: u64) -> bool {
         let template = self.vmas[&above].clone();
-        let Ok((region, base)) =
-            Self::new_anonymous_reserved(reserve).or_else(|_| Self::new_anonymous_reserved(grow))
+        let Ok((region, base)) = self
+            .new_anonymous_reserved_for_mm(reserve)
+            .or_else(|_| self.new_anonymous_reserved_for_mm(grow))
         else {
             return false;
         };
@@ -4008,6 +4573,10 @@ impl Mm {
                 // `Backing::PrivateFile` or `Backing::Shared` without `Fill` or `pages`:
                 // contiguous host memory up to `vma_end`.
                 debug_assert!(!write || !v.cow);
+                if write {
+                    self.prepare_memfd_private_write(s, v, cur & !(PAGE_SIZE - 1))
+                        .map_err(|_| Errno::EFAULT)?;
+                }
                 let chunk = (want_end - cur) as usize;
                 // SAFETY: `[cur, want_end)` lies within `v`'s backed contents and permits
                 // `required_prot`.
@@ -4106,6 +4675,11 @@ impl Mm {
                         want_end = bp;
                         stop_after = true;
                     }
+                }
+            } else if write && v.is_memfd_private_file() {
+                let page = cur & !(PAGE_SIZE - 1);
+                if self.prepare_memfd_private_write(s, v, page).is_err() {
+                    break;
                 }
             }
 
@@ -4305,6 +4879,7 @@ impl Mm {
                 fill.track(at / PAGE_SIZE, (at + chunk as u64).div_ceil(PAGE_SIZE))?;
             }
             self.prepare_anon_write(s, v)?;
+            self.prepare_memfd_private_write(s, v, cur & !(PAGE_SIZE - 1))?;
             let was_ro = Self::is_ro_source(v);
             v.written.set(true);
             v.relro_hash.set(None);
@@ -4325,12 +4900,23 @@ impl Mm {
                 unsafe { self.mmu.fill_shared(lo, host, hi - lo, v.prefill_prot()) }
                     .map_err(map_err)?;
             }
+            // Read-only non-memfd PrivateFile VMAs may be mirrored in the Direct Arena via an
+            // independent `MAP_PRIVATE` mapping of `fd`; unmirror before modifying `v.host` so
+            // Tier 1 never reads stale file contents.
+            let unmirror_len = (self.direct_arena.is_some()
+                && v.backing == Backing::PrivateFile
+                && !v.region.is_memfd())
+            .then_some(v.len);
+            if let Some(v_len) = unmirror_len {
+                self.arena_unmirror(s, v_len);
+            }
+            let host = self.vmas[&s].host;
             // SAFETY: [cur, cur + chunk) is in the part of this VMA with contents, and it holds
             // the host memory
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     data[done..].as_ptr(),
-                    v.host.as_ptr().add((cur - s) as usize),
+                    host.as_ptr().add((cur - s) as usize),
                     chunk,
                 )
             };
@@ -4484,9 +5070,11 @@ impl Mm {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: false,
             gpu: Some(mapping),
+            arena_backing: None,
         });
         self.insert(start, len, len, prot, Backing::Shared, true, region, host)?;
         self.deny_exec(start, len);
@@ -4665,9 +5253,9 @@ impl Mm {
                 // A grows-down mapping must grow downwards inside its host memory
                 // ([`Mm::extend_down`]), not just be reserved
                 let (region, host) = if shared || flags & flags::MAP_GROWSDOWN != 0 {
-                    Self::new_anonymous(len, reserve)?
+                    self.new_anonymous_for_mm(len, reserve)?
                 } else {
-                    Self::private_anonymous(len, prot, reserve)?
+                    self.private_anonymous_for_mm(len, prot, reserve)?
                 };
                 let backing = if shared {
                     Backing::Shared
@@ -4743,6 +5331,17 @@ impl Mm {
             Some((_, offset, _)) => extent(st.as_ref().map_or(0, |s| s.st_size), offset, len),
             None => len,
         };
+        let (region, host) = if prot & prot::WRITE != 0
+            && !cached
+            && !region.is_memfd()
+            && self.private_file_memfd_eligible(backing, fill.is_some(), tmpfs.is_some(), len)
+            && let Some(m) = Self::make_private_file_memfd(host, len, file_len, false)
+        {
+            drop(region);
+            m
+        } else {
+            (region, host)
+        };
         let dup = match file {
             Some((fd, offset, _)) if shared || fill.is_none() => {
                 let private_inode = file_id.filter(|_| !shared).map(|(dev, ino, _)| (dev, ino));
@@ -4783,7 +5382,8 @@ impl Mm {
                 || right.is_some_and(|r| r.has_anon_vma.get() || r.was_written());
             v.has_anon_vma.set(inherits_anon_vma);
             v.probe_writes.set(
-                !v.growsdown
+                !self.direct_arena_eligible
+                    && !v.growsdown
                     && prot & prot::WRITE != 0
                     && len <= EAGER_MAX
                     && anon_pagemap().is_some()
@@ -4938,7 +5538,7 @@ impl Mm {
             }
             match v.backing {
                 Backing::Anonymous => {
-                    (remnant.region, remnant.host) = Self::private_anonymous(
+                    (remnant.region, remnant.host) = self.private_anonymous_for_mm(
                         len,
                         v.prot,
                         v.prot & prot::WRITE != 0 && !v.noreserve,
@@ -5069,7 +5669,7 @@ impl Mm {
                     return Err(Errno::EAGAIN);
                 }
                 let offset = old_end - start;
-                Some(Self::extension(tail, offset, grow, Some(dst))?)
+                Some(self.extension(tail, offset, grow, Some(dst))?)
             } else {
                 None
             };
@@ -5098,7 +5698,7 @@ impl Mm {
             if self.grow_tail(start, grow)? {
                 return Ok(old);
             }
-            let ext = Self::extension(&self.vmas[&start], offset, grow, None)?;
+            let ext = self.extension(&self.vmas[&start], offset, grow, None)?;
             self.insert_extension(old_end, ext)?;
             return Ok(old);
         }
@@ -5106,7 +5706,7 @@ impl Mm {
             return Err(Errno::ENOMEM);
         }
         let dst = self.find_free(new_len).ok_or(Errno::ENOMEM)?;
-        let ext = Self::extension(tail, offset, grow, Some(dst))?;
+        let ext = self.extension(tail, offset, grow, Some(dst))?;
         self.move_room(0)?;
         self.move_and_extend(old, old_len, dst, Some(ext))?;
         Ok(dst)
@@ -5149,12 +5749,11 @@ impl Mm {
             let host = unsafe { v.host.add(old_file_len as usize) };
             if !shared {
                 // SAFETY: no other mapping, loan or unflushed translation can use this slice.
-                unsafe { discard_host(host, added as usize) };
+                unsafe { discard_region_host(&v.region, host, added as usize) };
             }
             v.region.note_used(host, added as usize);
-            if let Err(e) =
-                Self::map_pages(&mut self.mmu, end, host, added, v.prefill_prot(), shared)
-            {
+            let prefill_p = v.prefill_prot();
+            if let Err(e) = Self::map_pages(&mut self.mmu, end, host, added, prefill_p, shared) {
                 if v.prot & prot::EXEC != 0 {
                     self.code_ranges.push((end, added));
                     self.exec_changes.mark_full();
@@ -5179,6 +5778,17 @@ impl Mm {
         }
         if is_ro || self.overlaps_group_ro(end, grow) {
             self.ro_changed = true;
+        }
+        if !self.demote_if_above_arena(start.saturating_add(len))
+            && self.direct_arena.is_some()
+            && added != 0
+            && added <= EAGER_MAX
+        {
+            let v = &self.vmas[&start];
+            let prefill_p = v.prefill_prot();
+            if prefill_p != 0 {
+                self.arena_mirror_vma_range(start, v, end, end + added, prefill_p);
+            }
         }
         self.join_anon_vmas_at(end + grow);
         Ok(true)
@@ -5298,7 +5908,7 @@ impl Mm {
         if v.locked && !self.can_lock(new_len, memlock_limit) {
             return Err(Errno::EAGAIN);
         }
-        let copy = Self::extension(&v, old - s, new_len, Some(dst))?;
+        let copy = self.extension(&v, old - s, new_len, Some(dst))?;
         self.insert_vma(dst, copy)?;
         Ok(dst)
     }
@@ -5307,6 +5917,7 @@ impl Mm {
     /// Private file mappings need the host fd. A moved or duplicated SysV mapping takes
     /// its destination as the attachment base. In-place growth keeps the existing base.
     fn extension(
+        &self,
         template: &Vma,
         offset: u64,
         len: u64,
@@ -5358,9 +5969,9 @@ impl Mm {
             _ => {
                 let reserve = template.prot & prot::WRITE != 0 && !template.noreserve;
                 let (region, host) = if template.reserved() {
-                    Self::private_anonymous(len, 0, false)?
+                    self.private_anonymous_for_mm(len, 0, false)?
                 } else {
-                    Self::new_anonymous(len, reserve)?
+                    self.new_anonymous_for_mm(len, reserve)?
                 };
                 (region, host, None, len)
             }
@@ -5481,6 +6092,8 @@ impl Mm {
             }
             return Err(map_err(e));
         }
+        self.arena_unmirror(old, len);
+        self.demote_if_above_arena(dst.saturating_add(len));
         let mut moved = Vec::with_capacity(starts.len());
         for s in starts {
             let mut v = self.take_vma(s);
@@ -5648,7 +6261,7 @@ impl Mm {
         if start != page_up(self.brk_start).unwrap_or(0) || len > HEAP_RESERVE {
             return false;
         }
-        let Ok((region, host)) = Self::new_anonymous_reserved(HEAP_RESERVE) else {
+        let Ok((region, host)) = self.new_anonymous_reserved_for_mm(HEAP_RESERVE) else {
             return false;
         };
         self.insert(
@@ -5707,13 +6320,22 @@ impl Mm {
         let host = unsafe { NonNull::new_unchecked(lo as *mut u8) };
         v.region.note_used(host, hi);
         // Grown again after shrinking: what was written before must read as zero again
-        unsafe { discard_host(host, hi) };
-        if Self::map_pages(&mut self.mmu, end, host, grow, v.prefill_prot(), false).is_err() {
+        unsafe { discard_region_host(&v.region, host, hi) };
+        let prefill_p = v.prefill_prot();
+        if Self::map_pages(&mut self.mmu, end, host, grow, prefill_p, false).is_err() {
             return false;
         }
         let v = self.vmas.get_mut(&s).unwrap();
         v.len += grow;
         v.file_len += grow;
+        if !self.demote_if_above_arena(end.saturating_add(grow))
+            && self.direct_arena.is_some()
+            && grow <= EAGER_MAX
+            && prefill_p != 0
+        {
+            let v = &self.vmas[&s];
+            self.arena_mirror_vma_range(s, v, end, end + grow, prefill_p);
+        }
         self.join_anon_vmas_at(end + grow);
         if heap & prot::EXEC != 0 {
             self.exec_changes.mark_full();
@@ -5910,7 +6532,9 @@ impl Mm {
             let shared: Vec<u64> = self
                 .vmas
                 .range(addr..end)
-                .filter(|(_, v)| v.cow)
+                .filter(|(_, v)| {
+                    v.cow || (!v.region.is_memfd() && self.vma_private_file_memfd_eligible(v))
+                })
                 .map(|(&s, _)| s)
                 .collect();
             for s in shared {
@@ -5934,6 +6558,9 @@ impl Mm {
         }
         let vdso = self.vdso_range();
         let grouped = self.code_group.is_some();
+        let track_arena = self.direct_arena.is_some();
+        let mut arena_updates: Vec<(u64, bool)> = Vec::new();
+        let mut loop_err: Option<Errno> = None;
         for (&s, v) in self.vmas.range_mut(addr..end) {
             let (old, new) = (mmu_prot(v.prot), mmu_prot(prot));
             // Only a range with at least one present soft-MMU entry can have a cached TLB
@@ -5946,8 +6573,14 @@ impl Mm {
                     // entries in place; detached pages can regain write access on demand.
                     // Prepare both boundaries before changing any entries, so a failed
                     // superpage demotion leaves the original permissions intact.
-                    self.mmu.prepare_unmap(s, v.len).map_err(map_err)?;
-                    self.mmu.protect(s, v.len, base).map_err(map_err)?;
+                    if let Err(e) = self.mmu.prepare_unmap(s, v.len).map_err(map_err) {
+                        loop_err = Some(e);
+                        break;
+                    }
+                    if let Err(e) = self.mmu.protect(s, v.len, base).map_err(map_err) {
+                        loop_err = Some(e);
+                        break;
+                    }
                     if old == 0 {
                         Self::prefill_pages(&mut self.mmu, s, v.host, v.eager_len(), base, true);
                     }
@@ -5961,10 +6594,16 @@ impl Mm {
                 };
                 // Establish the correct backing under the old permissions before exposing any
                 // new permission, including when fork left a PROT_NONE borrower without a PTE.
-                if new != 0 {
-                    Self::cow_entries(&self.mmu, &cow, s, v, &pages, old & !prot::WRITE)?;
+                if new != 0
+                    && let Err(e) =
+                        Self::cow_entries(&self.mmu, &cow, s, v, &pages, old & !prot::WRITE)
+                {
+                    loop_err = Some(e);
+                    break;
                 }
-                let effective = if v.backing == Backing::Anonymous && !v.written.get() {
+                let effective = if (v.backing == Backing::Anonymous && !v.written.get())
+                    || v.tracks_memfd_private_write()
+                {
                     new & !prot::WRITE
                 } else {
                     new
@@ -5989,7 +6628,8 @@ impl Mm {
                         self.code_ranges.push((s, v.len));
                         self.exec_changes.mark_full();
                     }
-                    return Err(e);
+                    loop_err = Some(e);
+                    break;
                 }
             }
             if (v.prot | prot) & prot::EXEC != 0 && v.prot != prot {
@@ -6024,6 +6664,44 @@ impl Mm {
             {
                 self.relro_prewarm.push((dev, ino));
             }
+            if track_arena {
+                arena_updates.push((s, old == 0));
+            }
+        }
+        if self.direct_arena.is_some() {
+            let new_p = mmu_prot(prot);
+            for (s, was_none) in arena_updates {
+                if self.direct_arena.is_none() {
+                    break;
+                }
+                let (len, eff, eager) = {
+                    let v = &self.vmas[&s];
+                    let eff = if (v.backing == Backing::Anonymous && !v.written.get())
+                        || v.tracks_memfd_private_write()
+                        || v.pages.is_some()
+                    {
+                        new_p & !prot::WRITE
+                    } else {
+                        new_p
+                    };
+                    (v.len, eff, v.arena_eager_len(eff))
+                };
+                if new_p == 0 {
+                    self.arena_unmirror(s, len);
+                    continue;
+                }
+                if was_none {
+                    if eager != 0 {
+                        let v = &self.vmas[&s];
+                        self.arena_mirror_present_range(s, v, s, s + eager, eff);
+                    }
+                } else {
+                    self.arena_protect_vma(s, eff);
+                }
+            }
+        }
+        if let Some(e) = loop_err {
+            return Err(e);
         }
         for (&s, _) in self.vmas.range(addr..end) {
             self.join_anon_vmas_at(s);
@@ -6451,6 +7129,8 @@ impl Mm {
             if v.backing == Backing::Anonymous && write {
                 self.cow_settle(cursor, in_eof)?;
                 self.prepare_anon_write(s, v)?;
+            } else if write && v.is_memfd_private_file() {
+                self.prepare_memfd_private_write(s, v, cursor)?;
             }
             if v.backing == Backing::Anonymous && !write {
                 self.fill_anon_non_cow(s, v, cursor, in_eof)
@@ -6528,12 +7208,34 @@ fn mmu_unmap(mmu: &mut Mmu, gva: u64, len: u64) -> Result<(), MapError> {
 /// invalidation). On partial-superpage demotion OOM, falls back to clearing whole enclosing
 /// 2 MiB superpages without allocation and expiring watches across the widened range;
 /// still-valid pages in a cleared superpage fault back in on next access.
-fn unmap_or_clear_superpages(mmu: &mut Mmu, gva: u64, len: u64) {
+fn unmap_or_clear_superpages(mmu: &mut Mmu, gva: u64, len: u64) -> std::ops::Range<u64> {
     if let Err(err) = mmu_unmap(mmu, gva, len) {
         debug_assert_eq!(err, MapError::OutOfMemory);
         mmu.unmap_noalloc(gva, len)
-            .expect("valid page-aligned range for allocation-free unmap");
+            .expect("valid page-aligned range for allocation-free unmap")
+    } else {
+        gva..gva + len
     }
+}
+
+/// Unmaps `[addr, addr + len)` via [`unmap_or_clear_superpages`] and unmirrors both `[addr,
+/// addr + len)` and any widened cleared 2 MiB superpage range from `arena`. Returns `false` if
+/// any `arena.unmirror` call failed (caller must demote the Direct Arena).
+fn unmap_and_unmirror(mmu: &mut Mmu, arena: Option<&ArenaLease>, addr: u64, len: u64) -> bool {
+    let mut ok = true;
+    if let Some(arena) = arena
+        && !arena.unmirror(addr, len)
+    {
+        ok = false;
+    }
+    let cleared = unmap_or_clear_superpages(mmu, addr, len);
+    if (cleared.start < addr || cleared.end > addr + len)
+        && let Some(arena) = arena
+        && !arena.unmirror(cleared.start, cleared.end - cleared.start)
+    {
+        ok = false;
+    }
+    ok
 }
 
 impl Mm {
@@ -6618,7 +7320,14 @@ impl Mm {
                 }
                 // SAFETY: [cursor, stop) is inside this VMA, and its host memory is the VMA's
                 // private anonymous memory
-                unsafe { discard_host(host.add((cursor - s) as usize), (stop - cursor) as usize) };
+                let region = self.vmas[&s].region.clone();
+                unsafe {
+                    discard_region_host(
+                        &region,
+                        host.add((cursor - s) as usize),
+                        (stop - cursor) as usize,
+                    )
+                };
                 // The vDSO comes back as the kernel's image, not zeros (on Linux a special
                 // mapping whose pages fault back in; breakpoints written into it are gone)
                 if vdso {
@@ -6639,6 +7348,7 @@ impl Mm {
                     }
                 } else if zap {
                     self.vmas[&s].present_run.set((0, 0));
+                    self.arena_unmirror(cursor, stop - cursor);
                     self.mmu
                         .unmap(cursor, stop - cursor)
                         .expect("pre-demoted discard range");
@@ -6658,18 +7368,25 @@ impl Mm {
                     {
                         return (rereads, Err(e));
                     }
-                    let v = &self.vmas[&s];
-                    v.relro_hash.set(None);
-                    v.ro_prefilled.set(false);
-                    if Self::is_ro_source(v) {
-                        self.ro_changed = true;
-                    }
-                    if v.fill.is_none()
-                        && let Some(t) = &v.pages
-                    {
-                        if let Err(e) = mmu_unmap(&mut self.mmu, cursor, in_file - cursor) {
+                    let has_tracked_pages = {
+                        let v = &self.vmas[&s];
+                        v.relro_hash.set(None);
+                        v.ro_prefilled.set(false);
+                        if Self::is_ro_source(v) {
+                            self.ro_changed = true;
+                        }
+                        v.fill.is_none() && v.pages.is_some()
+                    };
+                    if has_tracked_pages {
+                        if let Err(e) = mmu_prepare_unmap(&mut self.mmu, cursor, in_file - cursor) {
                             return (rereads, Err(map_err(e)));
                         }
+                        self.arena_unmirror(cursor, in_file - cursor);
+                        self.mmu
+                            .unmap(cursor, in_file - cursor)
+                            .expect("pre-demoted discard range");
+                        let v = &self.vmas[&s];
+                        let t = v.pages.as_ref().unwrap();
                         let lo = v.offset() + cursor - s;
                         let hi = v.offset() + in_file - s;
                         let grain = t.page_size();
@@ -6678,6 +7395,7 @@ impl Mm {
                             .retain(|off| *off < lo || *off + grain > hi);
                         self.dirty = true;
                     }
+                    let v = &self.vmas[&s];
                     if v.prot & prot::EXEC != 0 {
                         self.code_ranges.push((cursor, in_file - cursor));
                     }
@@ -6715,7 +7433,7 @@ impl Mm {
                         ino: v.ino,
                         offset: base + (a - cursor),
                     };
-                    if v.region.anonymous.is_none() {
+                    if v.region.anonymous.is_none() && !v.region.is_memfd() {
                         // A host private file mapping: the host drops its copies of whole host
                         // pages
                         // SAFETY: [cursor, in_file) is inside this VMA's host file mapping
@@ -6729,8 +7447,8 @@ impl Mm {
                             rereads.push(reread(cursor + off as u64, l as u64));
                         }
                     } else {
-                        // Anonymous memory holding a copy of the file (copied before it became
-                        // writable, or unshared above)
+                        // Anonymous or memfd memory holding a copy of the file (copied before it
+                        // became writable, or unshared above)
                         rereads.push(reread(cursor, in_file - cursor));
                     }
                 }
@@ -6835,12 +7553,12 @@ impl Mm {
                 // pages past its end have no entries
                 Backing::PrivateFile if !v.cow => {
                     let len = page_up(v.contents_len()).unwrap_or(v.len).min(v.len) as usize;
-                    let discarded = if v.region.anonymous.is_none() {
+                    let discarded = if v.region.anonymous.is_none() && !v.region.is_memfd() {
                         // SAFETY: [host, host + len) is this VMA's own private file mapping.
                         unsafe { discard_whole_host_pages(v.host, len) }
                     } else {
-                        // SAFETY: [host, host + len) is this VMA's own anonymous memory.
-                        unsafe { discard_host(v.host, len) };
+                        // SAFETY: [host, host + len) is this VMA's own anonymous or memfd memory.
+                        unsafe { discard_region_host(&v.region, v.host, len) };
                         0..len
                     };
                     self.mmu.invalidate_page_watches(
@@ -6888,8 +7606,10 @@ impl Mm {
         // Unmapping expires page watches. After the shootdown, guest accesses must refault
         // under the BKL before they can reach the backing again.
         for &(s, lo, hi) in &ranges {
+            if !unmap_and_unmirror(&mut self.mmu, self.direct_arena.as_ref(), lo, hi - lo) {
+                self.demote_direct_arena();
+            }
             let v = &self.vmas[&s];
-            unmap_or_clear_superpages(&mut self.mmu, lo, hi - lo);
             v.present_run.set((0, 0));
             if v.prot & prot::EXEC != 0 {
                 self.code_ranges.push((lo, hi - lo));
@@ -6902,9 +7622,10 @@ impl Mm {
             // Droppable mappings always wipe on fork, so neither side can hold a CoW loan.
             debug_assert!(!self.cow.borrow().has_lent_in(lo, hi));
             debug_assert!(!self.cow.borrow().has_borrowed_in(lo, hi));
-            let host = Self::own_page(s, &self.vmas[&s], lo);
+            let v = &self.vmas[&s];
+            let host = Self::own_page(s, v, lo);
             // SAFETY: host_len bounds this slice of the VMA's live private anonymous backing.
-            unsafe { discard_host(host, (hi - lo) as usize) };
+            unsafe { discard_region_host(&v.region, host, (hi - lo) as usize) };
         }
         true
     }
@@ -7427,6 +8148,7 @@ impl Mm {
         // shootdown nor graveyard pinning (HostRegion::drop still defers host munmap past BKL).
         let mut had_pte = false;
         for (lo, hi) in unmap_ranges {
+            self.arena_unmirror(lo, hi - lo);
             if self.mmu.next_present(lo, hi) < hi {
                 had_pte = true;
                 self.mmu
@@ -7592,7 +8314,14 @@ impl Mm {
         child.exe_open = self.exe_open.clone();
         child.dbt_regs = self.dbt_regs;
         child.memops = self.memops.clone();
-        child.mmap_top = self.mmap_top;
+        // Forked children start on soft-MMU (`direct_arena_eligible == false`); if the parent
+        // was using the 32 GiB Direct Arena layout, restore the standard 47-bit mmap window so
+        // the child can map above 32 GiB and use canonical library slots `[96 TiB, 126 TiB)`.
+        child.mmap_top = if self.direct_arena_eligible {
+            DEFAULT_MMAP_TOP
+        } else {
+            self.mmap_top
+        };
         child.fills = self.fills;
         child.start_stack = self.start_stack;
         child.stack_low = self.stack_low;
@@ -7639,21 +8368,25 @@ impl Mm {
                 Backing::Anonymous => v.has_anon_vma.get() && !v.wipeonfork,
                 Backing::PrivateFile => {
                     v.written.get()
-                        && *private.entry(Arc::as_ptr(&v.region)).or_insert_with(|| {
-                            let r = &v.region;
-                            if r.len <= FORK_FILE_VIEW_MAX as usize
-                                && v.pages.is_none()
-                                && let Some(pages) =
-                                    appine_hal::private_pages(r.base.as_ptr(), r.len)
-                            {
-                                let own = pages.iter().any(|&p| p);
-                                small_pages.insert(Arc::as_ptr(r), pages);
-                                own
-                            } else {
-                                appine_hal::has_private_pages(r.base.as_ptr(), r.len)
-                                    .unwrap_or(true)
-                            }
-                        })
+                        && if v.region.is_memfd() {
+                            v.region.is_memfd_written()
+                        } else {
+                            *private.entry(Arc::as_ptr(&v.region)).or_insert_with(|| {
+                                let r = &v.region;
+                                if r.len <= FORK_FILE_VIEW_MAX as usize
+                                    && v.pages.is_none()
+                                    && let Some(pages) =
+                                        appine_hal::private_pages(r.base.as_ptr(), r.len)
+                                {
+                                    let own = pages.iter().any(|&p| p);
+                                    small_pages.insert(Arc::as_ptr(r), pages);
+                                    own
+                                } else {
+                                    appine_hal::has_private_pages(r.base.as_ptr(), r.len)
+                                        .unwrap_or(true)
+                                }
+                            })
+                        }
                 }
             };
             let id = match prev {
@@ -8026,6 +8759,7 @@ impl Mm {
         let mut changed = false;
         let mut had_trusted_exec = false;
         let mut had_trusted_ro = false;
+        let mut arena_failed = false;
         for (&start, v) in &mut self.vmas {
             let Some(offset) = file_offset(v) else {
                 continue;
@@ -8048,7 +8782,9 @@ impl Mm {
                 continue;
             }
             let (addr, len) = (start + extent, old - extent);
-            unmap_or_clear_superpages(&mut self.mmu, addr, len);
+            if !unmap_and_unmirror(&mut self.mmu, self.direct_arena.as_ref(), addr, len) {
+                arena_failed = true;
+            }
             if v.prot & prot::EXEC != 0 {
                 self.code_ranges.push((addr, len));
             }
@@ -8067,6 +8803,9 @@ impl Mm {
         if had_trusted_ro {
             self.ro_changed = true;
             changed = true;
+        }
+        if arena_failed {
+            self.demote_direct_arena();
         }
         self.dirty |= changed;
         changed
@@ -8266,9 +9005,13 @@ impl Mm {
                     }
                 } else {
                     let (host, n) = (Self::own_page(s, v, lo).as_ptr(), (hi - lo) as usize);
-                    let mapped = (v.file_id.is_some())
-                        .then(|| appine_hal::touched_pages(host, n))
-                        .flatten();
+                    let mapped = if v.region.is_memfd() {
+                        appine_hal::memfd_resident_pages(host, n)
+                    } else {
+                        (v.file_id.is_some())
+                            .then(|| appine_hal::touched_pages(host, n))
+                            .flatten()
+                    };
                     total += match mapped {
                         Some(pages) => pages.iter().filter(|&&p| p).count() as u64,
                         None => appine_hal::resident_pages(host, n) as u64,
@@ -8836,17 +9579,22 @@ impl Mm {
     /// library lands at the same VA across different programs, `dlopen` orders, and `RLIMIT_STACK`
     /// settings (falling back to [`Mm::find_free`] when `mmap_top` or occupancy blocks the window).
     pub(crate) fn find_canonical_free(&self, key: u64, len: u64) -> Option<u64> {
-        let max_start = CANONICAL_LIB_END.checked_sub(len)? & !(LEAF_SPAN - 1);
-        if max_start < CANONICAL_LIB_START {
+        let (win_start, win_end) = if self.direct_arena_eligible {
+            (CANONICAL_LIB_START_DIRECT, CANONICAL_LIB_END_DIRECT)
+        } else {
+            (CANONICAL_LIB_START, CANONICAL_LIB_END)
+        };
+        let max_start = win_end.checked_sub(len)? & !(LEAF_SPAN - 1);
+        if max_start < win_start {
             return None;
         }
         let floor = mmap_min();
-        let slots = (max_start - CANONICAL_LIB_START) / LEAF_SPAN + 1;
+        let slots = (max_start - win_start) / LEAF_SPAN + 1;
         let first = key % slots;
         let step = len.div_ceil(LEAF_SPAN).max(1);
         for probe in 0..CANONICAL_PROBE_LIMIT.min(slots) {
             let slot = (first + (probe * step) % slots) % slots;
-            let addr = CANONICAL_LIB_START + slot * LEAF_SPAN;
+            let addr = win_start + slot * LEAF_SPAN;
             if addr >= floor && self.range_fits(addr, len, self.mmap_top) {
                 return Some(addr);
             }
@@ -8860,13 +9608,13 @@ impl Mm {
     /// pages form L2 superpages in the soft-MMU.
     pub fn find_free(&self, len: u64) -> Option<u64> {
         let floor = mmap_min();
-        let search = |align: u64| -> Option<u64> {
+        let search_below = |limit_top: u64, min_floor: u64, align: u64| -> Option<u64> {
             let candidate = |top: u64| {
                 let addr = top.checked_sub(len)? & !(align - 1);
-                (addr >= floor).then_some(addr)
+                (addr >= min_floor).then_some(addr)
             };
-            let mut top = self.mmap_top;
-            for (&s, v) in self.vmas.range(..self.mmap_top).rev() {
+            let mut top = limit_top;
+            for (&s, v) in self.vmas.range(..limit_top).rev() {
                 let addr = candidate(top)?;
                 if addr >= s + v.len {
                     return Some(addr);
@@ -8881,27 +9629,27 @@ impl Mm {
             candidate(top)
         };
         if len >= LEAF_SPAN
-            && let Some(addr) = search(LEAF_SPAN)
+            && let Some(addr) = search_below(self.mmap_top, floor, LEAF_SPAN)
         {
             return Some(addr);
         }
-        search(PAGE_SIZE)
-    }
-
-    /// Host memory for a new private anonymous mapping: a `PROT_NONE` one is only a reservation
-    /// and takes no host address space ([`HostRegion::reserved`]); the rest as
-    /// [`Mm::new_anonymous`].
-    fn private_anonymous(
-        len: u64,
-        prot: u32,
-        reserve: bool,
-    ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
-        if mmu_prot(prot) == 0 {
-            let region = HostRegion::reserved();
-            let host = region.base;
-            return Ok((region, host));
+        if let Some(addr) = search_below(self.mmap_top, floor, PAGE_SIZE) {
+            return Some(addr);
         }
-        Self::new_anonymous(len, reserve)
+        // If a Direct-Arena-eligible process requests a giant mapping (e.g. V8/Chromium >32 GiB)
+        // that does not fit below 32 GiB, fall back into [32 GiB, STACK_TOP - MIN_GAP) so
+        // install_vma cleanly demotes it to soft-MMU without spurious ENOMEM.
+        if self.direct_arena_eligible {
+            let ext_top = DEFAULT_MMAP_TOP;
+            let ext_floor = ARENA_SIZE;
+            if len >= LEAF_SPAN
+                && let Some(addr) = search_below(ext_top, ext_floor, LEAF_SPAN)
+            {
+                return Some(addr);
+            }
+            return search_below(ext_top, ext_floor, PAGE_SIZE);
+        }
+        None
     }
 
     /// Gives reserved VMA `start` ([`HostRegion::reserved`]) its own host memory (all zero), after
@@ -8914,7 +9662,8 @@ impl Mm {
         if !v.reserved() {
             return Ok(());
         }
-        let (region, host) = Self::new_anonymous(v.len, reserve)?;
+        let len = v.len;
+        let (region, host) = self.new_anonymous_for_mm(len, reserve)?;
         let v = self.vmas.get_mut(&start).unwrap();
         v.region = region;
         v.host = host;
@@ -8931,12 +9680,18 @@ impl Mm {
         if v.fill.is_some() {
             return Self::fill_copy(v);
         }
-        if v.snapshot {
+        if v.snapshot || (v.region.is_memfd() && (v.region.is_memfd_written() || v.file.is_none()))
+        {
             let (region, host) =
                 Self::new_anonymous(v.len, v.prot & prot::WRITE != 0 && !v.noreserve)?;
-            // SAFETY: the snapshot cannot shrink and the new mapping covers its whole extent.
+            // SAFETY: the source mapping covers file_len bytes and the new mapping covers v.len.
             unsafe {
-                copy_nonzero_pages(v.host.as_ptr(), host.as_ptr(), v.file_len as usize, None)
+                copy_nonzero_pages(
+                    v.host.as_ptr(),
+                    host.as_ptr(),
+                    v.file_len.min(v.len) as usize,
+                    None,
+                )
             };
             return Ok((region, host));
         }
@@ -8957,6 +9712,7 @@ impl Mm {
         // SAFETY: map_file rounded the requested offset down to a host page.
         let host = unsafe { region.base.add(delta) };
         if sampled.is_some_and(|bits| !bits.contains(&true))
+            || (v.region.is_memfd() && !v.region.is_memfd_written())
             || v.pages
                 .as_ref()
                 .is_some_and(|pages| pages.copied.borrow().is_empty())
@@ -9004,15 +9760,68 @@ impl Mm {
         Ok((region, host))
     }
 
+    /// Whether a private file mapping with the given attributes is eligible for eager `memfd`
+    /// backing so it can be coherently mirrored into a Direct Arena.
+    #[inline]
+    fn private_file_memfd_eligible(
+        &self,
+        backing: Backing,
+        has_fill: bool,
+        has_tmpfs: bool,
+        len: u64,
+    ) -> bool {
+        self.direct_arena_eligible
+            && backing == Backing::PrivateFile
+            && !has_fill
+            && !has_tmpfs
+            && len <= WRITABLE_FILE_MEMFD_MAX
+    }
+
+    #[inline]
+    fn vma_private_file_memfd_eligible(&self, v: &Vma) -> bool {
+        self.private_file_memfd_eligible(v.backing, v.fill.is_some(), v.tmpfs().is_some(), v.len)
+    }
+
+    fn vma_has_private_writes(v: &Vma) -> bool {
+        if !v.written.get() {
+            return false;
+        }
+        if v.region.is_memfd() {
+            return v.region.is_memfd_written();
+        }
+        if let Some(pages) = &v.pages {
+            return !pages.copied.borrow().is_empty();
+        }
+        appine_hal::has_private_pages(v.region.base.as_ptr(), v.region.len).unwrap_or(true)
+    }
+
     /// Gives a private file mapping that shares host memory with other address spaces a copy of
     /// its own.
     fn unshare(&mut self, start: u64) -> Result<(), Errno> {
         let v = &self.vmas[&start];
-        let (region, host) = Self::copy_private_file(v, None, None)?;
+        let (region, host) = if self.vma_private_file_memfd_eligible(v)
+            && let Some(m) = Self::make_private_file_memfd(
+                v.host,
+                v.len,
+                v.contents_len(),
+                Self::vma_has_private_writes(v),
+            ) {
+            m
+        } else {
+            Self::copy_private_file(v, None, None)?
+        };
         // Remove entries for the shared piece before filling from the private copy. A partial
         // eager fill is usable once the VMA owns the copy. Missing entries fault in normally.
-        let (eager, p) = (v.eager_len(), v.prefill_prot());
-        self.mmu.unmap(start, v.len).map_err(map_err)?;
+        let (eager, len) = (v.eager_len(), v.len);
+        let p =
+            if v.backing == Backing::PrivateFile && region.is_memfd() && !region.is_memfd_written()
+            {
+                v.prefill_prot() & !prot::WRITE
+            } else {
+                v.prefill_prot()
+            };
+        self.arena_unmirror(start, len);
+        self.mmu.unmap(start, len).map_err(map_err)?;
         Self::prefill_pages(&mut self.mmu, start, host, eager, p, true);
         let v = self.vmas.get_mut(&start).unwrap();
         let old = std::mem::replace(&mut v.region, region);
@@ -9020,10 +9829,98 @@ impl Mm {
         v.host = host;
         v.cow = false;
         v.ro_prefilled.set(false);
+        // Only re-mirror when backed by a coherent `memfd`; `unshare` callers are about to write
+        // to `v.host` (or discard a written VMA), so a non-memfd `PrivateFile` must stay
+        // unmirrored rather than installing a stale `MAP_PRIVATE` mirror of `fd`.
+        let arena_eager = v.arena_eager_len(p);
+        if v.region.is_memfd() && arena_eager != 0 {
+            let v = &self.vmas[&start];
+            self.arena_mirror_present_range(start, v, start, start + arena_eager, p);
+        }
         // Other threads' TLBs may still hold stale translations: release only after the shootdown
         self.graveyard.push(old);
         self.dirty = true;
         Ok(())
+    }
+
+    /// Host memory for a new private anonymous mapping: a `PROT_NONE` one is only a reservation
+    /// and takes no host address space ([`HostRegion::reserved`]); the rest as
+    /// [`Mm::new_anonymous_for_mm`].
+    fn private_anonymous_for_mm(
+        &self,
+        len: u64,
+        prot: u32,
+        reserve: bool,
+    ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
+        if mmu_prot(prot) == 0 {
+            let region = HostRegion::reserved();
+            let host = region.base;
+            return Ok((region, host));
+        }
+        self.new_anonymous_for_mm(len, reserve)
+    }
+
+    fn new_anonymous_for_mm(
+        &self,
+        len: u64,
+        reserve: bool,
+    ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
+        self.new_anonymous_with_for_mm(len, reserve, true)
+    }
+
+    /// Like [`Mm::new_anonymous_for_mm`] with `MAP_NORESERVE`, for oversized address-space
+    /// reservations (stacks, heap) that only map a small slice up front: starts with an empty
+    /// used range so [`recycled::put`] discards only the slice ever mapped or grown into.
+    fn new_anonymous_reserved_for_mm(
+        &self,
+        len: u64,
+    ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
+        self.new_anonymous_with_for_mm(len, false, false)
+    }
+
+    fn new_anonymous_with_for_mm(
+        &self,
+        len: u64,
+        reserve: bool,
+        full: bool,
+    ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
+        // Linux `ftruncate` + `mmap(MAP_SHARED)` on a `memfd` skips host commit accounting
+        // (`security_vm_enough_memory_mm`), behaving like `MAP_NORESERVE` regardless of flags.
+        // When `reserve` is requested under default overcommit (`OVERCOMMIT_MEMORY != 1`),
+        // enforce the single-allocation `ram + swap` bound matching `commit_too_big`.
+        if reserve && OVERCOMMIT_MEMORY.load(Ordering::Relaxed) != 1 {
+            let limit = appine_hal::ram_and_swap();
+            if limit != 0 && len > limit {
+                return Err(Errno::ENOMEM);
+            }
+        }
+        if self.direct_arena_eligible
+            && let Ok(host_len) = usize::try_from(len)
+            && let Ok((fd, base)) = direct_arena::alloc_memfd_region(host_len)
+        {
+            return Ok((HostRegion::memfd(base, host_len, fd, full), base));
+        }
+        Self::new_anonymous_with(len, reserve, full)
+    }
+
+    fn make_private_file_memfd(
+        src: NonNull<u8>,
+        len: u64,
+        copy_len: u64,
+        initial_written: bool,
+    ) -> Option<(Arc<HostRegion>, NonNull<u8>)> {
+        let host_len = usize::try_from(len).ok()?;
+        let (fd, base) = direct_arena::alloc_memfd_region(host_len).ok()?;
+        let n = copy_len.min(len) as usize;
+        if n > 0 {
+            // SAFETY: src covers [0, n) of the file mapping and base covers host_len >= n bytes.
+            unsafe { copy_nonzero_pages(src.as_ptr(), base.as_ptr(), n, None) };
+        }
+        let region = HostRegion::memfd(base, host_len, fd, true);
+        if initial_written {
+            region.mark_memfd_written();
+        }
+        Some((region, base))
     }
 
     /// New anonymous host memory. Host memory is always readable and writable (the page table
@@ -9033,13 +9930,6 @@ impl Mm {
     /// would fail outright on hosts with little memory if it were accounted.
     fn new_anonymous(len: u64, reserve: bool) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
         Self::new_anonymous_with(len, reserve, true)
-    }
-
-    /// Like [`Mm::new_anonymous`] with `MAP_NORESERVE`, for oversized address-space reservations
-    /// (stacks, heap) that only map a small slice up front: starts with an empty used range so
-    /// [`recycled::put`] discards only the slice ever mapped or grown into.
-    fn new_anonymous_reserved(len: u64) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
-        Self::new_anonymous_with(len, false, false)
     }
 
     fn new_anonymous_with(
@@ -9197,7 +10087,14 @@ impl Mm {
         if Self::is_ro_source(&v) || self.overlaps_group_ro(start, v.len) {
             self.ro_changed = true;
         }
+        let v_end = start.saturating_add(v.len);
+        let prefill_p = v.prefill_prot();
+        let eager = v.arena_eager_len(prefill_p);
         self.put_vma(start, v);
+        if !self.demote_if_above_arena(v_end) && self.direct_arena.is_some() && eager != 0 {
+            let v = &self.vmas[&start];
+            self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p);
+        }
         Ok(())
     }
 
@@ -9241,7 +10138,13 @@ impl Mm {
             self.ro_changed = true;
         }
         let end = start + v.len;
+        let prefill_p = v.prefill_prot();
+        let eager = v.arena_eager_len(prefill_p);
         self.put_vma(start, v);
+        if !self.demote_if_above_arena(end) && self.direct_arena.is_some() && eager != 0 {
+            let v = &self.vmas[&start];
+            self.arena_mirror_present_range(start, v, start, start + eager, prefill_p);
+        }
         self.join_anon_vmas_at(start);
         self.join_anon_vmas_at(end);
     }
@@ -9341,6 +10244,17 @@ impl Mm {
     /// translations are shared, guest instruction words are checked against the page table (the
     /// DBT's recheck), and blocks without entries must be parked and restored page by page on
     /// first execution. For a file mapping their size is bounded by the file size.
+    fn eager_fill_len(len: u64, prot: u32, file: bool) -> u64 {
+        if mmu_prot(prot) == 0 || len == 0 {
+            return 0;
+        }
+        if len > EAGER_MAX && !(file && prot & prot::EXEC != 0) {
+            0
+        } else {
+            len
+        }
+    }
+
     fn fill_eager(
         mmu: &mut Mmu,
         start: u64,
@@ -9349,10 +10263,8 @@ impl Mm {
         prot: u32,
         file: bool,
     ) -> Result<(), appine_engine::MapError> {
-        if mmu_prot(prot) == 0 || len == 0 {
-            return Ok(());
-        }
-        if len > EAGER_MAX && !(file && prot & prot::EXEC != 0) {
+        let len = Self::eager_fill_len(len, prot, file);
+        if len == 0 {
             return Ok(());
         }
         // SAFETY: the VMA holds the host memory, which lives at least as long as the mapping in
@@ -9591,7 +10503,7 @@ pub struct Generations {
 }
 
 /// An address space's Tier 1 translations, shared by the threads of that address space
-/// ([`Mm::code_space`]).
+/// ([`Mm::code_space_with_arenas`]).
 pub struct CodeSpace {
     pub space: Arc<appine_engine::DbtSpace>,
     /// This address space's tag in its translation-sharing group ([`CodeGroup`]); 0 outside a
@@ -9742,7 +10654,7 @@ impl ExecChanges {
 }
 
 /// Tier 1 translations shared by several address spaces of the same program
-/// ([`Mm::code_space`]). With one set per process, four cc1 compiling in parallel took 35–40 MB of
+/// ([`Mm::code_space_with_arenas`]). With one set per process, four cc1 compiling in parallel took 35–40 MB of
 /// code cache each, and 20 idle python3 processes 4 MB each.
 ///
 /// A translation depends only on the pc and the instruction words, so when several address spaces
@@ -11016,7 +11928,7 @@ fn touched_runs(
 }
 
 impl LendingPlan {
-    fn map(&self, parent: &Mm, child: &Mm) -> Result<(), Errno> {
+    fn map(&self, parent: &mut Mm, child: &Mm) -> Result<(), Errno> {
         for &(s, page, host, len) in &self.child_runs.runs {
             // SAFETY: borrowed holds the regions until the child takes them or drops.
             unsafe { cow_map_shared(&child.mmu, page, host, len, Mm::read_only(&parent.vmas[&s])) }
@@ -11030,10 +11942,13 @@ impl LendingPlan {
                 // The failed run may have changed a prefix before reaching the next leaf.
                 for &(s, page, _, len) in &runs[..=i] {
                     let full = mmu_prot(parent.vmas[&s].prot);
-                    let _ = parent.mmu.protect_shared(page, len, full);
+                    if parent.mmu.protect_shared(page, len, full).is_ok() {
+                        parent.arena_protect(page, len, full);
+                    }
                 }
                 return Err(Errno::ENOMEM);
             }
+            parent.arena_protect(page, len, ro);
         }
         Ok(())
     }
@@ -11060,8 +11975,8 @@ impl Mm {
         for (lo, hi) in windows {
             let touched = (!small)
                 .then(|| {
-                    let host = Self::own_page(start, v, lo);
-                    appine_hal::touched_pages(host.as_ptr(), (hi - lo) as usize)
+                    v.region
+                        .touched_pages(Self::own_page(start, v, lo), (hi - lo) as usize)
                 })
                 .flatten();
             let copy = |g, n, host: NonNull<u8>| {
@@ -11120,10 +12035,8 @@ impl Mm {
             let mut lent = cow.lent_in(lo, hi).peekable();
             let touched = (!small)
                 .then(|| {
-                    appine_hal::touched_pages(
-                        Self::own_page(start, v, lo).as_ptr(),
-                        (hi - lo) as usize,
-                    )
+                    v.region
+                        .touched_pages(Self::own_page(start, v, lo), (hi - lo) as usize)
                 })
                 .flatten();
             let mut emit = |gva, len, host, region: &Arc<HostRegion>, new| {
@@ -11316,7 +12229,7 @@ impl Mm {
             // The PTE stays readable after the host page starts returning zeros.
             self.mmu.invalidate_page_watches(start..start + len);
             // SAFETY: this run is private anonymous memory with no outstanding loans.
-            unsafe { discard_host(Self::own_page(s, v, start), len as usize) };
+            unsafe { discard_region_host(&v.region, Self::own_page(s, v, start), len as usize) };
         }
     }
 
@@ -11387,7 +12300,7 @@ impl Mm {
             if !run[0].region.has_io_write_pins() {
                 let len = run.iter().map(|leaf| leaf.len as usize).sum();
                 // SAFETY: this contiguous run in one private region is unreachable by guest CPUs.
-                unsafe { discard_host(run[0].own, len) };
+                unsafe { discard_region_host(run[0].region, run[0].own, len) };
             }
         }
     }
@@ -11482,8 +12395,15 @@ impl Mm {
             }
         }
         for (s, g, _, n) in runs.runs {
+            let full = mmu_prot(self.vmas[&s].prot);
             // If demotion fails, a later write fault retries with the loan gone.
-            let _ = self.mmu.protect_shared(g, n, mmu_prot(self.vmas[&s].prot));
+            // Likewise, an arena permission-upgrade failure is benign (the page stays read-only
+            // and refaults safely via `ensure_arena_mirrored`).
+            if self.mmu.protect_shared(g, n, full).is_ok()
+                && let Some(arena) = &self.direct_arena
+            {
+                let _ = arena.protect(g, n, full);
+            }
         }
     }
 
@@ -11838,17 +12758,62 @@ struct HostRegion {
     /// Number of in-flight unlocked regular-file reads currently writing into this region via
     /// [`PinnedIo`]. While non-zero, [`Mm::fork`] copies instead of lending or sharing this region.
     io_write_pins: AtomicU32,
+    /// Whether a Direct-Arena `memfd`-backed `PrivateFile` region has observed an actual write
+    /// (guest store, kernel write, write-populate, or copied private pages across `unshare`).
+    /// Starts `false` on fresh `Mm::map` so `Mm::fork` distinguishes CoW-modified private file
+    /// mappings from untouched writable ones, matching Linux's `anon_vma_fork`.
+    memfd_written: AtomicBool,
     /// No host memory ([`HostRegion::reserved`]).
     reserved: bool,
     /// Host memory the kernel layer does not own and only reads: the host's vvar page
     /// ([`Mm::map_vvar`]). Never unmapped or reused, and not counted as anyone's memory.
     foreign: bool,
     gpu: Option<Arc<dyn crate::gpu::Mapping>>,
+    /// Backing fd + offset for Direct Arena mirroring (`memfd` or shared fd); `None` for plain
+    /// soft-MMU anonymous/file/reserved/foreign/gpu regions.
+    arena_backing: Option<ArenaBacking>,
 }
 
 impl HostRegion {
     fn has_io_write_pins(&self) -> bool {
         self.io_write_pins.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    fn is_memfd(&self) -> bool {
+        self.arena_backing.as_ref().is_some_and(|b| b.is_memfd)
+    }
+
+    #[inline]
+    fn is_memfd_written(&self) -> bool {
+        self.memfd_written.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_memfd_written(&self) -> bool {
+        self.memfd_written.swap(true, Ordering::AcqRel)
+    }
+
+    fn memfd_backing_at(&self, host: NonNull<u8>) -> Option<(std::os::fd::RawFd, u64)> {
+        use std::os::fd::AsRawFd;
+        let backing = self.arena_backing.as_ref().filter(|b| b.is_memfd)?;
+        let delta = (host.as_ptr() as usize).checked_sub(self.base.as_ptr() as usize)? as u64;
+        Some((
+            backing.fd.as_raw_fd(),
+            backing.base_offset.checked_add(delta)?,
+        ))
+    }
+
+    /// Returns per-4 KiB-page touched status for `[host, host + len)`, using `SEEK_DATA`/`SEEK_HOLE`
+    /// for `memfd` regions (zRAM-safe and Direct-Arena-visible) and `/proc/self/pagemap` otherwise.
+    fn touched_pages(&self, host: NonNull<u8>, len: usize) -> Option<Vec<bool>> {
+        if let Some((fd, off)) = self.memfd_backing_at(host) {
+            appine_hal::memfd_touched_pages(fd, off, len)
+        } else if self.is_memfd() {
+            None
+        } else {
+            appine_hal::touched_pages(host.as_ptr(), len)
+        }
     }
 
     fn anonymous(base: NonNull<u8>, len: usize, reserve: bool, full: bool) -> Arc<HostRegion> {
@@ -11861,9 +12826,34 @@ impl HostRegion {
             used_start: AtomicUsize::new(used_start),
             used_end: AtomicUsize::new(used_end),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: false,
             gpu: None,
+            arena_backing: None,
+        })
+    }
+
+    fn memfd(base: NonNull<u8>, len: usize, fd: Arc<OwnedFd>, full: bool) -> Arc<HostRegion> {
+        let (used_start, used_end) = if full { (0, len) } else { (len, 0) };
+        Arc::new(HostRegion {
+            return_to: None,
+            base,
+            len,
+            anonymous: None,
+            used_start: AtomicUsize::new(used_start),
+            used_end: AtomicUsize::new(used_end),
+            io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
+            reserved: false,
+            foreign: false,
+            gpu: None,
+            arena_backing: Some(ArenaBacking {
+                fd,
+                base_offset: 0,
+                shared: true,
+                is_memfd: true,
+            }),
         })
     }
 
@@ -11876,9 +12866,11 @@ impl HostRegion {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: false,
             foreign: false,
             gpu: None,
+            arena_backing: None,
         })
     }
 
@@ -11898,9 +12890,11 @@ impl HostRegion {
             used_start: AtomicUsize::new(0),
             used_end: AtomicUsize::new(0),
             io_write_pins: AtomicU32::new(0),
+            memfd_written: AtomicBool::new(false),
             reserved: true,
             foreign: false,
             gpu: None,
+            arena_backing: None,
         })
     }
 
@@ -11975,9 +12969,24 @@ pub(crate) struct SharedMemory {
 
 impl SharedMemory {
     /// Creates zeroed memory, its length rounded up to a page.
+    #[cfg(test)]
     pub fn new(len: u64) -> Result<SharedMemory, Errno> {
+        Self::new_with_arena(len, false)
+    }
+
+    /// Creates zeroed memory, using `memfd` backing when `direct_arena` is enabled on a 4 KiB-page
+    /// host so attached processes can mirror the segment into their Direct Arena.
+    pub fn new_with_arena(len: u64, direct_arena: bool) -> Result<SharedMemory, Errno> {
         let len = page_up(len).ok_or(Errno::ENOMEM)?;
-        let (region, _) = Mm::new_anonymous(len, true)?;
+        let (region, _) = if direct_arena
+            && direct_arena::host_page_eligible()
+            && let Ok(host_len) = usize::try_from(len)
+            && let Ok((fd, base)) = direct_arena::alloc_memfd_region(host_len)
+        {
+            (HostRegion::memfd(base, host_len, fd, true), base)
+        } else {
+            Mm::new_anonymous(len, true)?
+        };
         Ok(SharedMemory { region })
     }
 
@@ -12657,6 +13666,55 @@ unsafe fn discard_host(ptr: NonNull<u8>, len: usize) {
     }
 }
 
+/// Discards `[ptr, ptr + len)` inside `region`: uses `MADV_REMOVE` (with `FALLOC_FL_PUNCH_HOLE`
+/// fallback and zeroing fallback) for `memfd`-backed Direct Arena regions so pages are zeroed and
+/// reclaimed across both `region.base` and `[H_BASE + gva, ...)`, and standard `discard_host` for
+/// private anonymous mappings.
+///
+/// # Safety
+///
+/// `[ptr, ptr + len)` lies inside `region` and is owned/unshared by this `Mm`.
+unsafe fn discard_region_host(region: &HostRegion, ptr: NonNull<u8>, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if let Some(backing) = &region.arena_backing
+        && backing.is_memfd
+    {
+        use std::os::fd::AsRawFd;
+        let page = appine_hal::page_size();
+        let start = ptr.as_ptr() as usize;
+        let end = start + len;
+        let lo = start.next_multiple_of(page);
+        let hi = end & !(page - 1);
+        let mut punched = false;
+        if lo < hi {
+            let whole = unsafe { NonNull::new_unchecked(lo as *mut u8) };
+            let whole_len = hi - lo;
+            if unsafe { appine_hal::remove(whole, whole_len) }.is_ok() {
+                punched = true;
+            } else {
+                let off = backing.base_offset + (lo - region.base.as_ptr() as usize) as u64;
+                if appine_hal::punch_hole(backing.fd.as_raw_fd(), off, whole_len as u64).is_ok() {
+                    punched = true;
+                }
+            }
+        }
+        if punched {
+            if lo > start {
+                unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, lo - start) };
+            }
+            if end > hi {
+                unsafe { std::ptr::write_bytes(hi as *mut u8, 0, end - hi) };
+            }
+        } else {
+            unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, len) };
+        }
+        return;
+    }
+    unsafe { discard_host(ptr, len) };
+}
+
 /// Gives the whole host pages of `[ptr, ptr + len)` back to the host (`MADV_DONTNEED`: zeros for
 /// anonymous memory, the file's contents for a private file mapping) and returns the pieces it
 /// could not, as (offset, length): the partial host pages at both ends when host pages are larger
@@ -12746,6 +13804,63 @@ unsafe fn copy_nonzero_pages(src: *const u8, dst: *mut u8, len: usize, touched: 
         if !zero {
             unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), PAGE) };
         }
+    }
+}
+
+#[cfg(test)]
+impl Mm {
+    pub(crate) fn code_space(
+        &mut self,
+        groups: &CodeGroups,
+        disk_cache: Option<&Arc<DbtDiskCache>>,
+    ) -> Option<Arc<CodeSpace>> {
+        self.code_space_with_arenas(groups, disk_cache, None)
+    }
+
+    pub(crate) fn attach_direct_arena_for_test(&mut self, lease: ArenaLease) {
+        self.direct_arena = Some(lease);
+        self.arena_mirror_all_vmas();
+    }
+
+    pub(crate) fn arena_is_mirrored_for_test(&self, gva: u64, len: u64) -> bool {
+        self.direct_arena
+            .as_ref()
+            .is_some_and(|a| a.is_mirrored(gva, len))
+    }
+
+    pub(crate) fn arena_is_mirrored_with_prot_for_test(
+        &self,
+        gva: u64,
+        len: u64,
+        guest_prot: u32,
+    ) -> bool {
+        self.direct_arena
+            .as_ref()
+            .is_some_and(|a| a.is_mirrored_with_prot(gva, len, guest_prot))
+    }
+
+    pub(crate) fn vma_is_memfd_for_test(&self, addr: u64) -> bool {
+        self.vmas
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(&s, v)| addr < s + v.len && v.region.is_memfd())
+    }
+
+    pub(crate) fn enable_file_pages_for_test(&mut self, addr: u64) {
+        let (&s, v) = self
+            .vmas
+            .range_mut(..=addr)
+            .next_back()
+            .filter(|(s, v)| addr < **s + v.len)
+            .expect("VMA at addr");
+        v.pages = Some(FilePages::new(None, BTreeSet::new()));
+        let ro = mmu_prot(v.prot) & !prot::WRITE;
+        let len = v.len;
+        let _ = self.mmu.protect(s, len, ro);
+    }
+
+    pub(crate) fn mmap_top_for_test(&self) -> u64 {
+        self.mmap_top
     }
 }
 

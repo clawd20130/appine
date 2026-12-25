@@ -713,10 +713,17 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
         Tier::Interpreter => (None, None),
-        Tier::Dbt => {
+        Tier::Dbt | Tier::DirectArena => {
             let state = task.state.borrow();
             let mut mm = state.mm.borrow_mut();
-            let space = mm.code_space(&k.code_groups, k.dbt_cache.as_ref());
+            let mut arenas = tier
+                .uses_direct_arena()
+                .then(|| k.direct_arenas.borrow_mut());
+            let space = mm.code_space_with_arenas(
+                &k.code_groups,
+                k.dbt_cache.as_ref(),
+                arenas.as_deref_mut(),
+            );
             (space, mm.take_disk_loads())
         }
     };
@@ -746,6 +753,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     drop(k);
     let mut dbt = attach(space);
     let mut in_guest = false;
+    let mut arena_step_once = false;
     loop {
         if !in_guest {
             // When every thread is waiting, the timer thread's periodic checks stop (crate::oom,
@@ -811,6 +819,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
         // ivau counts too) enter the kernel to report; an svc reports after the syscall
         // completes, and memory faults and brk deliver their own signals (crate::ptrace)
         let (exit, stepped) = if task.stepping.load(Ordering::Relaxed) {
+            arena_step_once = false;
             // This step right after single-stepping an svc executes no instruction
             // (crate::ptrace::syscall_stepped)
             let r = if task.step_again.swap(false, Ordering::Relaxed) {
@@ -821,6 +830,14 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             match r {
                 None => (Exit::Kick, true),
                 Some(e @ Exit::InvalidateCode { .. }) => (e, true),
+                Some(e) => (e, false),
+            }
+        } else if arena_step_once {
+            // Unmirrorable VMA access (e.g. [vvar], gpu::Mapping, FUSE) inside a Direct Arena
+            // process: step one instruction via Tier 0 soft-MMU and resume Tier 1.
+            arena_step_once = false;
+            match cpu.step() {
+                None => continue,
                 Some(e) => (e, false),
             }
         } else {
@@ -890,7 +907,8 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 cpu.state_mut().clear_exclusive();
                 crate::ptrace::step_done(&mut cx, cpu);
             }
-            let flow = handle(&mut cx, cpu, exit);
+            let mut step_once = false;
+            let flow = handle(&mut cx, cpu, exit, &mut step_once);
             if let Flow::Exec = flow {
                 generations = cx.mm().generations();
             }
@@ -911,23 +929,26 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             } else {
                 None
             };
-            (flow, pending)
+            (flow, pending, step_once)
         });
-        let (flow, pending) = entered.unwrap_or_else(|| {
+        let (flow, pending, step_once) = entered.unwrap_or_else(|| {
             task.sleeping.store(false, Ordering::SeqCst);
             let what = match exit {
                 Exit::Svc { .. } => format!("kernel panic in syscall {}", cpu.state().x[8]),
                 _ => format!("kernel panic while handling {exit:?}"),
             };
             crate::bug::kill(&shared.lock(), &task, pc, format_args!("{what}"));
-            (Flow::Exit, None)
+            (Flow::Exit, None, false)
         });
         if let Some(pending) = pending {
             load_disk(shared, &task, pending);
         }
         match flow {
-            Flow::Continue => {}
+            Flow::Continue => {
+                arena_step_once = step_once;
+            }
             Flow::Exec => {
+                arena_step_once = false;
                 seen = load(&generations);
                 // The address space changed, so switch to its translations. Release the old ones
                 // first: nobody uses the old address space any more, its translations go back to
@@ -959,7 +980,7 @@ const FSC_PERMISSION_L3: u64 = 0x0f;
 const FSC_ALIGNMENT: u64 = 0x21;
 
 /// Handles one guest exit.
-fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
+fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit, arena_step_once: &mut bool) -> Flow {
     if cx.task.killed.get() {
         return Flow::Exit;
     }
@@ -984,7 +1005,7 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
         }
         _ if ivau != 0 => {
             invalidate_code(cx, &[ivau]);
-            return handle(cx, cpu, exit);
+            return handle(cx, cpu, exit, arena_step_once);
         }
         Exit::Svc { .. } => {
             let flow = syscall::dispatch(cx, cpu);
@@ -1015,15 +1036,21 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             addr,
             pc: host_pc,
         } => {
-            crate::bug::kill(
-                cx.kr(),
-                cx.task,
-                pc,
-                format_args!(
-                    "host signal {signal} (code {code}) in the engine at {host_pc:#x}, \
-                     address {addr:#x}"
-                ),
+            let what = format_args!(
+                "host signal {signal} (code {code}) in the engine at {host_pc:#x}, \
+                 address {addr:#x}"
             );
+            if !crate::bug::contain() {
+                eprintln!(
+                    "appine: internal error in pid {} ({}), thread {}, last guest pc {pc:#x}: \
+                     {what}, aborting",
+                    cx.task.tgid,
+                    crate::pseudo::comm_str(Some(cx.task), cx.task.tgid),
+                    cx.task.tid.get(),
+                );
+                std::process::abort();
+            }
+            crate::bug::kill(cx.kr(), cx.task, pc, what);
             return Flow::Exit;
         }
         Exit::Fault {
@@ -1031,25 +1058,34 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             access,
             kind: FaultKind::Page,
         } => {
-            // A copy-on-write page after fork: make it writable and re-execute
-            if access == Access::Write && cx.mm().cow_break(addr) {
-                return signal::deliver(cx, cpu, false);
-            }
-            // The page table may already have been fixed while waiting for the BKL (a borrower
-            // returned a copy-on-write page, another thread's mprotect); re-execute as on Linux.
-            // The engine reports the faulting page (the later page when an access crosses pages)
             let need = match access {
                 Access::Exec => prot::EXEC,
                 Access::Read => prot::READ,
                 Access::Write => prot::WRITE,
             };
+            let resume_arena = |cx: &mut Cx<'_>, cpu: &mut Cpu, step_once: &mut bool| {
+                if access != Access::Exec
+                    && cx.mm().ensure_arena_mirrored(addr, need)
+                        == crate::direct_arena::ArenaMirrorOutcome::Unmirrorable
+                {
+                    *step_once = true;
+                }
+                signal::deliver(cx, cpu, false)
+            };
+            // A copy-on-write page after fork: make it writable and re-execute
+            if access == Access::Write && cx.mm().cow_break(addr) {
+                return resume_arena(cx, cpu, arena_step_once);
+            }
+            // The page table may already have been fixed while waiting for the BKL (a borrower
+            // returned a copy-on-write page, another thread's mprotect); re-execute as on Linux.
+            // The engine reports the faulting page (the later page when an access crosses pages)
             if cx.mm().mmu().translate(addr, need).is_some() {
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             // Large mappings fill entries on demand: fill them in on first access and re-execute
             let fault = cx.mm().try_fault_in(addr, need);
             if fault == Ok(true) {
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             // A FUSE file's mapping reads its pages as they are touched (crate::mm::Fill): read
             // this one with the BKL released and re-execute. A signal arriving before the daemon
@@ -1058,7 +1094,8 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             let wanted = cx.mm().fill_wanted(addr, need);
             let unreadable = match wanted {
                 Some(w) => match crate::syscall::fill(cx, w) {
-                    Ok(()) | Err(Errno::EINTR) => return signal::deliver(cx, cpu, false),
+                    Ok(()) => return resume_arena(cx, cpu, arena_step_once),
+                    Err(Errno::EINTR) => return signal::deliver(cx, cpu, false),
                     Err(_) => true,
                 },
                 None => false,
@@ -1070,12 +1107,12 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             };
             if past_eof == Some(false) {
                 // The file of a shared mapping grew and the new contents are mapped in: re-execute
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             // A grows-down mapping can recover a missing page, but cannot fix a file read error.
             let backing_error = past_eof == Some(true);
             if !backing_error && cx.grow_stack(addr) {
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             let (sig, info) = page_fault_signal(&cx.mm(), addr, access, backing_error);
             (sig, info, info.esr, signal::abort_name(info.esr))

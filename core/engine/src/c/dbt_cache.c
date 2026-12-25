@@ -763,6 +763,10 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->veneer_words = 0;
     if (d->veneer_map)
         dbt_release_pages(d->veneer_map, VENEER_MAP_BYTES);
+    size_t nf = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+    if (nf > d->arena_fault_high)
+        d->arena_fault_high = nf;
+    atomic_store_explicit(&d->arena_fault_count, 0, memory_order_relaxed);
     __atomic_store_n(&d->bg_prewarm_words, 0, __ATOMIC_RELAXED);
     dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);

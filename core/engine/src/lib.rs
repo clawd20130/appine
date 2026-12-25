@@ -222,6 +222,8 @@ unsafe extern "C" {
     fn appine_fpcr_write_mask() -> u64;
 
     fn appine_dbt_new(key: u64, regs: DbtRegs) -> *mut RawDbt;
+    fn appine_dbt_new_arena(key: u64, regs: DbtRegs, arena_base: u64) -> *mut RawDbt;
+    fn appine_dbt_arena_base(dbt: *const RawDbt) -> u64;
     fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
     fn appine_dbt_image_entries(buf: *const u8, len: usize) -> usize;
     fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
@@ -1456,6 +1458,26 @@ impl DbtSpace {
     pub fn new(key: u64, regs: DbtRegs) -> Option<Arc<Self>> {
         NonNull::new(unsafe { appine_dbt_new(key, regs) })
             .map(|raw| Arc::new(DbtSpace { raw, key, regs }))
+    }
+
+    /// Creates a Direct-Arena-enabled instance (or takes a matching one from the pool) whose Tier 1
+    /// loads/stores lower directly against `[arena_base, arena_base + 32 GiB)`. Passing `0` is
+    /// identical to [`Self::new`] (soft-MMU).
+    ///
+    /// # Safety
+    ///
+    /// When `arena_base != 0`, the caller must reserve 64 KiB `PROT_NONE` guard bands at
+    /// `[arena_base - 64 KiB, arena_base)` and `[arena_base + 32 GiB, arena_base + 32 GiB + 64 KiB)`
+    /// and keep the entire `[arena_base - 64 KiB, arena_base + 32 GiB + 64 KiB)` virtual address
+    /// span reserved for the lifetime of Tier 1 execution against this `DbtSpace`.
+    pub unsafe fn new_with_arena(key: u64, regs: DbtRegs, arena_base: u64) -> Option<Arc<Self>> {
+        NonNull::new(unsafe { appine_dbt_new_arena(key, regs, arena_base) })
+            .map(|raw| Arc::new(DbtSpace { raw, key, regs }))
+    }
+
+    /// Returns the Direct Arena `H_BASE` configured for this space (`0` for soft-MMU).
+    pub fn arena_base(&self) -> u64 {
+        unsafe { appine_dbt_arena_base(self.raw.as_ptr()) }
     }
 
     /// Before translations taken from the pool first run in a new address space: blocks in

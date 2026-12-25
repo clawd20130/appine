@@ -82,7 +82,7 @@ const STACK_EXPAND: u64 = 128 << 10;
 const ARG_MAX: u64 = 32 * PAGE_SIZE;
 /// Load base of a position-independent main program: 2/3 of the 47-bit default map window
 /// (`STACK_TOP`).
-const ET_DYN_BASE: u64 = 0x5555_5555_0000;
+pub(crate) const ET_DYN_BASE: u64 = 0x5555_5555_0000;
 /// The maximum length of the interpreter path (`PATH_MAX`).
 const MAX_INTERP_PATH: u64 = 4096;
 /// The end of the user address space (arm64's `TASK_SIZE` with 48-bit addresses).
@@ -565,7 +565,7 @@ impl<'a> Elf<'a> {
         let (_, hi) = self.span();
         if bias
             .checked_add(hi)
-            .is_none_or(|end| end > STACK_TOP - STACK_SIZE)
+            .is_none_or(|end| end > mm.stack_top() - STACK_SIZE)
         {
             return Err(LoadError::Unsupported("segment overlaps the stack"));
         }
@@ -668,16 +668,33 @@ pub type ReadInterp<'a> = dyn FnMut(&[u8]) -> Result<Executable, Errno> + 'a;
 /// Loads ELF file `file` into `mm` and builds the initial stack by Linux's conventions.
 ///
 /// When the program has `PT_INTERP`, `read_interp` reads the interpreter file by guest path.
+#[cfg(test)]
 pub fn load(
     mm: &mut Mm,
     file: &Executable,
     args: &Args<'_>,
     read_interp: &mut ReadInterp<'_>,
 ) -> Result<Image, LoadError> {
+    load_with_arena(mm, file, args, false, read_interp)
+}
+
+/// Loads ELF file `file` into `mm` and builds the initial stack by Linux's conventions, enabling
+/// the 32 GiB Direct Arena layout when `direct_arena` is true and the program fits inside the
+/// arena.
+///
+/// When the program has `PT_INTERP`, `read_interp` reads the interpreter file by guest path.
+pub fn load_with_arena(
+    mm: &mut Mm,
+    file: &Executable,
+    args: &Args<'_>,
+    direct_arena: bool,
+    read_interp: &mut ReadInterp<'_>,
+) -> Result<Image, LoadError> {
     load_prepared(
         mm,
         &prepare(file, &mut |path, _| read_interp(path), &mut 0)?,
         args,
+        direct_arena,
     )
 }
 
@@ -720,14 +737,49 @@ pub fn prepare<'a>(
     Ok(Prepared { exe, interp })
 }
 
+/// Whether `prepared`'s main executable and optional interpreter can fit below the 32 GiB Direct
+/// Arena stack floor (`STACK_TOP_DIRECT - STACK_SIZE`).
+fn fits_direct_arena(prepared: &Prepared<'_>) -> bool {
+    let direct_limit = crate::direct_arena::STACK_TOP_DIRECT - STACK_SIZE;
+    let exe = &prepared.exe;
+    let (lo, hi) = exe.span();
+    let bias = match exe.e_type {
+        ET_DYN if lo <= crate::direct_arena::ET_DYN_BASE_DIRECT => {
+            crate::direct_arena::ET_DYN_BASE_DIRECT - lo
+        }
+        _ => 0,
+    };
+    if bias.checked_add(hi).is_none_or(|end| end > direct_limit) {
+        return false;
+    }
+    if let Some((_, data)) = &prepared.interp {
+        let Ok(interp) = Elf::parse(data, true, &mut 0) else {
+            return false;
+        };
+        let (ilo, ihi) = interp.span();
+        // Fixed-address interpreters (`ET_EXEC`, bias 0) require `ihi <= direct_limit`.
+        // Position-independent interpreters (`ET_DYN`) require both their size `ihi - ilo` and
+        // `ihi` to fit below `direct_limit` because `map_programs` maps them at `addr >= ilo`
+        // with `addr + (ihi - ilo) <= direct_limit`.
+        if ihi > direct_limit || ihi.saturating_sub(ilo) > direct_limit {
+            return false;
+        }
+    }
+    true
+}
+
 /// The second half of loading: maps the program prepared by [`prepare`] into `mm` and builds the
 /// initial stack.
 pub fn load_prepared(
     mm: &mut Mm,
     prepared: &Prepared<'_>,
     args: &Args<'_>,
+    direct_arena: bool,
 ) -> Result<Image, LoadError> {
     let exe = &prepared.exe;
+    if direct_arena && crate::direct_arena::host_page_eligible() && fits_direct_arena(prepared) {
+        mm.enable_direct_arena_layout();
+    }
     mm.set_layout(args.stack_limit);
     mm.memops.clear();
     let Some((main, interp_base, interp_range, entry)) = map_programs(mm, prepared, args.execfn)
@@ -814,8 +866,9 @@ fn map_programs(mm: &mut Mm, prepared: &Prepared<'_>, execfn: &[u8]) -> Option<M
     }
     // A position-independent program goes at ET_DYN_BASE, or where it asks when that is above
     let (lo, _) = exe.span();
+    let et_dyn_base = mm.et_dyn_base();
     let bias = match exe.e_type {
-        ET_DYN if lo <= ET_DYN_BASE => ET_DYN_BASE - lo,
+        ET_DYN if lo <= et_dyn_base => et_dyn_base - lo,
         _ => 0,
     };
     let main = exe.map(mm, bias).ok()?;
@@ -917,9 +970,10 @@ fn build_stack(
         return Err(LoadError::ArgumentsTooLong);
     }
 
-    let strings_start = (STACK_TOP - 16 - strings as u64) & !15;
+    let stack_top = mm.stack_top();
+    let strings_start = (stack_top - 16 - strings as u64) & !15;
     let sp = (strings_start - words as u64 * 8) & !15;
-    let used = STACK_TOP - (sp & !(PAGE_SIZE - 1));
+    let used = stack_top - (sp & !(PAGE_SIZE - 1));
     let limit = args.stack_limit & !(PAGE_SIZE - 1);
     let len = (used + STACK_EXPAND).min(limit).max(used);
     mm.map_stack(len, limit.min(STACK_SIZE))
@@ -2365,5 +2419,103 @@ pub(crate) mod tests {
         let base_unlim = load_with_stack(u64::MAX);
         assert!(base_unlim < CANONICAL_LIB_START);
         assert_ne!(base_unlim, 0);
+    }
+
+    /// Builds an ELF with two small `PT_LOAD` segments (code at `0x400000` and a second 1-page
+    /// zero-filled segment at `second_vaddr`), giving a large virtual span with only 8 KiB mapped.
+    fn two_segment_elf(e_type: u16, code: &[u8], second_vaddr: u64) -> Vec<u8> {
+        let mut f = tiny_elf(e_type, &[]);
+        f.truncate(64 + 56);
+        f[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let code_at = 64 + 2 * 56;
+        f[24..32].copy_from_slice(&(0x400000 + code_at as u64).to_le_bytes());
+        let size = (code_at + code.len()) as u64;
+        f[64 + 32..64 + 40].copy_from_slice(&size.to_le_bytes());
+        f[64 + 40..64 + 48].copy_from_slice(&size.to_le_bytes());
+        let mut bss = vec![0u8; 56];
+        bss[..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        bss[4..8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+        bss[16..24].copy_from_slice(&second_vaddr.to_le_bytes());
+        bss[40..48].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        f.extend_from_slice(&bss);
+        f.extend_from_slice(code);
+        f
+    }
+
+    #[test]
+    fn direct_arena_falls_back_when_et_dyn_or_interp_exceeds_arena() {
+        use crate::direct_arena::{ET_DYN_BASE_DIRECT, STACK_TOP_DIRECT};
+
+        let code = 0xd503201fu32.to_le_bytes();
+        let args = Args {
+            argv: &[b"prog".to_vec()],
+            envp: &[],
+            execfn: b"/bin/prog",
+            ids: [0; 4],
+            secure: false,
+            stack_limit: STACK_SIZE,
+            arg_limit: arg_limit(STACK_SIZE),
+        };
+
+        // 1. Small ET_DYN binary fits inside Direct Arena.
+        let small = exe(&tiny_elf(ET_DYN, &code));
+        let prep_small = prepare(&small, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(fits_direct_arena(&prep_small));
+        let mut mm = Mm::new();
+        let img = load_prepared(&mut mm, &prep_small, &args, true).unwrap();
+        assert!(!img.doomed);
+        if crate::direct_arena::host_page_eligible() {
+            assert_eq!(mm.stack_top(), STACK_TOP_DIRECT);
+            assert_eq!(img.main.0, ET_DYN_BASE_DIRECT);
+        }
+
+        // 2. ET_DYN with high base beyond STACK_TOP_DIRECT - STACK_SIZE falls back to 47-bit layout.
+        let mut high_base_bytes = tiny_elf(ET_DYN, &code);
+        high_base_bytes[24..32].copy_from_slice(&(STACK_TOP_DIRECT + 0x78).to_le_bytes());
+        high_base_bytes[64 + 16..64 + 24].copy_from_slice(&STACK_TOP_DIRECT.to_le_bytes());
+        let high_base = exe(&high_base_bytes);
+        let prep_high = prepare(&high_base, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(!fits_direct_arena(&prep_high));
+        let mut mm = Mm::new();
+        let img = load_prepared(&mut mm, &prep_high, &args, true).unwrap();
+        assert!(!img.doomed);
+        assert_eq!(mm.stack_top(), STACK_TOP);
+        assert_eq!(img.main.0, ET_DYN_BASE);
+        assert!(img.sp > STACK_TOP_DIRECT);
+
+        // 3. ET_DYN with low base (0x400000 <= ET_DYN_BASE_DIRECT) whose shifted end exceeds
+        //    STACK_TOP_DIRECT - STACK_SIZE (2 GiB + 31 GiB > 32 GiB - 8 MiB) falls back cleanly.
+        let huge_span = exe(&two_segment_elf(ET_DYN, &code, 31 << 30));
+        let prep_huge = prepare(&huge_span, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(!fits_direct_arena(&prep_huge));
+        let mut mm = Mm::new();
+        let img = load_prepared(&mut mm, &prep_huge, &args, true).unwrap();
+        assert!(!img.doomed);
+        assert_eq!(mm.stack_top(), STACK_TOP);
+        assert_eq!(img.main.0, ET_DYN_BASE);
+
+        // 4. Small ET_DYN with a fixed-address ET_EXEC interpreter above STACK_TOP_DIRECT - STACK_SIZE
+        //    falls back cleanly.
+        let with_ld = exe(&with_interp(tiny_elf(ET_DYN, &code), b"/lib/ld.so"));
+        let mut high_exec_ld = tiny_elf(ET_EXEC, &code);
+        high_exec_ld[24..32].copy_from_slice(&(STACK_TOP_DIRECT + 0x78).to_le_bytes());
+        high_exec_ld[64 + 16..64 + 24].copy_from_slice(&STACK_TOP_DIRECT.to_le_bytes());
+        let prep_exec_interp =
+            prepare(&with_ld, &mut |_, _| Ok(exe(&high_exec_ld)), &mut 0).unwrap();
+        assert!(!fits_direct_arena(&prep_exec_interp));
+        let mut mm = Mm::new();
+        let img = load_prepared(&mut mm, &prep_exec_interp, &args, true).unwrap();
+        assert!(!img.doomed);
+        assert_eq!(mm.stack_top(), STACK_TOP);
+
+        // 5. Small ET_DYN with an oversized ET_DYN interpreter (span > STACK_TOP_DIRECT - STACK_SIZE)
+        //    falls back cleanly.
+        let huge_dyn_ld = two_segment_elf(ET_DYN, &code, STACK_TOP_DIRECT);
+        let prep_dyn_interp = prepare(&with_ld, &mut |_, _| Ok(exe(&huge_dyn_ld)), &mut 0).unwrap();
+        assert!(!fits_direct_arena(&prep_dyn_interp));
+        let mut mm = Mm::new();
+        let img = load_prepared(&mut mm, &prep_dyn_interp, &args, true).unwrap();
+        assert!(!img.doomed);
+        assert_eq!(mm.stack_top(), STACK_TOP);
     }
 }

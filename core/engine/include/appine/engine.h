@@ -386,6 +386,18 @@ enum appine_dbt_regs {
     APPINE_DBT_REGS_GO,
 };
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs);
+/*
+ * Creates a Direct-Arena-enabled instance whose Tier 1 loads and stores lower directly against
+ * `[arena_base, arena_base + 32 GiB)` (passing `arena_base == 0` is identical to appine_dbt_new()).
+ *
+ * Safety contract: when `arena_base != 0`, the caller MUST reserve 64 KiB `PROT_NONE` guard bands
+ * at `[arena_base - 64 KiB, arena_base)` and `[arena_base + 32 GiB, arena_base + 32 GiB + 64 KiB)`
+ * and keep the entire `[arena_base - 64 KiB, arena_base + 32 GiB + 64 KiB)` virtual address span
+ * reserved for the lifetime of Tier 1 execution against the instance.
+ */
+struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
+                                        uint64_t arena_base);
+uint64_t appine_dbt_arena_base(const struct appine_dbt *dbt);
 void appine_dbt_free(struct appine_dbt *dbt, uint64_t key);
 /* Releases pooled instances, spare thread workspaces and resident translation-template pages */
 void appine_dbt_trim(void);

@@ -5,13 +5,13 @@
 >
 > Verified: 2026-12-17 (full refresh: 16 claims independently verified — 14 confirmed, 2 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-24 (targeted verification only since the full mapping; latest change: `AudioTest` also checks `pcmC0D0c`, `MicrophonePermission` open gating, and `arecord -l`)
+> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: added TierSettingsTest to the pure-JVM unit test list (12 classes))
 
 ## Responsibilities
 
 `android/tests` owns Android instrumentation tests under `android/app/src/androidTest/java/io/github/mthli/appine/` (17 classes, 159 `@Test` cases): kernel/JNI bridge, guest setup and mirrors, backups, GPU Vulkan/Venus, ALSA/AAudio, Wayland/Xwayland GUI display and input, terminal input/resizing/shell integration, `DocumentsProvider`, privacy, diagnostics, run policy, and offline license reader checks.
 
-Outside the module: runtime implementations belong to their `android/*` and `kernel/*` maps; Gradle test runner, debug variant (`test-hooks`), manifest, and debug network-security config belong to `android/build`; pure-JVM unit tests under `android/app/src/test/` (11 classes: `BackgroundImageTrimTest`, `BackupUnitTest`, `ClipboardReadsTest`, `DisplayInputUnitTest`, `GpuDmabufSettingsTest`, `PeriodicSaveGateTest`, `SearchExtraKeysTest`, `StartConfigTest`, `TerminalServiceLifecycleTest`, `TerminalThemeTest`, `VtRendererTest`) sit alongside their runtime modules.
+Outside the module: runtime implementations belong to their `android/*` and `kernel/*` maps; Gradle test runner, debug variant (`test-hooks`), manifest, and debug network-security config belong to `android/build`; pure-JVM unit tests under `android/app/src/test/` (12 classes: `BackgroundImageTrimTest`, `BackupUnitTest`, `ClipboardReadsTest`, `DisplayInputUnitTest`, `GpuDmabufSettingsTest`, `PeriodicSaveGateTest`, `SearchExtraKeysTest`, `StartConfigTest`, `TerminalServiceLifecycleTest`, `TerminalThemeTest`, `TierSettingsTest`, `VtRendererTest`) sit alongside their runtime modules.
 
 ## Key types
 

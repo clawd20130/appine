@@ -1886,6 +1886,8 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->shared = tb->shared;
     x->fp_entry = false;
     x->sp_aligned = false;
+    x->sp_arena_ok = false;
+    x->nfaults = 0;
     x->konst = 0;
     x->affine_valid = 0;
     x->active_groups = 0;
@@ -1897,7 +1899,12 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     dbt_tmp_reset(x);
     dbt_fwd_reset(x);
 
-    trace_plan_hoist(d, x, tb, &tb->hoist);
+    if (d->direct_arena_base) {
+        tb->hoist.ngroups = 0;
+        tb->hoist.slot_mask = 0;
+    } else {
+        trace_plan_hoist(d, x, tb, &tb->hoist);
+    }
     if (!worthwhile && tb->hoist.ngroups == 0) {
         x->trace = NULL;
         return false;
@@ -1953,7 +1960,8 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
             x->n + (size_t)(x->nstubs + INSN_MAX_STUBS) * TRACE_MAX_STUB_WORDS + INSN_MAX_WORDS > MAX_BLOCK_WORDS ||
             x->nstubs + INSN_MAX_STUBS > MAX_STUBS ||
             x->nfixups + INSN_MAX_FIXUPS > MAX_FIXUPS ||
-            x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS;
+            x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
+            (d->direct_arena_base && x->nfaults + INSN_MAX_FAULTS > MAX_BLOCK_FAULTS);
         if (budget_full) {
             x->trace = NULL;
             x->hoist = NULL;
@@ -2049,6 +2057,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     p->nrelocs = x->nrelocs;
     memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));
     p->nlinks = x->nlinks;
+    dbt_prep_copy_faults(p, x);
     *loop_off_out = loop_off;
     return true;
 }
@@ -2104,8 +2113,12 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
                  atomic_load_explicit(&d->trace_live, memory_order_relaxed) < TRACE_MAX &&
                  segs_match_mmu(mmu, tb->segs, tb->nsegs, tb->words);
     size_t trace_cold = (size_t)p->nlinks * COLD_STUB_WORDS;
+    size_t nf_now = d->direct_arena_base
+                        ? atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed)
+                        : 0;
     if (!valid || !dbt_cache_fits_need(d, d->used_words, p->nhost + 16, trace_cold) ||
-        !dbt_make_table_room(d, tb->total_words)) {
+        !dbt_make_table_room(d, tb->total_words) ||
+        (d->direct_arena_base && nf_now + p->nfaults > ARENA_FAULT_MAX)) {
         existing = find_live_block(d, tb->head_pc, tb->tag);
         return existing ? existing->code : orig_target;
     }
@@ -2150,6 +2163,7 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
         uint32_t *site = code + (p->relocs[i] >> 4);
         *rw(d, site) = enc_b((intptr_t)routine(d, p->relocs[i] & 15) - (intptr_t)site);
     }
+    dbt_append_arena_faults_locked(d, code, p);
     d->cold_reserve = trace_cold;
     dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, NULL, 0, NULL, false, true, NULL);
     d->cold_reserve = 0;

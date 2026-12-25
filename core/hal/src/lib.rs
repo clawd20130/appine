@@ -844,6 +844,136 @@ pub fn memfd(name: &std::ffi::CStr) -> Result<std::fs::File, i32> {
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+/// Resizes `fd` to `len` bytes and maps it `PROT_READ | PROT_WRITE`, `MAP_SHARED` for Direct Arena
+/// dual-view backing (shared physical pages between `HostRegion::base` and `[H_BASE + gva, ...)`).
+pub fn map_memfd(fd: i32, len: usize) -> Result<NonNull<u8>, i32> {
+    let off = libc::off_t::try_from(len).map_err(|_| libc::ENOMEM)?;
+    if unsafe { libc::ftruncate(fd, off) } != 0 {
+        return Err(last_errno());
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(last_errno());
+    }
+    Ok(NonNull::new(ptr.cast()).expect("mmap returned NULL"))
+}
+
+/// Punches a zeroed hole in `fd` at `[offset, offset + len)` without changing its size.
+/// Retries automatically on `EINTR`.
+pub fn punch_hole(fd: i32, offset: u64, len: u64) -> Result<(), i32> {
+    libc::off_t::try_from(offset).map_err(|_| libc::EINVAL)?;
+    libc::off_t::try_from(len).map_err(|_| libc::EINVAL)?;
+    fallocate(
+        fd,
+        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+        offset,
+        len,
+    )
+}
+
+fn lseek_raw(fd: std::os::fd::RawFd, offset: libc::off_t, whence: libc::c_int) -> Result<u64, i32> {
+    loop {
+        let rc = unsafe { libc::lseek(fd, offset, whence) };
+        if rc >= 0 {
+            return Ok(rc as u64);
+        }
+        let errno = last_errno();
+        if errno != libc::EINTR {
+            return Err(errno);
+        }
+    }
+}
+
+/// Returns per-4 KiB-page touched status in `[offset, offset + len)` of a `memfd` via
+/// `lseek(2)` `SEEK_DATA` / `SEEK_HOLE`.
+///
+/// Unlike `mincore(2)` (which reports zRAM-swapped shmem pages as absent, violating `kernel/mm`
+/// D6), Linux shmem's `SEEK_DATA` treats both resident pages and swap entries as data. Note that
+/// `lseek` mutates `fd`'s file offset; Direct Arena `memfd`s are only accessed via `mmap`,
+/// `ftruncate`, and `fallocate` with explicit offsets, never sequential `read`/`write`. Returns
+/// `None` on unexpected errors so callers fall back safely to treating the whole window as
+/// touched.
+pub fn memfd_touched_pages(fd: std::os::fd::RawFd, offset: u64, len: usize) -> Option<Vec<bool>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let end = offset.checked_add(len as u64)?;
+    let _ = libc::off_t::try_from(end).ok()?;
+    let pages = len.div_ceil(4096);
+    let mut out = vec![false; pages];
+    let mut pos = offset;
+    while pos < end {
+        let data_start = match lseek_raw(fd, pos as libc::off_t, libc::SEEK_DATA) {
+            Ok(off) => off,
+            Err(libc::ENXIO) => break,
+            Err(_) => return None,
+        };
+        if data_start >= end {
+            break;
+        }
+        if data_start < pos {
+            return None;
+        }
+        let hole_start = match lseek_raw(fd, data_start as libc::off_t, libc::SEEK_HOLE) {
+            Ok(off) => off.min(end),
+            Err(_) => return None,
+        };
+        if hole_start <= data_start {
+            return None;
+        }
+        let first = ((data_start - offset) / 4096) as usize;
+        let last_excl = (hole_start - offset).div_ceil(4096) as usize;
+        out[first..last_excl.min(pages)].fill(true);
+        pos = hole_start;
+    }
+    Some(out)
+}
+
+/// Returns per-4 KiB-page residency in the underlying shmem page cache for a `MAP_SHARED` `memfd`
+/// mapping via `mincore(2)` (sees pages dirtied through either `HostRegion::base` or a Direct
+/// Arena mirror). Intended for RSS/OOM accounting; use [`memfd_touched_pages`] for CoW/fork
+/// correctness so zRAM-swapped pages are not missed.
+pub fn memfd_resident_pages(ptr: *const u8, len: usize) -> Option<Vec<bool>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let page = page_size();
+    let start = (ptr as usize) & !(page - 1);
+    let end = (ptr as usize)
+        .checked_add(len)?
+        .checked_next_multiple_of(page)?;
+    let host_pages = (end - start) / page;
+    let mut vec = vec![0u8; host_pages];
+    let rc = unsafe {
+        libc::mincore(
+            start as *mut libc::c_void,
+            end - start,
+            vec.as_mut_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len.div_ceil(4096));
+    let mut at = ptr as usize;
+    let stop = at + len;
+    while at < stop {
+        let idx = (at - start) / page;
+        out.push((vec[idx] & 1) != 0);
+        at += 4096;
+    }
+    Some(out)
+}
+
 /// The capacity of a host filesystem (statvfs).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsStats {
@@ -2512,6 +2642,54 @@ mod tests {
         long_name.push(0);
         let long_name = std::ffi::CStr::from_bytes_with_nul(&long_name).unwrap();
         assert_eq!(memfd(long_name).unwrap_err(), libc::EINVAL);
+    }
+
+    #[test]
+    fn memfd_touched_pages_tracks_data_and_punched_holes() {
+        let f = memfd(c"appine-hal-touched").unwrap();
+        let raw = f.as_raw_fd();
+        let host_page = page_size();
+        let total = 4 * host_page;
+        let ptr = map_memfd(raw, total).unwrap();
+        let pages_per_host = host_page / 4096;
+
+        // Freshly truncated memfd has no data pages yet.
+        assert_eq!(
+            memfd_touched_pages(raw, 0, total),
+            Some(vec![false; 4 * pages_per_host])
+        );
+        assert_eq!(memfd_touched_pages(raw, 0, 0), Some(Vec::new()));
+
+        // Dirty host pages 0 and 2, leaving host pages 1 and 3 as holes.
+        unsafe {
+            ptr.as_ptr().write_volatile(0x11);
+            ptr.as_ptr().add(2 * host_page).write_volatile(0x22);
+        }
+        let mut expected = vec![false; 4 * pages_per_host];
+        expected[0..pages_per_host].fill(true);
+        expected[2 * pages_per_host..3 * pages_per_host].fill(true);
+        assert_eq!(memfd_touched_pages(raw, 0, total), Some(expected));
+
+        // Sub-window starting at host page 1 covers [hole, data, hole].
+        let mut sub_expected = vec![false; 3 * pages_per_host];
+        sub_expected[pages_per_host..2 * pages_per_host].fill(true);
+        assert_eq!(
+            memfd_touched_pages(raw, host_page as u64, 3 * host_page),
+            Some(sub_expected)
+        );
+
+        // Punching a hole in host page 0 clears its touched status.
+        punch_hole(raw, 0, host_page as u64).unwrap();
+        let mut after_punch = vec![false; 4 * pages_per_host];
+        after_punch[2 * pages_per_host..3 * pages_per_host].fill(true);
+        assert_eq!(memfd_touched_pages(raw, 0, total), Some(after_punch));
+
+        // Invalid fd returns None so callers fall back safely.
+        assert_eq!(memfd_touched_pages(-1, 0, total), None);
+        // Overflowing address in memfd_resident_pages returns None rather than panicking.
+        assert_eq!(memfd_resident_pages(usize::MAX as *const u8, 4096), None);
+
+        unsafe { unmap(ptr, total) };
     }
 
     #[test]

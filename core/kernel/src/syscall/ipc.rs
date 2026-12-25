@@ -548,6 +548,7 @@ pub(super) fn shmget(cx: &mut Cx<'_>, key: i32, size: u64, flags: i32) -> SysRes
         .iter()
         .map(|(_, _, s)| s.size.div_ceil(PAGE_SIZE))
         .sum();
+    let direct_arena = cx.kr().tier.uses_direct_arena();
     cx.ipc_mut()
         .shm
         .get_or_create(
@@ -580,7 +581,7 @@ pub(super) fn shmget(cx: &mut Cx<'_>, key: i32, size: u64, flags: i32) -> SysRes
                     return Err(Errno::ENOSPC);
                 }
                 Ok(ShmSeg {
-                    mem: SharedMemory::new(size)?,
+                    mem: SharedMemory::new_with_arena(size, direct_arena)?,
                     size,
                     atime: 0,
                     dtime: 0,

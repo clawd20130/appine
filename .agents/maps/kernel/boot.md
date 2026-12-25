@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/boot.md` for the paired decision history.
 >
 > Verified: 2026-12-17 (full refresh: 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2026-12-25 (targeted verification only since the full refresh; latest change: `Tier::DirectArena` checks `direct_arena::is_supported()`, shares `dbt_cache` when `uses_dbt()`, and spawns via `loader::load_with_arena`)
 
 ## Responsibilities
 
@@ -57,12 +59,13 @@ terminal bridge behaviour (`kernel/tty`).
 - `Machine::start_with_devices` forwards optional GPU renderer, `AudioBackend`, and
   `DisplayBackend`; `start_with_renderer` passes GPU only and `start` passes none.
 - `start_kernel` runs under `bug::host_call`: installs the panic hook (`bug::install_panic_hook`),
-  rejects `Tier::Dbt` with `RunError::TierUnavailable` when `!Dbt::is_supported()` before opening
-  the store, opens `Vfs::open_with_devices(dir, gpu, audio, display)`, raises the host fd limit,
-  and installs the engine fault guard when `bug::contain()` is enabled.
+  rejects `Tier::Dbt` / `Tier::DirectArena` with `RunError::TierUnavailable` when
+  `!Dbt::is_supported()` (or `!direct_arena::is_supported()` for `Tier::DirectArena`) before
+  opening the store, opens `Vfs::open_with_devices(dir, gpu, audio, display)`, raises the host fd
+  limit, and installs the engine fault guard when `bug::contain()` is enabled.
 - Under the BKL, startup installs the store's deferred-commit waker (`shared.timers.signal()`),
   `guard_with_bkl(shared.id())`, `Kernel::dbt_cache` (`DbtDiskCache::new(dbt_cache_dir)` when
-  `Tier::Dbt` and `vfs` is present), `AudioCard::new`, `oom.limit`, `portmap` options,
+  `options.tier.uses_dbt()` and `vfs` is present), `AudioCard::new`, `oom.limit`, `portmap` options,
   `debug.exception-trace = 1` if `options.exception_trace` (Android sets it on; CLI `run` leaves it
   off), and the `INIT` group (`tgid = 1, ppid = 0`).
 - When a `DisplayBackend` is attached with a store having `display_socket_ino()`, startup registers
@@ -71,7 +74,8 @@ terminal bridge behaviour (`kernel/tty`).
 - When `rootfs` is set, startup registers `(canonical_dir, Weak<Shared>)` in `RUNNING` (pruning
   dead entries), then spawns the `"timers"` thread and starts `Watchdog::start(&shared)`.
 - `Machine::spawn` (`spawn_process`) reads the executable via `Offline::Boot` (`Cred::root()`) from
-  VFS or host FS, loads it (`loader::load`), rejects `image.doomed`, labels VMAs and `mm.exe`,
+  VFS or host FS, loads it (`loader::load_with_arena` with `k.tier.uses_direct_arena()`), rejects
+  `image.doomed`, labels VMAs and `mm.exe`,
   creates the `ThreadGroup` in `k.pid_ns_of(INIT)` with `ExeFile`, attaches `Stdio::Host` or
   `Stdio::Console(id)` (installing slave fds `0..3` under `group.nofile()`), creates `Cpu` and
   `TaskState`, and calls `task::start`. On `Task::new` or `task::start` failure, it detaches any

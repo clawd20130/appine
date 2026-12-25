@@ -3,6 +3,8 @@ package io.github.mthli.appine
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.res.Configuration
+import android.system.Os
+import android.system.OsConstants
 import androidx.core.content.edit
 
 /** Persisted screen-off policy; the notification remembers the last non-ALWAYS choice. */
@@ -51,13 +53,33 @@ internal object Settings {
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /**
-     * The execution tier (see the engine map): 1 is Tier 1 (the default), 0 is the interpreter.
-     * Both debug and release builds use the saved choice, effective at the next kernel start.
-     */
-    fun tier(context: Context): Int = prefs(context).getInt(KEY_TIER, 1)
+    /** Whether this host page size supports Tier 2 (Direct Arena requires 4 KiB host pages). */
+    internal fun tier2SupportedForPageSize(pageSize: Long): Boolean = pageSize == 4096L
 
-    fun setTier(context: Context, value: Int) = prefs(context).edit { putInt(KEY_TIER, value) }
+    /** Whether the current Android device supports Tier 2. */
+    fun isTier2Supported(): Boolean = tier2SupportedForPageSize(Os.sysconf(OsConstants._SC_PAGESIZE))
+
+    internal fun normalizeTier(value: Int, tier2Supported: Boolean): Int = when (value) {
+        0 -> 0
+        2 -> if (tier2Supported) 2 else 1
+        else -> 1
+    }
+
+    /**
+     * The execution tier (see the engine map): 1 is Tier 1 (the default), 2 is experimental
+     * Tier 2 (Direct Arena on 4 KiB-page hosts, normalizing to 1 on other page sizes), and 0 is
+     * the interpreter. Both debug and release builds use the saved choice, effective at the next
+     * kernel start.
+     */
+    fun tier(context: Context): Int = tier(prefs(context), isTier2Supported())
+
+    internal fun tier(prefs: SharedPreferences, tier2Supported: Boolean = true): Int =
+        normalizeTier(prefs.getInt(KEY_TIER, 1), tier2Supported)
+
+    fun setTier(context: Context, value: Int) = setTier(prefs(context), value, isTier2Supported())
+
+    internal fun setTier(prefs: SharedPreferences, value: Int, tier2Supported: Boolean = true) =
+        prefs.edit { putInt(KEY_TIER, normalizeTier(value, tier2Supported)) }
 
     /**
      * Whether to probe and expose the experimental Vulkan GPU renderer (off by default, effective

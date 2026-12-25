@@ -263,11 +263,14 @@
 
     <string name="settings_tier">実行モード</string>
     <string name="tier_1">Tier 1：変換実行（既定）</string>
+    <string name="tier_2">Tier 2：ダイレクトアリーナ（実験的、高速）</string>
     <string name="tier_0">Tier 0：インタープリター実行（低速、問題の調査用）</string>
     <string name="tier_1_summary">変換実行 · Tier 1</string>
+    <string name="tier_2_summary">ダイレクトアリーナ · Tier 2（実験的）</string>
     <string name="tier_0_summary">インタープリター実行 · Tier 0（低速）</string>
     <string name="restart_title">再起動しますか？</string>
     <string name="restart_message">すべてのセッションが終了し、新しい実行モードでシステムが再起動します。</string>
+    <string name="tier_2_enable_message">すべてのセッションが終了し、実験的な Tier 2 を有効にしてシステムが再起動します。対応状況は端末によって異なり、エラーが発生する場合があります。</string>
     <string name="restart">再起動</string>
 
     <string name="gpu_summary">実験的機能です。対応状況は端末によって異なります</string>
