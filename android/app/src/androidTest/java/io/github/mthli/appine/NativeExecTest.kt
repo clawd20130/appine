@@ -11,6 +11,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Locale
 
 /**
  * Verifies the ARM64 Native Execution Backend on a real Android device with
@@ -34,16 +35,21 @@ class NativeExecTest {
 
     private fun checkedShell(machine: Long, script: String): String {
         val console = Native.openConsole(machine, 24, 120)
-        val pid = Native.spawn(
-            machine,
-            console,
-            "/bin/sh",
-            arrayOf("sh", "-c", script),
-            ConsolePty.ENVIRONMENT,
-        )
-        val output = readAll(machine, console)
-        val status = Native.waitFor(machine, pid)
-        Native.closeConsole(machine, console)
+        val output: String
+        val status: Int
+        try {
+            val pid = Native.spawn(
+                machine,
+                console,
+                "/bin/sh",
+                arrayOf("sh", "-c", script),
+                ConsolePty.ENVIRONMENT,
+            )
+            output = readAll(machine, console)
+            status = Native.waitFor(machine, pid)
+        } finally {
+            Native.closeConsole(machine, console)
+        }
         assertEquals("$script\n$output", 0, status)
         return output
     }
@@ -67,16 +73,21 @@ class NativeExecTest {
             try {
                 // 0. Direct Machine::spawn (no execve wrapper) enters native mode on Tier 3
                 val directConsole = Native.openConsole(machine, 24, 120)
-                val directPid = Native.spawn(
-                    machine,
-                    directConsole,
-                    "/bin/busybox",
-                    arrayOf("busybox", "cat", "/proc/self/maps"),
-                    ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1",
-                )
-                val directMaps = readAll(machine, directConsole)
-                val directStatus = Native.waitFor(machine, directPid)
-                Native.closeConsole(machine, directConsole)
+                val directMaps: String
+                val directStatus: Int
+                try {
+                    val directPid = Native.spawn(
+                        machine,
+                        directConsole,
+                        "/bin/busybox",
+                        arrayOf("busybox", "cat", "/proc/self/maps"),
+                        ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1",
+                    )
+                    directMaps = readAll(machine, directConsole)
+                    directStatus = Native.waitFor(machine, directPid)
+                } finally {
+                    Native.closeConsole(machine, directConsole)
+                }
                 assertEquals("direct Machine::spawn failed:\n$directMaps", 0, directStatus)
                 assertTrue("expected native 16 GiB ET_DYN base from Machine::spawn:\n$directMaps", directMaps.contains("400000000-"))
 
@@ -121,16 +132,28 @@ class NativeExecTest {
 
                 val forkOut = checkedShell(
                     machine,
-                    "APPINE_NATIVE_EXEC=1 /bin/busybox sh -c 'pid=\$\$; sub=\$(/bin/busybox sh -c \"echo \\\$PPID:\$(/bin/busybox head -n 1 /proc/self/maps)\"); echo FORK_OK:\$pid:\$sub'",
+                    "APPINE_NATIVE_EXEC=1 /bin/busybox sh -c 'pid=\$\$; sub=\$(/bin/busybox sh -c \"echo \\\$\\\$:\\\$PPID:\\\$(/bin/busybox head -n 1 /proc/self/maps)\"); echo FORK_OK:\$pid:\$sub'",
                 )
-                assertTrue("expected native fork+wait+ppid output:\n$forkOut", forkOut.contains("FORK_OK:"))
-                assertTrue("expected forked child native 16 GiB base:\n$forkOut", forkOut.contains("400000000-"))
+                val forkLine = forkOut.lines().firstOrNull { it.startsWith("FORK_OK:") }
+                assertTrue("expected native fork+wait+ppid output:\n$forkOut", forkLine != null)
+                val forkParts = forkLine!!.split(':', limit = 5)
+                assertEquals("expected FORK_OK:<pid>:<childPid>:<ppid>:<maps>:\n$forkOut", 5, forkParts.size)
+                val parentPid = forkParts[1].toIntOrNull()
+                val childPid = forkParts[2].toIntOrNull()
+                val childPpid = forkParts[3].toIntOrNull()
+                val childMap = forkParts[4]
+                assertTrue("expected positive parent pid in $forkLine", parentPid != null && parentPid > 0)
+                assertTrue("expected positive child pid in $forkLine", childPid != null && childPid > 0)
+                assertTrue("expected positive child PPID in $forkLine", childPpid != null && childPpid > 0)
+                assertEquals("expected child PPID to match parent pid in $forkLine", parentPid, childPpid)
+                assertTrue("expected distinct child pid in $forkLine", childPid != parentPid)
+                assertTrue("expected forked child native 16 GiB base in $forkLine", childMap.contains("400000000-"))
 
                 // 5. Verify AT_PAGESZ exposed to native guest matches the host kernel page size
                 //    (4 KiB on 4K devices, 16 KiB on 16K devices) while DBT keeps 4 KiB, and
                 //    exercise heap/mmap-heavy CLI commands natively (awk/sort/sha256sum).
                 val hostPageSize = Os.sysconf(OsConstants._SC_PAGESIZE)
-                val expectedAuxvHex = String.format("%016x %016x", 6L, hostPageSize)
+                val expectedAuxvHex = String.format(Locale.ROOT, "%016x %016x", 6L, hostPageSize)
                 val nativeAuxv = checkedShell(
                     machine,
                     "APPINE_NATIVE_EXEC=1 /bin/busybox od -tx8 -An -w16 /proc/self/auxv",

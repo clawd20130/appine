@@ -1953,13 +1953,26 @@ impl Mm {
         }
     }
 
-    /// Looks up the guest label entry overlapping `[start, end)` for `/proc/<pid>/maps`.
+    /// Looks up the guest label entry covering `start` within `[start, end)` for
+    /// `/proc/<pid>/maps`. Only returns an entry whose start is `<= start` so merged host VMAs
+    /// starting before a labeled mapping are never mislabeled.
     pub(crate) fn native_label_for(&self, start: u64, end: u64) -> Option<(u64, &NativeMapEntry)> {
+        if start >= end {
+            return None;
+        }
         self.native_maps
-            .range(..end)
+            .range(..=start)
             .next_back()
             .filter(|(_, e)| e.end > start)
             .map(|(&s, e)| (s, e))
+    }
+
+    /// Returns the start address of the first native label entry strictly after `addr`.
+    pub(crate) fn native_next_map_after(&self, addr: u64) -> Option<u64> {
+        self.native_maps
+            .range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded))
+            .next()
+            .map(|(&s, _)| s)
     }
 
     /// Copies native VMA metadata and pinned mapping references into a forked child `Mm`.
@@ -5050,6 +5063,9 @@ impl Mm {
     /// memory is found by VMA: `PROT_NONE` pages are not in the page table. The part of a file
     /// mapping past the end of the file cannot be written.
     pub(crate) fn write_kernel(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_write(pid, addr, data);
+        }
         // Write the VMA's own host memory directly: copy-on-write pages are first replaced by our
         // own, and file mappings sharing host memory with other address spaces first copy their
         // own
@@ -5197,6 +5213,9 @@ impl Mm {
         data: &[u8],
         current: &Arc<TaskSync>,
     ) -> Result<(), Errno> {
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_write(pid, addr, data);
+        }
         let end = addr.checked_add(data.len() as u64).ok_or(Errno::EFAULT)?;
         let mut cur = addr;
         while cur < end {
@@ -7785,6 +7804,7 @@ impl Mm {
     /// mappings are left alone: the former's translations would have to be invalidated (the vDSO
     /// among them), the latter hold nothing.
     pub fn release(&mut self) {
+        self.native_maps.clear();
         let kept = |v: &Vma| v.prot & prot::EXEC != 0 || v.reserved();
         let mut retained = self.cow.borrow().lent.clone();
         let mut remapped = Vec::new();
@@ -19367,8 +19387,7 @@ pub(crate) mod tests {
             in_guest: std::sync::atomic::AtomicBool::new(false),
             kicker: cpu.kicker(),
             entry: crate::task::KernelEntry::default(),
-            native_host_pid: std::sync::atomic::AtomicI32::new(0),
-            native_host_tid: std::sync::atomic::AtomicI32::new(0),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         // Removing EXEC on page 0 prunes pc0.
         mm.mprotect(base, PAGE_SIZE, prot::READ).unwrap();
@@ -21526,8 +21545,7 @@ pub(crate) mod tests {
                 in_guest: std::sync::atomic::AtomicBool::new(in_guest),
                 kicker: cpu.kicker(),
                 entry: crate::task::KernelEntry::default(),
-                native_host_pid: std::sync::atomic::AtomicI32::new(0),
-                native_host_tid: std::sync::atomic::AtomicI32::new(0),
+                native_host_ids: std::sync::atomic::AtomicU64::new(0),
             })
         };
         let current = make_sync(&current_cpu, false);
@@ -21608,15 +21626,13 @@ pub(crate) mod tests {
             in_guest: std::sync::atomic::AtomicBool::new(false),
             kicker: current_cpu.kicker(),
             entry: crate::task::KernelEntry::default(),
-            native_host_pid: std::sync::atomic::AtomicI32::new(0),
-            native_host_tid: std::sync::atomic::AtomicI32::new(0),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         let active = Arc::new(TaskSync {
             in_guest: std::sync::atomic::AtomicBool::new(true),
             kicker: active_cpu.kicker(),
             entry: crate::task::KernelEntry::default(),
-            native_host_pid: std::sync::atomic::AtomicI32::new(0),
-            native_host_tid: std::sync::atomic::AtomicI32::new(0),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         mm.add_user(current.clone());
         mm.add_user(active.clone());
@@ -22267,8 +22283,7 @@ pub(crate) mod tests {
             in_guest: std::sync::atomic::AtomicBool::new(false),
             kicker: cpu4.kicker(),
             entry: crate::task::KernelEntry::default(),
-            native_host_pid: std::sync::atomic::AtomicI32::new(0),
-            native_host_tid: std::sync::atomic::AtomicI32::new(0),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         mm4.write_force(RELRO_VA, &0x9999_aaaa_bbbb_cccc_u64.to_le_bytes(), &sync4)
             .unwrap();

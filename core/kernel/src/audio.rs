@@ -506,10 +506,68 @@ unsafe impl crate::gpu::Mapping for SharedRing {
         self.mapped_len
     }
 
-    fn backing_fd(&self) -> Option<(std::os::fd::RawFd, u64)> {
-        use std::os::fd::AsRawFd;
+    fn backing_fd(&self) -> Option<(RawFd, u64)> {
         self.fd.as_ref().map(|f| (f.as_raw_fd(), 0))
     }
+}
+
+/// Linux 6.3 `MFD_NOEXEC_SEAL` (`include/uapi/linux/memfd.h`); kept local so bionic API 30 builds
+/// without depending on libc header versions.
+const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
+
+/// Creates a host-page-aligned `memfd` sealed against size and seal changes and maps it
+/// `MAP_SHARED`, so native helper processes can map the ring zero-copy without being able to
+/// truncate it and fault the host audio callback.
+fn create_sealed_ring_memfd(mapped_len: usize) -> Option<(NonNull<u8>, OwnedFd)> {
+    let len_off = libc::off_t::try_from(mapped_len).ok()?;
+    let mut raw_fd = unsafe {
+        libc::memfd_create(
+            c"appine-alsa-ring".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL,
+        )
+    };
+    if raw_fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        raw_fd = unsafe {
+            libc::memfd_create(
+                c"appine-alsa-ring".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+    }
+    if raw_fd < 0 {
+        return None;
+    }
+    // SAFETY: `raw_fd` was just created by `memfd_create` and has no other owner.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    loop {
+        if unsafe { libc::ftruncate(owned.as_raw_fd(), len_off) } == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return None;
+        }
+    }
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    let _ = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_ADD_SEALS, seals) };
+    let current = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GET_SEALS) };
+    if current < 0 || (current & seals) != seals {
+        return None;
+    }
+    let raw = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            mapped_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            owned.as_raw_fd(),
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return None;
+    }
+    let nn = NonNull::new(raw.cast::<u8>())?;
+    Some((nn, owned))
 }
 
 impl Drop for SharedRing {
@@ -524,7 +582,6 @@ impl Drop for SharedRing {
 impl SharedRing {
     /// Allocates a page-aligned shared ring buffer for `params`.
     pub fn new(params: StreamParams, master_gain: Arc<AtomicU32>) -> Result<Arc<Self>, Errno> {
-        use std::os::fd::{AsRawFd, OwnedFd};
         let buffer_bytes = params.buffer_bytes().ok_or(Errno::ENOMEM)?;
         if buffer_bytes == 0 {
             return Err(Errno::EINVAL);
@@ -533,40 +590,11 @@ impl SharedRing {
         let mapped_len = buffer_bytes
             .checked_next_multiple_of(page)
             .ok_or(Errno::ENOMEM)?;
-        // Prefer a memfd MAP_SHARED backing so native helper processes can map the exact same
-        // audio ring buffer zero-copy; fall back to anonymous mapping if memfd is unavailable.
-        let (base, fd) = match appine_hal::memfd(c"appine-alsa-ring") {
-            Ok(raw_fd) => {
-                let owned: OwnedFd = raw_fd.into();
-                if unsafe { libc::ftruncate(owned.as_raw_fd(), mapped_len as libc::off_t) } == 0 {
-                    let raw = unsafe {
-                        libc::mmap(
-                            std::ptr::null_mut(),
-                            mapped_len,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                            libc::MAP_SHARED,
-                            owned.as_raw_fd(),
-                            0,
-                        )
-                    };
-                    if raw != libc::MAP_FAILED
-                        && let Some(nn) = NonNull::new(raw.cast::<u8>())
-                    {
-                        (nn, Some(owned))
-                    } else {
-                        (
-                            appine_hal::map_anonymous(mapped_len, true).map_err(Errno)?,
-                            None,
-                        )
-                    }
-                } else {
-                    (
-                        appine_hal::map_anonymous(mapped_len, true).map_err(Errno)?,
-                        None,
-                    )
-                }
-            }
-            Err(_) => (
+        // Prefer a sealed memfd MAP_SHARED backing so native helper processes can map the exact
+        // same audio ring buffer zero-copy; fall back to anonymous mapping if memfd is unavailable.
+        let (base, fd) = match create_sealed_ring_memfd(mapped_len) {
+            Some((nn, owned)) => (nn, Some(owned)),
+            None => (
                 appine_hal::map_anonymous(mapped_len, true).map_err(Errno)?,
                 None,
             ),
@@ -1474,5 +1502,51 @@ impl AudioCard {
 
     pub(crate) fn shutdown(&self) {
         self.backend.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::Mapping;
+
+    #[test]
+    fn shared_ring_memfd_is_host_page_aligned_and_sealed() {
+        let params = StreamParams {
+            direction: Direction::Playback,
+            format: SampleFormat::S16Le,
+            channels: 2,
+            rate: 48_000,
+            period_frames: 256,
+            buffer_frames: 512, // 2048 bytes -> rounded up to host page size
+            latency: LatencyHint::Default,
+        };
+        let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let ring = SharedRing::new(params, gain).expect("SharedRing::new");
+
+        let host_page = appine_hal::page_size().max(4096);
+        assert!(ring.mapped_len() >= host_page);
+        assert_eq!(ring.mapped_len() % host_page, 0);
+        assert_eq!(ring.size(), ring.mapped_len());
+
+        let (fd, off) = ring.backing_fd().expect("sealed memfd backing");
+        assert_eq!(off, 0);
+        assert!(crate::gpu::valid_backing_fd(fd, off, ring.size()));
+
+        let st = appine_hal::fstat(fd).expect("fstat ring memfd");
+        assert_eq!(st.st_size as usize, ring.mapped_len());
+
+        let expected = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+        assert!(seals >= 0, "F_GET_SEALS failed");
+        assert_eq!(seals & expected, expected);
+
+        // Shrinking or growing the sealed ring memfd must fail with EPERM.
+        let rc = unsafe { libc::ftruncate(fd, 0) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
     }
 }

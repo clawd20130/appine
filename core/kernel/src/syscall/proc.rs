@@ -327,8 +327,15 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     let cred = cx.cred();
     let tid = cx.k().choose_pid(&pid_ns, &cred, &args.set_tid)?;
 
+    struct NativeChild {
+        thread: crate::native::NativeThread,
+        clone_slot: Option<(std::sync::Arc<crate::native::NativeProc>, usize)>,
+        host_pid: i32,
+        proc: std::sync::Arc<crate::native::NativeProc>,
+    }
+
     let parent_native = cx.task.native_exec.get();
-    let mut native_child: Option<(crate::native::NativeThread, Option<usize>, i32)> = None;
+    let mut native_child: Option<NativeChild> = None;
     let mm = if flags & CLONE_VM != 0 {
         if parent_native {
             let (p_proc, child_slot) = {
@@ -339,11 +346,16 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             };
             let hpid = p_proc.host_pid();
             let nt = crate::native::NativeThread::new_clone_child(
-                p_proc,
+                p_proc.clone(),
                 child_slot,
-                flags & CLONE_VFORK != 0,
+                !thread,
             );
-            native_child = Some((nt, Some(child_slot), hpid));
+            native_child = Some(NativeChild {
+                thread: nt,
+                clone_slot: Some((p_proc.clone(), child_slot)),
+                host_pid: hpid,
+                proc: p_proc,
+            });
         }
         cx.t.mm.clone()
     } else if parent_native {
@@ -354,6 +366,10 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         };
         let (child_proc, child_host_pid) =
             cx.unlocked(move || crate::native::execute_fork(&p_proc, p_slot))?;
+        if cx.task.killed.get() {
+            cx.unlocked(move || drop(child_proc));
+            return Err(Errno::EINTR);
+        }
         let mut child_mm = Mm::new();
         {
             let pmm = cx.mm();
@@ -367,11 +383,12 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             child_mm.exe = pmm.exe;
             child_mm.exe_open = pmm.exe_open.clone();
         }
-        native_child = Some((
-            crate::native::NativeThread::new_fork_child(child_proc),
-            None,
-            child_host_pid,
-        ));
+        native_child = Some(NativeChild {
+            thread: crate::native::NativeThread::new_fork_child(child_proc.clone()),
+            clone_slot: None,
+            host_pid: child_host_pid,
+            proc: child_proc,
+        });
         child_mm.into_shared()
     } else {
         // First stop the other threads in the same address space, so the copy is a snapshot of
@@ -453,6 +470,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         g.pid_ns = pid_ns.clone();
         g.cgroup = dst;
         g.frozen = frozen;
+        g.native_proc = native_child.as_ref().map(|nc| nc.proc.clone());
         Rc::new(RefCell::new(g))
     };
 
@@ -555,12 +573,13 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         cx.task.comm.get(),
     )?;
     let mut native_clone_slot = None;
-    if let Some((child_nt, child_slot, child_hpid)) = native_child {
+    if let Some(nc) = native_child {
         task.native_exec.set(true);
-        *task.native.borrow_mut() = Some(child_nt);
-        task.sync.set_native_ids(child_hpid, 0);
-        native_clone_slot = child_slot;
+        *task.native.borrow_mut() = Some(nc.thread);
+        task.sync.set_native_ids(nc.host_pid, 0);
+        native_clone_slot = nc.clone_slot;
     }
+    let child_sync = task.sync.clone();
     // A new thread starts with its creator's credentials, which may differ from the process's
     *task.cred.borrow_mut() = child_cred;
     task.affinity.set(cx.task.affinity.get());
@@ -647,13 +666,32 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     if let Some(e) = traced
         && !crate::ptrace::event(cx, cpu, e, crate::ptrace::tracer_pid_of(cx, tid) as u64)
     {
+        if let Some((p_proc, child_slot)) = native_clone_slot {
+            crate::native::abort_unstarted_clone_child(
+                cx.k(),
+                &p_proc,
+                child_slot,
+                tid,
+                vfork_done,
+            );
+        }
         return Ok(vtid as u64);
     }
     // For native CLONE_VM (pthread_create or CLONE_VFORK), stage ACT_CLONE_THREAD so
     // `native::run_loop` spawns the child host thread before blocking on `vfork_done`.
-    if let Some(child_slot) = native_clone_slot {
+    if let Some((_, child_slot)) = native_clone_slot {
         if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
-            nt.stage_clone_thread(child_slot, stack, tls, flags, vtid, vfork_done);
+            nt.stage_clone_thread(
+                child_slot,
+                stack,
+                tls,
+                flags,
+                vtid,
+                child_vtid,
+                tid,
+                child_sync,
+                vfork_done,
+            );
         }
         return Ok(vtid as u64);
     }
@@ -1029,14 +1067,13 @@ fn exec(
         let g = cx.t.group.borrow();
         let pid = g.pid_ns.vnr(guest_tgid).unwrap_or(guest_tgid) as u32;
         let ppid = g.pid_ns.vnr(g.ppid).unwrap_or(0) as u32;
-        let c = &g.cred;
         [
             pid,
             ppid,
-            c.uid_out(c.ruid),
-            c.uid_out(c.euid),
-            c.gid_out(c.rgid),
-            c.gid_out(c.egid),
+            new_cred.uid_out(new_cred.ruid),
+            new_cred.uid_out(new_cred.euid),
+            new_cred.gid_out(new_cred.rgid),
+            new_cred.gid_out(new_cred.egid),
         ]
     };
     let fast_svc = crate::native::fast_svc_enabled(&envp);
@@ -1096,6 +1133,11 @@ fn exec(
     });
     // Ended while waiting for the BKL (another thread's exit_group or execve, or a fatal signal)
     if cx.task.killed.get() {
+        if let Ok((_, _, Some(spawned))) = built {
+            let proc = spawned.proc;
+            drop(spawned.auxv);
+            cx.unlocked(move || drop(proc));
+        }
         return Err(Errno::EINTR);
     }
     let (mut mm, image, spawned_native) = built.map_err(load_error)?;
@@ -1124,7 +1166,14 @@ fn exec(
 
     // From here on nothing may fail: end the other threads in the thread group, then replace the
     // address space
-    kill_other_threads(cx)?;
+    if let Err(e) = kill_other_threads(cx) {
+        if let Some(spawned) = spawned_native {
+            let proc = spawned.proc;
+            drop(spawned.auxv);
+            cx.unlocked(move || drop(proc));
+        }
+        return Err(e);
+    }
     // The address space was replaced: after an unshare of CLONE_NEWTIME, enter the one for
     // children (Linux's exec_task_namespaces, since 6.2), whose offsets can then no longer change
     {
@@ -1269,11 +1318,30 @@ fn exec(
         }
         g.sighand.borrow_mut().reset_on_exec();
     }
-    // Terminate the previous native helper (if any) before installing the new address space.
-    if let Some(mut old_native) = cx.task.native.borrow_mut().take() {
-        old_native.finish_for_exec();
-    }
+    // Terminate the previous native helper (if any) before installing the new address space, and
+    // defer dropping the `Arc<NativeProc>` until outside the BKL so waitpid never blocks BKL waiters.
+    let old_native_proc = cx
+        .task
+        .native
+        .borrow_mut()
+        .take()
+        .map(crate::native::NativeThread::finish_for_exec_into_proc);
     if let Some(spawned) = spawned_native {
+        {
+            let g = cx.t.group.borrow();
+            let pid = g.pid_ns.vnr(g.tgid).unwrap_or(g.tgid) as u32;
+            let ppid = g.pid_ns.vnr(g.ppid).unwrap_or(0) as u32;
+            let c = &g.cred;
+            spawned.proc.set_ids([
+                pid,
+                ppid,
+                c.uid_out(c.ruid),
+                c.uid_out(c.euid),
+                c.gid_out(c.rgid),
+                c.gid_out(c.egid),
+            ]);
+        }
+        cx.t.group.borrow_mut().native_proc = Some(spawned.proc.clone());
         let nt = crate::native::NativeThread::new_main(spawned.proc);
         *cx.task.native.borrow_mut() = Some(nt);
         cx.task.native_exec.set(true);
@@ -1281,6 +1349,7 @@ fn exec(
             .sync
             .set_native_ids(spawned.host_pid, spawned.host_tid);
     } else {
+        cx.t.group.borrow_mut().native_proc = None;
         cx.task.native_exec.set(false);
         cx.task.sync.clear_native_ids();
     }
@@ -1314,10 +1383,14 @@ fn exec(
     if image.doomed {
         signal::force_fatal(cx, Signal::SEGV, SigInfo::kernel());
     }
+    if let Some(old_proc) = old_native_proc {
+        cx.unlocked(move || drop(old_proc));
+    }
     // Handle already pending signals before the new program starts
     if cx.interrupted() {
         // SAFETY: cpu belongs to the current thread, which is running
         unsafe { cx.task.sync.kicker.kick() };
+        cx.task.sync.kick_native();
     }
     Ok(image.doomed)
 }

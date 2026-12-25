@@ -9,7 +9,8 @@
 
 /* Guest virtual address window: [64 KiB, 256 GiB).
  * Helper code/stack/shm live at >= 0x40_0000_0000 (on Android 17, >= 0x55_0000_0000).
- * A 4-instruction seccomp-bpf checks (ip >> 32) < 0x40 -> SECCOMP_RET_TRAP. */
+ * A 6-instruction seccomp-bpf checks arch == AUDIT_ARCH_AARCH64 and (ip >> 32) >= 0x40
+ * before allowing syscalls; all guest syscalls trap with SECCOMP_RET_TRAP. */
 #define NATIVE_GUEST_VA_MIN     0x0000010000ULL
 #define NATIVE_GUEST_VA_LIMIT   0x4000000000ULL
 #define NATIVE_GUEST_VA_HI32    0x40u

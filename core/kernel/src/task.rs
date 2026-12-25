@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use appine_engine::{
     Access, Cpu, CpuState, Dbt, DbtStats, Exit, FaultKind, Kicker, PAGE_SIZE, prot,
@@ -40,25 +40,40 @@ pub(crate) struct TaskSync {
     pub kicker: Kicker,
     /// Why the thread is in the kernel, for `/proc/<pid>/syscall`.
     pub entry: KernelEntry,
-    /// Host `(pid, tid)` of the active native helper thread (0 when running DBT).
-    pub native_host_pid: AtomicI32,
-    pub native_host_tid: AtomicI32,
+    /// Packed `(host_pid as u32) << 32 | (host_tid as u32)` of the active native helper thread
+    /// (0 when running DBT). Packed into a single atomic to prevent torn `(old_pid, new_tid)` reads.
+    pub native_host_ids: AtomicU64,
 }
 
 impl TaskSync {
+    #[inline]
+    fn pack_native_ids(pid: i32, tid: i32) -> u64 {
+        if pid <= 0 {
+            0
+        } else {
+            ((pid as u32 as u64) << 32) | (tid.max(0) as u32 as u64)
+        }
+    }
+
     pub(crate) fn set_native_ids(&self, pid: i32, tid: i32) {
-        self.native_host_pid.store(pid, Ordering::Release);
-        self.native_host_tid.store(tid, Ordering::Release);
+        self.native_host_ids
+            .store(Self::pack_native_ids(pid, tid), Ordering::Release);
     }
 
     pub(crate) fn clear_native_ids(&self) {
-        self.native_host_tid.store(0, Ordering::Release);
-        self.native_host_pid.store(0, Ordering::Release);
+        self.native_host_ids.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn native_ids(&self) -> (i32, i32) {
+        let packed = self.native_host_ids.load(Ordering::Acquire);
+        (
+            (packed >> 32) as u32 as i32,
+            (packed & 0xffff_ffff) as u32 as i32,
+        )
     }
 
     pub(crate) fn kick_native(&self) {
-        let pid = self.native_host_pid.load(Ordering::Acquire);
-        let tid = self.native_host_tid.load(Ordering::Acquire);
+        let (pid, tid) = self.native_ids();
         if pid > 0 && tid > 0 {
             crate::native::kick_thread(pid, tid);
         }
@@ -391,8 +406,7 @@ impl Task {
                 in_guest: AtomicBool::new(false),
                 kicker: cpu.kicker(),
                 entry: KernelEntry::default(),
-                native_host_pid: AtomicI32::new(0),
-                native_host_tid: AtomicI32::new(0),
+                native_host_ids: AtomicU64::new(0),
             }),
             event: Arc::new(event),
             res: RefCell::new(res),
@@ -834,7 +848,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             if now.2 != seen.2 {
                 sync.in_guest.store(false, Ordering::Release);
                 in_guest = false;
-                if dbt.take().is_some() {
+                if dbt.take().is_some() && !task.native_exec.get() {
                     let space = space_of(&shared.lock());
                     dbt = attach(space);
                 }
@@ -1015,7 +1029,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 // the pool, and the new address space most likely gets them. The next exec is
                 // most likely the same program (busybox in a shell script), and the kept
                 // translations are checked and reused
-                if dbt.take().is_some() {
+                if dbt.take().is_some() && !task.native_exec.get() {
                     let space = space_of(&shared.lock());
                     dbt = attach(space);
                 }
@@ -1285,6 +1299,9 @@ fn invalidate_code(cx: &mut Cx<'_>, pages: &[u64]) {
 /// ended and the later steps are still done, so the thread is always deregistered from the kernel
 /// and the process always ends, and its waiting parent and the host do not get stuck.
 fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<DbtStats>) {
+    // Take the thread's NativeThread before acquiring the BKL so any final NativeProc::drop
+    // (including waitpid on direct helper children) runs only after the BKL is released.
+    let exiting_native = task.native.borrow_mut().take();
     let pc = state.pc;
     let mut k = shared.lock();
     let (tid, tgid) = (task.tid.get(), task.tgid);
@@ -1504,6 +1521,8 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     // Rc::downgrade) on the same count; a lost update frees it early, and later accesses all
     // land on freed memory
     CURRENT.set(None);
+    drop(k);
+    drop(exiting_native);
 }
 
 fn add_stats(total: &mut DbtStats, s: &DbtStats) {
@@ -1653,6 +1672,28 @@ mod tests {
     }
 
     #[test]
+    fn task_sync_packs_native_host_ids_atomically() {
+        let mm = Mm::new();
+        let cpu = unsafe { Cpu::new(mm.mmu()) };
+        let sync = TaskSync {
+            in_guest: AtomicBool::new(false),
+            kicker: cpu.kicker(),
+            entry: KernelEntry::default(),
+            native_host_ids: AtomicU64::new(0),
+        };
+        assert_eq!(sync.native_ids(), (0, 0));
+        sync.set_native_ids(12345, 0);
+        assert_eq!(sync.native_ids(), (12345, 0));
+        sync.set_native_ids(12345, 67890);
+        assert_eq!(sync.native_ids(), (12345, 67890));
+        sync.set_native_ids(-1, 99);
+        assert_eq!(sync.native_ids(), (0, 0));
+        sync.set_native_ids(42, 43);
+        sync.clear_native_ids();
+        assert_eq!(sync.native_ids(), (0, 0));
+    }
+
+    #[test]
     fn fast_syscall_loop_responds_to_quiesce_and_code_invalidation() {
         use std::time::{Duration, Instant};
 
@@ -1743,8 +1784,7 @@ mod tests {
                 in_guest: AtomicBool::new(false),
                 kicker: dummy_cpu.kicker(),
                 entry: KernelEntry::default(),
-                native_host_pid: AtomicI32::new(0),
-                native_host_tid: AtomicI32::new(0),
+                native_host_ids: AtomicU64::new(0),
             });
 
             // 1. Mm::quiesce must kick and stop the fast-syscall loop without starving.

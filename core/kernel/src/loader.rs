@@ -392,8 +392,9 @@ struct Elf<'a> {
     /// The interpreter's GNU build ID note, used to place `ET_DYN` interpreters in a canonical
     /// virtual-address slot independent of `RLIMIT_STACK` and vDSO size.
     build_id: Option<Vec<u8>>,
-    /// Unbiased end address (`p_vaddr + p_memsz`) of `PT_GNU_RELRO` when non-empty.
-    relro_end: Option<u64>,
+    /// Unbiased `(start, end)` ranges of non-empty `PT_GNU_RELRO` headers; `Err(())` if any
+    /// `p_vaddr + p_memsz` overflowed.
+    relros: Result<Vec<(u64, u64)>, ()>,
     /// Mapping it fails as Linux's would after the point of no return ([`Image::doomed`]).
     doomed: bool,
 }
@@ -438,7 +439,7 @@ impl<'a> Elf<'a> {
             segments: Vec::new(),
             go: false,
             build_id: None,
-            relro_end: None,
+            relros: Ok(Vec::new()),
             doomed: interpreter && e_type != ET_EXEC && e_type != ET_DYN,
         };
         if phoff.checked_add(phnum * PHDR_SIZE).is_none() {
@@ -477,11 +478,14 @@ impl<'a> Elf<'a> {
                     let end = range.iter().position(|&b| b == 0).unwrap_or(range.len());
                     elf.interp = Some(range[..end].to_vec());
                 }
-                PT_GNU_RELRO if memsz > 0 => {
-                    if let Some(end) = vaddr.checked_add(memsz) {
-                        elf.relro_end = Some(end);
+                PT_GNU_RELRO if memsz > 0 => match vaddr.checked_add(memsz) {
+                    Some(end) => {
+                        if let Ok(list) = &mut elf.relros {
+                            list.push((vaddr, end));
+                        }
                     }
-                }
+                    None => elf.relros = Err(()),
+                },
                 PT_GNU_PROPERTY => {
                     // parse_elf_properties reads the selected image's last property header.
                     property_read = (1..=1024).contains(&filesz) && offset < exe.len as u64;
@@ -608,49 +612,97 @@ impl<'a> Elf<'a> {
     }
 
     /// Verifies that an ELF image can be safely mapped natively on a host kernel with page size
-    /// `host_page` (e.g. 16 KiB or 64 KiB) without conflicting segment protections or misaligned
-    /// file/RELRO boundaries; callers fall back to DBT (4 KiB soft-MMU) when this fails.
+    /// `host_page` (4 KiB, 16 KiB, or 64 KiB) without conflicting segment protections,
+    /// unpreservable segment overlaps, or misaligned file/RELRO boundaries; callers fall back to
+    /// DBT (4 KiB soft-MMU) when this fails.
     fn check_native_page_size(&self, host_page: u64, bias: u64) -> Result<(), LoadError> {
-        if host_page <= PAGE_SIZE {
-            return Ok(());
-        }
+        let relros = self
+            .relros
+            .as_ref()
+            .map_err(|()| LoadError::Unsupported("native ELF PT_GNU_RELRO overflow"))?;
         let mask = host_page - 1;
+        let mut prev_end = 0u64;
         for (i, a) in self.segments.iter().enumerate() {
             let a_vaddr = bias
                 .checked_add(a.vaddr)
                 .ok_or(LoadError::Unsupported("native segment overflow"))?;
-            if a.filesz > 0 && ((a_vaddr ^ a.offset as u64) & mask) != 0 {
+            let a_byte_end = a_vaddr
+                .checked_add(a.memsz)
+                .ok_or(LoadError::Unsupported("native segment end overflow"))?;
+            if host_page > PAGE_SIZE && a.filesz > 0 && ((a_vaddr ^ a.offset as u64) & mask) != 0 {
                 return Err(LoadError::Unsupported(
                     "native ELF segment misaligned for host page size",
                 ));
             }
             let a_start = a_vaddr & !mask;
-            let a_end = a_vaddr
-                .checked_add(a.memsz)
-                .and_then(|e| e.checked_next_multiple_of(host_page))
+            let a_end = a_byte_end
+                .checked_next_multiple_of(host_page)
                 .ok_or(LoadError::Unsupported("native segment end overflow"))?;
+            // `guest.c` BOOT_CMD_MAP_SEG can only preserve an immediately preceding segment's last
+            // host page when `seg_start + host_page == prev_seg_end` (sorted boundary-page share).
+            if a_start < prev_end && a_start.checked_add(host_page) != Some(prev_end) {
+                return Err(LoadError::Unsupported(
+                    "native ELF segment overlap cannot be preserved by helper",
+                ));
+            }
+            prev_end = a_end;
             for b in &self.segments[i + 1..] {
                 let b_vaddr = bias
                     .checked_add(b.vaddr)
                     .ok_or(LoadError::Unsupported("native segment overflow"))?;
-                let b_start = b_vaddr & !mask;
-                let b_end = b_vaddr
+                let b_byte_end = b_vaddr
                     .checked_add(b.memsz)
-                    .and_then(|e| e.checked_next_multiple_of(host_page))
                     .ok_or(LoadError::Unsupported("native segment end overflow"))?;
-                if a_start < b_end && b_start < a_end && a.prot != b.prot {
-                    return Err(LoadError::Unsupported(
-                        "native ELF segments share host page with different protections",
-                    ));
+                let b_start = b_vaddr & !mask;
+                let b_end = b_byte_end
+                    .checked_next_multiple_of(host_page)
+                    .ok_or(LoadError::Unsupported("native segment end overflow"))?;
+                if a_start < b_end && b_start < a_end {
+                    if a.prot != b.prot {
+                        return Err(LoadError::Unsupported(
+                            "native ELF segments share host page with different protections",
+                        ));
+                    }
+                    // Same-prot overlap is only preservable if byte ranges are disjoint in order
+                    // and they share only the single boundary host page (`b_start + host_page == a_end`).
+                    if a_byte_end > b_vaddr || b_start.checked_add(host_page) != Some(a_end) {
+                        return Err(LoadError::Unsupported(
+                            "native ELF same-prot segment overlap cannot be preserved",
+                        ));
+                    }
                 }
             }
         }
-        if let Some(relro_end) = self.relro_end
-            && (bias.wrapping_add(relro_end) & mask) != 0
-        {
-            return Err(LoadError::Unsupported(
-                "native ELF PT_GNU_RELRO end misaligned for host page size",
-            ));
+        if host_page > PAGE_SIZE {
+            for &(relro_start, relro_end) in relros {
+                let r_start = bias
+                    .checked_add(relro_start)
+                    .ok_or(LoadError::Unsupported("native ELF PT_GNU_RELRO overflow"))?;
+                let r_end = bias
+                    .checked_add(relro_end)
+                    .ok_or(LoadError::Unsupported("native ELF PT_GNU_RELRO overflow"))?;
+                if (r_end & mask) != 0 {
+                    return Err(LoadError::Unsupported(
+                        "native ELF PT_GNU_RELRO end misaligned for host page size",
+                    ));
+                }
+                if (r_start & mask) != 0 {
+                    // Standard AArch64 ELFs place PT_GNU_RELRO at the start of the RW PT_LOAD
+                    // (e.g. 0x1f8e0 -> 0x20000), leaving [r_page_start, r_start) empty padding.
+                    // Reject whenever any PT_LOAD segment has bytes in [r_page_start, r_start),
+                    // since ld.so rounding r_start down to r_page_start would mprotect them RO.
+                    let r_page_start = r_start & !mask;
+                    for s in &self.segments {
+                        let s_vaddr = bias.checked_add(s.vaddr).unwrap();
+                        let s_end = s_vaddr.checked_add(s.memsz).unwrap();
+                        if s_vaddr < r_start && s_end > r_page_start {
+                            return Err(LoadError::Unsupported(
+                                "native ELF PT_GNU_RELRO start misaligned for host page size",
+                            ));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -847,18 +899,23 @@ impl<'a> Prepared<'a> {
             ET_DYN if lo <= crate::native::ET_DYN_BASE => crate::native::ET_DYN_BASE - lo,
             _ => 0,
         };
+        let main_start = main_bias
+            .checked_add(lo)
+            .ok_or(LoadError::Unsupported("native main start overflow"))?;
         let main_end = main_bias
             .checked_add(hi)
-            .filter(|&e| e <= crate::native::MMAP_TOP)
+            .filter(|&e| e <= crate::native::MMAP_FLOOR)
             .ok_or(LoadError::Unsupported(
-                "native main ELF exceeds guest window",
+                "native main ELF exceeds brk floor",
             ))?;
         exe.check_native_page_size(host_page, main_bias)?;
 
         let mut segments = Vec::new();
         let mut push_segs = |elf: &Elf<'_>, bias: u64| -> Result<(), LoadError> {
             for s in &elf.segments {
-                let vaddr = bias + s.vaddr;
+                let vaddr = bias
+                    .checked_add(s.vaddr)
+                    .ok_or(LoadError::Unsupported("native segment overflow"))?;
                 let (host_file, fallback_bytes) = if s.filesz > 0 {
                     if let Some(f) = elf.exe.host() {
                         (Some(f), None)
@@ -890,8 +947,17 @@ impl<'a> Prepared<'a> {
 
         push_segs(exe, main_bias)?;
         let (main_code, main_data) = exe.code_and_data(main_bias);
-        let main_entry = main_bias.wrapping_add(exe.entry);
-        let main_phdr = main_bias.wrapping_add(exe.phdr_addr);
+        let main_entry = main_bias
+            .checked_add(exe.entry)
+            .filter(|&e| e < crate::native::GUEST_VA_LIMIT)
+            .ok_or(LoadError::Unsupported("native main entry outside guest window"))?;
+        let main_phdr = if exe.phdr_addr != 0 {
+            main_bias
+                .checked_add(exe.phdr_addr)
+                .ok_or(LoadError::Unsupported("native phdr overflow"))?
+        } else {
+            0
+        };
 
         let mut interp_base = 0u64;
         let mut interp_path = None;
@@ -910,16 +976,26 @@ impl<'a> Prepared<'a> {
                     .ok_or(LoadError::BadInterpreter("interp base underflow"))?,
                 _ => 0,
             };
+            let istart = ibias
+                .checked_add(ilo)
+                .ok_or(LoadError::BadInterpreter("interp start overflow"))?;
             let iend = ibias
                 .checked_add(ihi)
                 .filter(|&e| e <= crate::native::STACK_TOP - crate::native::STACK_SIZE)
                 .ok_or(LoadError::BadInterpreter("interp exceeds native window"))?;
+            if istart < main_end && main_start < iend {
+                return Err(LoadError::BadInterpreter(
+                    "native interpreter overlaps main executable",
+                ));
+            }
             interp.check_native_page_size(host_page, ibias)?;
             push_segs(&interp, ibias)?;
             interp_base = ibias;
             interp_path = Some(path.clone());
-            interp_range = Some((ibias + ilo, iend));
-            entry = ibias.wrapping_add(interp.entry);
+            interp_range = Some((istart, iend));
+            entry = ibias
+                .checked_add(interp.entry)
+                .ok_or(LoadError::BadInterpreter("interp entry overflow"))?;
         }
 
         if entry >= crate::native::GUEST_VA_LIMIT {
@@ -930,7 +1006,7 @@ impl<'a> Prepared<'a> {
             main_entry,
             main_phdr,
             main_phnum: exe.phnum,
-            main_start: main_bias + lo,
+            main_start,
             main_end,
             main_code,
             main_data,
@@ -2886,5 +2962,83 @@ pub(crate) mod tests {
         let prep_bad_ld = prepare(&with_ld, &mut |_, _| Ok(exe(&bad_ld)), &mut 0).unwrap();
         assert!(prep_bad_ld.plan_native_with_page_size(PAGE_SIZE).is_ok());
         assert!(prep_bad_ld.plan_native_with_page_size(page16k).is_err());
+
+        // 6. PT_GNU_RELRO whose relro_start is misaligned INSIDE a segment (so rounding down to
+        //    16 KiB would mprotect preceding writable data RO) is rejected on 16 KiB host, while
+        //    a standard AArch64 layout where relro_start == PT_LOAD.vaddr and relro_end is 16 KiB
+        //    aligned is accepted.
+        let make_relro_range_elf = |load_vaddr: u64, load_len: u64, relro_start: u64, relro_len: u64| {
+            let mut f = two_segment_elf(ET_DYN, &code, load_vaddr);
+            // Update second PT_LOAD memsz.
+            f[64 + 56 + 40..64 + 56 + 48].copy_from_slice(&load_len.to_le_bytes());
+            let mut relro = vec![0u8; 56];
+            relro[..4].copy_from_slice(&PT_GNU_RELRO.to_le_bytes());
+            relro[4..8].copy_from_slice(&PF_R.to_le_bytes());
+            relro[16..24].copy_from_slice(&relro_start.to_le_bytes());
+            relro[32..40].copy_from_slice(&relro_len.to_le_bytes());
+            relro[40..48].copy_from_slice(&relro_len.to_le_bytes());
+            let old_code = f[64 + 2 * 56..].to_vec();
+            f.truncate(64 + 2 * 56);
+            f.extend_from_slice(&relro);
+            f.extend_from_slice(&old_code);
+            f[56..58].copy_from_slice(&3u16.to_le_bytes());
+            let new_code_at = 64 + 3 * 56;
+            f[24..32].copy_from_slice(&(0x400000 + new_code_at as u64).to_le_bytes());
+            let new_size = (new_code_at + old_code.len()) as u64;
+            f[64 + 32..64 + 40].copy_from_slice(&new_size.to_le_bytes());
+            f[64 + 40..64 + 48].copy_from_slice(&new_size.to_le_bytes());
+            f
+        };
+        let bad_relro_start = exe(&make_relro_range_elf(0x410000, 0x5000, 0x411000, 0x3000));
+        let prep_bad_rs =
+            prepare(&bad_relro_start, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_bad_rs.plan_native_with_page_size(PAGE_SIZE).is_ok());
+        assert!(prep_bad_rs.plan_native_with_page_size(page16k).is_err());
+
+        // Standard ELF RELRO starting at PT_LOAD.vaddr (0x41f8e0) and ending at 16 KiB (0x420000).
+        let std_relro = exe(&make_relro_range_elf(0x41f8e0, 0xc90, 0x41f8e0, 0x720));
+        let prep_std_relro = prepare(&std_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_std_relro.plan_native_with_page_size(page16k).is_ok());
+
+        // 7. PT_GNU_RELRO p_vaddr + p_memsz overflow is rejected on all page sizes.
+        let overflow_relro = exe(&make_relro_range_elf(0x410000, 0x4000, u64::MAX - 0x10, 0x100));
+        let prep_ov = prepare(&overflow_relro, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_ov.plan_native_with_page_size(PAGE_SIZE).is_err());
+        assert!(prep_ov.plan_native_with_page_size(page16k).is_err());
+
+        // 8. Overlapping same-prot segments that guest.c cannot preserve (e.g. second starts
+        //    inside first) are rejected.
+        let mut same_prot_overlap = two_segment_elf(ET_DYN, &code, 0x400000);
+        // Set both PT_LOAD segments to PF_R | PF_X and overlapping at 0x400000..0x401000.
+        same_prot_overlap[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        let overlap_exe = exe(&same_prot_overlap);
+        let prep_overlap = prepare(&overlap_exe, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_overlap.plan_native_with_page_size(PAGE_SIZE).is_err());
+        assert!(prep_overlap.plan_native_with_page_size(page16k).is_err());
+
+        // 9. ET_EXEC interpreter overlapping main executable is rejected.
+        let main_exec = exe(&with_interp(tiny_elf(ET_EXEC, &code), b"/lib/ld.so"));
+        let overlapping_exec_ld = tiny_elf(ET_EXEC, &code);
+        let prep_exec_ov =
+            prepare(&main_exec, &mut |_, _| Ok(exe(&overlapping_exec_ld)), &mut 0).unwrap();
+        assert!(prep_exec_ov.plan_native_with_page_size(PAGE_SIZE).is_err());
+
+        // 10. Main ELF extending past MMAP_FLOOR (64 GiB) is rejected so brk stays valid.
+        let past_floor = exe(&two_segment_elf(
+            ET_EXEC,
+            &code,
+            crate::native::MMAP_FLOOR,
+        ));
+        let prep_past_floor =
+            prepare(&past_floor, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_past_floor.plan_native_with_page_size(PAGE_SIZE).is_err());
+
+        // 11. Overflowing entry point (main_bias + entry) is rejected instead of wrapping.
+        let mut bad_entry = tiny_elf(ET_DYN, &code);
+        bad_entry[24..32].copy_from_slice(&(u64::MAX - 0x10).to_le_bytes());
+        let bad_entry_exe = exe(&bad_entry);
+        let prep_bad_entry =
+            prepare(&bad_entry_exe, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
+        assert!(prep_bad_entry.plan_native_with_page_size(PAGE_SIZE).is_err());
     }
 }

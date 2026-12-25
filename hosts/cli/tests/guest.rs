@@ -65,14 +65,326 @@ fn options_without_a_value_refuse_one() {
         appine_run(&["--tier=3", "--native-guest=", "/nonexistent"]),
         Some(2)
     );
-    // `--tier 3` with an unreadable/missing helper fails with TierUnavailable (126)
-    assert_eq!(
-        appine_run(&["--tier=3", "--native-guest=/nonexistent", "/nonexistent"]),
-        Some(126)
+    // `--tier 3` with an unreadable/missing helper fails with TierUnavailable (126) and mentions
+    // `--native-guest` in stderr
+    for args in [
+        &["--tier=3", "--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--native-guest=/nonexistent", "--tier=3", "/nonexistent"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(126), "{args:?}");
+        assert!(
+            stderr(&out).contains("--native-guest"),
+            "{args:?}: expected --native-guest in stderr, got: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn tier3_native_exec_runs_below_256gib_with_getpid_and_fork() {
+    struct TempFiles(Vec<PathBuf>);
+    impl Drop for TempFiles {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping tier3_native_exec_runs_below_256gib_with_getpid_and_fork: no C compiler found");
+        return;
+    };
+
+    let native_guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
+    let (_, helper_path) = output("libappine_native_guest.so");
+    let (_, guest_src_base) = output("tier3_native_probe");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_native_probe_bin");
+    let _cleanup = TempFiles(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    let helper_status = Command::new(&cc)
+        .args([
+            "-O2",
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-mno-outline-atomics",
+            "-fno-jump-tables",
+            "-fvisibility=hidden",
+            "-fPIE",
+            "-pie",
+            "-Wl,--no-dynamic-linker",
+            "-Wl,-Bsymbolic",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,--build-id=none",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(native_guest_dir.join("guest.c"))
+        .arg(native_guest_dir.join("guest_asm.S"))
+        .arg("-o")
+        .arg(&helper_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {cc}: {e}"));
+    assert!(
+        helper_status.status.success(),
+        "compiling native guest helper failed:\n{}{}",
+        stdout(&helper_status),
+        stderr(&helper_status)
     );
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+
+static inline long sc5(long nr, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+                     : "memory", "cc");
+    return x0;
+}
+
+static char *put_str(char *p, const char *s) {
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+static char *put_hex(char *p, u64 v) {
+    *p++ = '0';
+    *p++ = 'x';
+    int started = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        int d = (int)((v >> shift) & 0xf);
+        if (d != 0 || started || shift == 0) {
+            started = 1;
+            *p++ = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+        }
+    }
+    return p;
+}
+
+static char *put_dec(char *p, long v) {
+    if (v < 0) {
+        *p++ = '-';
+        v = -v;
+    }
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
+static void write_all(const char *buf, long len) {
+    long off = 0;
+    while (off < len) {
+        long r = sc5(64, 1, (long)(buf + off), len - off, 0, 0);
+        if (r <= 0) break;
+        off += r;
+    }
+}
+
+__attribute__((noreturn)) void _start(void) {
+    volatile u64 parent_sp_anchor = 0;
+    u64 parent_pc = (u64)(void *)&_start;
+    u64 parent_sp = (u64)(void *)&parent_sp_anchor;
+    long parent_pid = sc5(172, 0, 0, 0, 0, 0); /* SYS_getpid */
+
+    /* Linux aarch64 fork via SYS_clone(SIGCHLD, 0, 0, 0, 0). */
+    long child = sc5(220, 17, 0, 0, 0, 0);
+    if (child < 0) {
+        sc5(94, 10, 0, 0, 0, 0);
+    }
+    if (child == 0) {
+        volatile u64 child_sp_anchor = 0;
+        u64 child_pc = (u64)(void *)&_start;
+        u64 child_sp = (u64)(void *)&child_sp_anchor;
+        long pid = sc5(172, 0, 0, 0, 0, 0);  /* SYS_getpid */
+        long ppid = sc5(173, 0, 0, 0, 0, 0); /* SYS_getppid */
+        char buf[192];
+        char *p = buf;
+        p = put_str(p, "child pc=");
+        p = put_hex(p, child_pc);
+        p = put_str(p, " sp=");
+        p = put_hex(p, child_sp);
+        p = put_str(p, " pid=");
+        p = put_dec(p, pid);
+        p = put_str(p, " ppid=");
+        p = put_dec(p, ppid);
+        *p++ = '\n';
+        write_all(buf, (long)(p - buf));
+        sc5(94, 42, 0, 0, 0, 0); /* SYS_exit_group(42) */
+        __builtin_unreachable();
+    }
+
+    int wstatus = 0;
+    long waited = sc5(260, child, (long)&wstatus, 0, 0, 0); /* SYS_wait4 */
+    if (waited != child || wstatus != (42 << 8)) {
+        sc5(94, 11, 0, 0, 0, 0);
+    }
+
+    char buf[192];
+    char *p = buf;
+    p = put_str(p, "parent pc=");
+    p = put_hex(p, parent_pc);
+    p = put_str(p, " sp=");
+    p = put_hex(p, parent_sp);
+    p = put_str(p, " pid=");
+    p = put_dec(p, parent_pid);
+    p = put_str(p, " child=");
+    p = put_dec(p, child);
+    *p++ = '\n';
+    write_all(buf, (long)(p - buf));
+    sc5(94, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    let guest_status = Command::new(&cc)
+        .args([
+            "-O2",
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fvisibility=hidden",
+            "-fPIE",
+            "-pie",
+            "-Wl,--no-dynamic-linker",
+            "-Wl,-Bsymbolic",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,--build-id=none",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ])
+        .arg(&guest_src_path)
+        .arg("-o")
+        .arg(&guest_bin_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {cc}: {e}"));
+    assert!(
+        guest_status.status.success(),
+        "compiling tier 3 probe guest failed:\n{}{}",
+        stdout(&guest_status),
+        stderr(&guest_status)
+    );
+
+    const NATIVE_VA_LIMIT: u64 = 0x40_0000_0000; // 256 GiB
+
+    let parse_u64 = |line: &str, key: &str| -> u64 {
+        let token = line
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in line: {line}"));
+        if let Some(hex) = token.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16)
+                .unwrap_or_else(|e| panic!("invalid hex {token} in {line}: {e}"))
+        } else {
+            token
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("invalid int {token} in {line}: {e}"))
+        }
+    };
+
+    // 1. Run natively under --tier 3 --native-guest with APPINE_NATIVE_EXEC=1.
+    let native_out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1"])
+        .arg(&guest_bin_path)
+        .output()
+        .expect("failed to run appine-run --tier 3");
     assert_eq!(
-        appine_run(&["--native-guest=/nonexistent", "--tier=3", "/nonexistent"]),
-        Some(126)
+        native_out.status.code(),
+        Some(0),
+        "tier 3 native run failed: stdout={} stderr={}",
+        stdout(&native_out),
+        stderr(&native_out)
+    );
+    assert!(
+        !stderr(&native_out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&native_out)
+    );
+
+    let out_str = stdout(&native_out);
+    let parent_line = out_str
+        .lines()
+        .find(|l| l.starts_with("parent "))
+        .unwrap_or_else(|| panic!("missing parent line in:\n{out_str}"));
+    let child_line = out_str
+        .lines()
+        .find(|l| l.starts_with("child "))
+        .unwrap_or_else(|| panic!("missing child line in:\n{out_str}"));
+
+    let parent_pc = parse_u64(parent_line, "pc=");
+    let parent_sp = parse_u64(parent_line, "sp=");
+    let parent_pid = parse_u64(parent_line, "pid=");
+    let waited_child = parse_u64(parent_line, "child=");
+
+    let child_pc = parse_u64(child_line, "pc=");
+    let child_sp = parse_u64(child_line, "sp=");
+    let child_pid = parse_u64(child_line, "pid=");
+    let child_ppid = parse_u64(child_line, "ppid=");
+
+    assert!(
+        parent_pc < NATIVE_VA_LIMIT && parent_sp < NATIVE_VA_LIMIT,
+        "expected native < 256 GiB VA for parent: {parent_line}"
+    );
+    assert!(
+        child_pc < NATIVE_VA_LIMIT && child_sp < NATIVE_VA_LIMIT,
+        "expected native < 256 GiB VA for child: {child_line}"
+    );
+    assert!(parent_pid > 0, "expected positive parent pid: {parent_line}");
+    assert!(child_pid > 0, "expected positive child pid: {child_line}");
+    assert_ne!(child_pid, parent_pid, "child pid must differ from parent pid");
+    assert_eq!(child_pid, waited_child, "child getpid must match parent fork return");
+    assert_eq!(child_ppid, parent_pid, "child getppid must match parent getpid");
+
+    // 2. Verify APPINE_NATIVE_EXEC=0 falls back to Tier 1 DBT (>= 256 GiB guest VA).
+    let fallback_out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=0"])
+        .arg(&guest_bin_path)
+        .output()
+        .expect("failed to run appine-run --tier 3 fallback");
+    assert_eq!(
+        fallback_out.status.code(),
+        Some(0),
+        "tier 3 DBT fallback failed: stdout={} stderr={}",
+        stdout(&fallback_out),
+        stderr(&fallback_out)
+    );
+    let fallback_parent = stdout(&fallback_out)
+        .lines()
+        .find(|l| l.starts_with("parent "))
+        .unwrap_or_else(|| panic!("missing parent line in fallback:\n{}", stdout(&fallback_out)));
+    let fallback_sp = parse_u64(fallback_parent, "sp=");
+    assert!(
+        fallback_sp >= NATIVE_VA_LIMIT,
+        "expected DBT >= 256 GiB stack when APPINE_NATIVE_EXEC=0: {fallback_parent}"
     );
 }
 
@@ -1307,6 +1619,23 @@ fn run(name: &str, args: &[&str]) -> Vec<(&'static str, Output)> {
             (tier, out)
         })
         .collect()
+}
+
+fn find_c_compiler() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(cc) = std::env::var("CC")
+        && !cc.is_empty()
+    {
+        candidates.push(cc);
+    }
+    candidates.push("cc".into());
+    candidates.push("clang".into());
+    candidates.into_iter().find(|cc| {
+        Command::new(cc)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 fn build_guest(name: &str) -> PathBuf {

@@ -366,14 +366,15 @@ impl Machine {
         let prepared = loader::prepare(&file, &mut |path, _| read_interp(path), &mut 0)
             .map_err(RunError::Load)?;
         let tid = k.alloc_tid().map_err(io_err)?;
+        let tier = k.tier;
         let native_reservation =
-            crate::native::reserve_for_exec(k.tier, k.native_guest.as_ref(), envp, &exe, None);
-        let (mut mm, image, spawned_native) = if let Some((reservation, helper)) =
-            native_reservation
+            crate::native::reserve_for_exec(tier, k.native_guest.as_ref(), envp, &exe, None);
+        let (mut mm, image, spawned_native) = if let Some((reservation, helper)) = native_reservation
         {
             let native_ids = [tid as u32, INIT as u32, 0, 0, 0, 0];
             let fast_svc = crate::native::fast_svc_enabled(envp);
-            match crate::native::spawn_and_load(
+            drop(k);
+            let spawned_res = crate::native::spawn_and_load(
                 &prepared,
                 &args,
                 tid,
@@ -381,7 +382,9 @@ impl Machine {
                 fast_svc,
                 reservation,
                 &helper,
-            ) {
+            );
+            k = self.shared.lock();
+            match spawned_res {
                 Ok(spawned) => {
                     let mut mm = Mm::new();
                     mm.set_native(spawned.host_pid);
@@ -413,25 +416,22 @@ impl Machine {
                     ));
                     let mut mm = Mm::new();
                     mm.share_files(&k.file_maps);
-                    let image = loader::load_prepared(
-                        &mut mm,
-                        &prepared,
-                        &args,
-                        k.tier.uses_direct_arena(),
-                    )
-                    .map_err(RunError::Load)?;
+                    let image =
+                        loader::load_prepared(&mut mm, &prepared, &args, tier.uses_direct_arena())
+                            .map_err(RunError::Load)?;
                     (mm, image, None)
                 }
             }
         } else {
             let mut mm = Mm::new();
             mm.share_files(&k.file_maps);
-            let image =
-                loader::load_prepared(&mut mm, &prepared, &args, k.tier.uses_direct_arena())
-                    .map_err(RunError::Load)?;
+            let image = loader::load_prepared(&mut mm, &prepared, &args, tier.uses_direct_arena())
+                .map_err(RunError::Load)?;
             (mm, image, None)
         };
         if image.doomed {
+            drop(k);
+            drop(spawned_native);
             return Err(RunError::Load(loader::LoadError::Malformed(
                 "program image cannot be mapped",
             )));
@@ -460,8 +460,12 @@ impl Machine {
         // group sharing translations)
         mm.exe = Some(ino_of(program)).filter(|&ino| ino != 0);
 
+        // Keep an extra Arc<NativeProc> outside the BKL error paths so a failed spawn drops the
+        // helper process (and runs waitpid) strictly after releasing the BKL.
+        let keep_native = spawned_native.as_ref().map(|s| s.proc.clone());
         let mut group = ThreadGroup::new(tid, INIT, Rc::new(RefCell::new(SigHandlers::default())));
         group.pid_ns = k.pid_ns_of(INIT);
+        group.native_proc = keep_native.clone();
         group.exe = Some(Rc::new(crate::process::ExeFile::new(
             exe.clone(),
             walked,
@@ -478,7 +482,16 @@ impl Machine {
             Stdio::Host => FdTable::with_host_stdio(),
             Stdio::Console(id) => {
                 let attached = k.consoles.get(&id).is_some_and(|c| c.attached);
-                let (slave, tty) = terminal::attach(&mut k, id, tid).map_err(RunError::Console)?;
+                let (slave, tty) = match terminal::attach(&mut k, id, tid) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(group);
+                        drop(k);
+                        drop(spawned_native);
+                        drop(keep_native);
+                        return Err(RunError::Console(e));
+                    }
+                };
                 console = Some((id, attached));
                 group.ctty = Some(tty);
                 let mut table = FdTable::new();
@@ -538,6 +551,8 @@ impl Machine {
             if let Some((id, attached)) = console {
                 terminal::detach(&mut k, id, tid, attached);
             }
+            drop(k);
+            drop(keep_native);
             return Err(io_err(e));
         }
         // Only a started child can exit and fill its watched slot.

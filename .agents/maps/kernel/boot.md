@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-25 (targeted verification only since the full refresh; latest change: `Tier::DirectArena` checks `direct_arena::is_supported()`, shares `dbt_cache` when `uses_dbt()`, and spawns via `loader::load_with_arena`)
+> Maintained: 2026-12-26 (targeted verification only since the full refresh; latest change: `MachineOptions::native_guest`, `Tier::Native` helper resolution in `start_kernel`, and native spawn with DBT fallback in `Machine::spawn`)
 
 ## Responsibilities
 
@@ -32,8 +32,9 @@ terminal bridge behaviour (`kernel/tty`).
 
 - `Machine` owns one `Shared` kernel, the `timers` thread handle, and the `Watchdog`; dropping it
   ends all guest processes, flushes caches/store, closes consoles, and joins/stops those workers.
-- `MachineOptions` supplies `tier`, `rootfs`, `memory_limit`, `low_port_offset`,
-  `always_map_low_ports`, and `exception_trace`; `Stdio` chooses `Host` stdio or `Console(id)`.
+- `MachineOptions` supplies `tier`, `native_guest: Option<PathBuf>`, `rootfs`, `memory_limit`,
+  `low_port_offset`, `always_map_low_ports`, and `exception_trace`; `Stdio` chooses `Host` stdio
+  or `Console(id)`.
 - `inittab::Entry` (`runlevels`, `action`, `process`); `inittab::Power` (`Reboot`, `Halt`,
   `PowerOff`); `inittab::LOG` (`/var/log/boot.log`) and `inittab::ENV`.
 - Virtual init is the `INIT` (`1`) thread group with no guest thread; `Kernel::init_handlers`
@@ -59,29 +60,36 @@ terminal bridge behaviour (`kernel/tty`).
 - `Machine::start_with_devices` forwards optional GPU renderer, `AudioBackend`, and
   `DisplayBackend`; `start_with_renderer` passes GPU only and `start` passes none.
 - `start_kernel` runs under `bug::host_call`: installs the panic hook (`bug::install_panic_hook`),
-  rejects `Tier::Dbt` / `Tier::DirectArena` with `RunError::TierUnavailable` when
-  `!Dbt::is_supported()` (or `!direct_arena::is_supported()` for `Tier::DirectArena`) before
-  opening the store, opens `Vfs::open_with_devices(dir, gpu, audio, display)`, raises the host fd
-  limit, and installs the engine fault guard when `bug::contain()` is enabled.
+  rejects `Tier::Dbt` / `Tier::DirectArena` / `Tier::Native` with `RunError::TierUnavailable` when
+  `!Dbt::is_supported()`, `!direct_arena::is_supported()` (for `Tier::DirectArena`), or
+  `native::resolve_helper_launch(options.native_guest.as_deref())` returns `None` (for
+  `Tier::Native`) before opening the store, opens `Vfs::open_with_devices(dir, gpu, audio,
+  display)`, raises the host fd limit, and installs the engine fault guard when `bug::contain()`
+  is enabled.
 - Under the BKL, startup installs the store's deferred-commit waker (`shared.timers.signal()`),
-  `guard_with_bkl(shared.id())`, `Kernel::dbt_cache` (`DbtDiskCache::new(dbt_cache_dir)` when
-  `options.tier.uses_dbt()` and `vfs` is present), `AudioCard::new`, `oom.limit`, `portmap` options,
-  `debug.exception-trace = 1` if `options.exception_trace` (Android sets it on; CLI `run` leaves it
-  off), and the `INIT` group (`tgid = 1, ppid = 0`).
+  `guard_with_bkl(shared.id())`, `Kernel::native_guest` (`Option<Arc<HelperLaunch>>`),
+  `Kernel::dbt_cache` (`DbtDiskCache::new(dbt_cache_dir)` when `options.tier.uses_dbt()` and `vfs`
+  is present), `AudioCard::new`, `oom.limit`, `portmap` options, `debug.exception-trace = 1` if
+  `options.exception_trace` (Android sets it on; CLI `run` leaves it off), and the `INIT` group
+  (`tgid = 1, ppid = 0`).
 - When a `DisplayBackend` is attached with a store having `display_socket_ino()`, startup registers
   a `Link::HostListening` AF_UNIX socket at `/run/appine/wayland-0` (`Ucred` of `INIT`) in
   `Kernel::unix` and retains it in `Kernel::display_listener` alongside `Kernel::display`.
 - When `rootfs` is set, startup registers `(canonical_dir, Weak<Shared>)` in `RUNNING` (pruning
   dead entries), then spawns the `"timers"` thread and starts `Watchdog::start(&shared)`.
 - `Machine::spawn` (`spawn_process`) reads the executable via `Offline::Boot` (`Cred::root()`) from
-  VFS or host FS, loads it (`loader::load_with_arena` with `k.tier.uses_direct_arena()`), rejects
-  `image.doomed`, labels VMAs and `mm.exe`,
-  creates the `ThreadGroup` in `k.pid_ns_of(INIT)` with `ExeFile`, attaches `Stdio::Host` or
-  `Stdio::Console(id)` (installing slave fds `0..3` under `group.nofile()`), creates `Cpu` and
-  `TaskState`, and calls `task::start`. On `Task::new` or `task::start` failure, it detaches any
-  newly attached console and leaves nothing registered; otherwise it appends `tid` to `INIT`'s
-  `children`, increments `k.forks`, and inserts `(tid, None)` into `k.watched`. Host launches
-  bypass `RLIMIT_NPROC` and `threads-max`.
+  VFS or host FS, runs `loader::prepare`, allocates `tid`, and checks `native::reserve_for_exec`
+  when `k.tier.uses_native()`. If reserved, it drops the BKL to run `native::spawn_and_load`
+  (building a native `Mm` with `set_native`, `[stack]` label, `group.native_proc`,
+  `NativeThread::new_main`, `task.native_exec = true`, and `task.sync.set_native_ids`), falling
+  back to `loader::load_prepared` (DBT/interpreter) if `spawn_and_load` fails or native execution
+  is not reserved. It rejects `image.doomed`, labels VMAs and `mm.exe`, creates the `ThreadGroup`
+  in `k.pid_ns_of(INIT)` with `ExeFile`, attaches `Stdio::Host` or `Stdio::Console(id)` (installing
+  slave fds `0..3` under `group.nofile()`), creates `Cpu` and `TaskState`, and calls `task::start`.
+  On error, it detaches any newly attached console, drops any reserved `Arc<NativeProc>` after
+  releasing the BKL (so `waitpid` never blocks under BKL), and leaves nothing registered; otherwise
+  it appends `tid` to `INIT`'s `children`, increments `k.forks`, and inserts `(tid, None)` into
+  `k.watched`. Host launches bypass `RLIMIT_NPROC` and `threads-max`.
 
 ### PID 1, boot and shutdown
 
@@ -139,8 +147,10 @@ terminal bridge behaviour (`kernel/tty`).
 - `kernel/process`: `Kernel`/`Shared`, BKL, `pid_ns_of`, `Task`/`ThreadGroup`/`ExeFile`,
   `task::start`, wait channels, and `close_all_consoles`.
 - `kernel/bug`: `bug::{host_call, install_panic_hook, contain}` and `Watchdog`.
-- `kernel/time`: `machine::timers` worker lifetime; `kernel/exec`: `loader::load`,
-  `read_executable`, `interp_label`, `label_image`; `kernel/tty`: `terminal::{attach, detach}`,
+- `kernel/time`: `machine::timers` worker lifetime; `kernel/exec`: `loader::{prepare,
+  load_prepared}`, `read_executable`, `interp_label`, `label_image`; `kernel/native`:
+  `resolve_helper_launch`, `reserve_for_exec`, `fast_svc_enabled`, `spawn_and_load`,
+  `NativeThread::new_main`, `STACK_TOP`/`STACK_SIZE`; `kernel/tty`: `terminal::{attach, detach}`,
   `Winsize`, `terminal::bridge`.
 - `kernel/signal`: `SigHandlers`, `SigInfo`, `signal::{send_to_group, group_exit}`.
 - `kernel/vfs` / `kernel/store`: `Vfs::open_with_devices`, `Offline::Boot`, store waker,

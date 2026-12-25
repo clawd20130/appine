@@ -222,42 +222,163 @@ impl DmaBuf {
     /// holds those pages (`dma_buf_mmap_internal`).
     pub(crate) fn mapping(&self, offset: u64, len: u64) -> Result<Arc<dyn Mapping>, Errno> {
         let mapping = self.buffer.mapping().ok_or(Errno::EINVAL)?;
-        let end = len
-            .checked_next_multiple_of(PAGE_SIZE)
-            .and_then(|len| len.checked_add(offset))
-            .ok_or(Errno::EINVAL)?;
-        if end > self.size() || end > mapping.size() as u64 {
+        if len == 0 || !offset.is_multiple_of(PAGE_SIZE) {
             return Err(Errno::EINVAL);
         }
-        if offset == 0 {
-            return Ok(mapping);
+        let aligned = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Errno::EINVAL)?;
+        let end = aligned.checked_add(offset).ok_or(Errno::EINVAL)?;
+        if end > self.size() || end > mapping.size() as u64 {
+            return Err(Errno::EINVAL);
         }
         Ok(Arc::new(Window {
             mapping,
             offset: offset as usize,
+            len: aligned as usize,
         }))
     }
 }
 
-/// The part of a mapping from a page-aligned offset inside it.
+/// A page-aligned sub-range of a mapping.
 struct Window {
     mapping: Arc<dyn Mapping>,
     offset: usize,
+    len: usize,
 }
 
-// SAFETY: the window lies inside the inner mapping (`DmaBuf::mapping` checks the offset against
-// its size) and holds it, so it stays valid and page-aligned as long as the window lives.
+impl Window {
+    fn backing_fd_for_page(&self, host_page: usize) -> Option<(RawFd, u64)> {
+        let (fd, off) = self.mapping.backing_fd()?;
+        let effective_off = off.checked_add(self.offset as u64)?;
+        crate::gpu::valid_backing_fd_for_page(fd, effective_off, self.len, host_page)
+            .then_some((fd, effective_off))
+    }
+}
+
+// SAFETY: `DmaBuf::mapping` verifies `offset` is page-aligned and `offset + len <= mapping.size()`
+// with `len > 0`, and `Window` retains `mapping`, so the slice stays valid and page-aligned as
+// long as it lives.
 unsafe impl Mapping for Window {
     fn base(&self) -> NonNull<u8> {
-        // SAFETY: offset < the inner mapping's size.
+        // SAFETY: `offset + len <= self.mapping.size()` and `len > 0`, so `offset < mapping.size()`.
         unsafe { self.mapping.base().add(self.offset) }
     }
     fn size(&self) -> usize {
-        self.mapping.size() - self.offset
+        self.len
     }
-    fn backing_fd(&self) -> Option<(std::os::fd::RawFd, u64)> {
-        self.mapping
-            .backing_fd()
-            .and_then(|(fd, off)| off.checked_add(self.offset as u64).map(|o| (fd, o)))
+    fn backing_fd(&self) -> Option<(RawFd, u64)> {
+        let host_page = appine_hal::page_size().max(PAGE_SIZE as usize);
+        self.backing_fd_for_page(host_page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemfdMapping {
+        base: NonNull<u8>,
+        mapped_len: usize,
+        reported_size: usize,
+        file: std::fs::File,
+    }
+
+    unsafe impl Send for MemfdMapping {}
+    unsafe impl Sync for MemfdMapping {}
+
+    unsafe impl Mapping for MemfdMapping {
+        fn base(&self) -> NonNull<u8> {
+            self.base
+        }
+        fn size(&self) -> usize {
+            self.reported_size
+        }
+        fn backing_fd(&self) -> Option<(RawFd, u64)> {
+            Some((self.file.as_raw_fd(), 0))
+        }
+    }
+
+    impl Drop for MemfdMapping {
+        fn drop(&mut self) {
+            unsafe { appine_hal::unmap(self.base, self.mapped_len) };
+        }
+    }
+
+    struct MemfdBuffer {
+        size: u64,
+        mapping: Arc<MemfdMapping>,
+    }
+
+    impl SharedBuffer for MemfdBuffer {
+        fn size(&self) -> u64 {
+            self.size
+        }
+        fn mapping(&self) -> Option<Arc<dyn Mapping>> {
+            Some(self.mapping.clone())
+        }
+    }
+
+    fn make_dmabuf(guest_size: u64, fd_size: usize) -> Arc<DmaBuf> {
+        let file = appine_hal::memfd(c"dmabuf-window-test").expect("memfd");
+        let base = appine_hal::map_memfd(file.as_raw_fd(), fd_size).expect("map_memfd");
+        let mapping = Arc::new(MemfdMapping {
+            base,
+            mapped_len: fd_size,
+            reported_size: guest_size as usize,
+            file,
+        });
+        DmaBuf::new(Arc::new(MemfdBuffer {
+            size: guest_size,
+            mapping,
+        }))
+    }
+
+    #[test]
+    fn dmabuf_window_validates_backing_fd_for_16k_host_pages() {
+        // 4 KiB guest buffer backed by a 4 KiB fd: valid on 4 KiB host, rejected on 16 KiB host.
+        let small = make_dmabuf(4096, 4096);
+        let w = Window {
+            mapping: small.buffer().mapping().unwrap(),
+            offset: 0,
+            len: 4096,
+        };
+        assert!(w.backing_fd_for_page(4096).is_some());
+        assert!(w.backing_fd_for_page(16384).is_none());
+
+        // 4 KiB guest buffer backed by a 16 KiB fd: valid on 16 KiB host.
+        let padded = make_dmabuf(4096, 16384);
+        let w_padded = Window {
+            mapping: padded.buffer().mapping().unwrap(),
+            offset: 0,
+            len: 4096,
+        };
+        assert!(w_padded.backing_fd_for_page(16384).is_some());
+
+        // 20 KiB guest buffer backed by a 20 KiB fd: offset 16 KiB cannot map a full 16 KiB page.
+        let twenty = make_dmabuf(20480, 20480);
+        let w_tail = Window {
+            mapping: twenty.buffer().mapping().unwrap(),
+            offset: 16384,
+            len: 4096,
+        };
+        assert!(w_tail.backing_fd_for_page(4096).is_some());
+        assert!(w_tail.backing_fd_for_page(16384).is_none());
+
+        // Unaligned 4 KiB offset is rejected on a 16 KiB host even when total backing is 32 KiB.
+        let thirty_two = make_dmabuf(32768, 32768);
+        let w_unaligned = Window {
+            mapping: thirty_two.buffer().mapping().unwrap(),
+            offset: 4096,
+            len: 4096,
+        };
+        assert!(w_unaligned.backing_fd_for_page(4096).is_some());
+        assert!(w_unaligned.backing_fd_for_page(16384).is_none());
+
+        // DmaBuf::mapping rejects zero length and non-page-aligned offsets.
+        assert_eq!(small.mapping(0, 0).err(), Some(Errno::EINVAL));
+        assert_eq!(thirty_two.mapping(1, 4096).err(), Some(Errno::EINVAL));
+        let m = thirty_two.mapping(0, 4096).expect("valid mapping");
+        assert_eq!(m.size(), 4096);
     }
 }

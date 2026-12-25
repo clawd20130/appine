@@ -6542,6 +6542,31 @@ fn write_id_map(
     }
     let kernel = new.lower_to_kernel(&parent_map)?;
     *map.borrow_mut() = kernel;
+    // Keep native helper Fast-SVC ID caches coherent for processes in this user namespace
+    // without touching any task's thread-local `Task::native` RefCell.
+    for grp in k.groups.values() {
+        let g = grp.borrow();
+        let Some(proc) = g.native_proc.as_ref() else {
+            continue;
+        };
+        let in_ns = g.cred.user_ns.id == ns.id
+            || g.threads
+                .iter()
+                .any(|tid| k.tasks.get(tid).is_some_and(|t| t.cred.borrow().user_ns.id == ns.id));
+        if in_ns {
+            if g.threads.len() == 1 && g.cred.user_ns.id == ns.id {
+                let c = &g.cred;
+                proc.update_creds(
+                    c.uid_out(c.ruid),
+                    c.uid_out(c.euid),
+                    c.gid_out(c.rgid),
+                    c.gid_out(c.egid),
+                );
+            } else {
+                proc.disable_id_cache();
+            }
+        }
+    }
     // Cached user-namespace uid/gid translations in `syscall::fast` depend on uid_map/gid_map.
     k.fast_changed();
     Ok(())

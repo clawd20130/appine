@@ -1727,8 +1727,7 @@ mod tests {
                 in_guest: AtomicBool::new(false),
                 kicker: cpu.kicker(),
                 entry: crate::task::KernelEntry::default(),
-                native_host_pid: std::sync::atomic::AtomicI32::new(0),
-                native_host_tid: std::sync::atomic::AtomicI32::new(0),
+                native_host_ids: std::sync::atomic::AtomicU64::new(0),
             });
             mm.write_force(addr, &[0x55, 0x66, 0x77, 0x88], &sync)
                 .unwrap();

@@ -232,6 +232,10 @@ internal object Native {
     @JvmStatic
     external fun browseWritten(store: String, top: String, path: String)
 
+    /** Whether the current host supports Tier 3 native execution (`libappine_native_guest.so`). */
+    @JvmStatic
+    external fun isNativeSupported(): Boolean
+
     /**
      * Starts the kernel; [tier] 0 is the interpreter, 1 is the Tier 1 DBT, 2 is Tier 2
      * (Direct Arena DBT on 4 KiB-page hosts, falling back to Tier 1 otherwise), and 3 is Tier 3

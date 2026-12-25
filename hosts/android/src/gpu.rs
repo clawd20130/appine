@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use appine_kernel::errno::Errno;
 use appine_kernel::gpu::{
     BLOB_MAPPABLE, BLOB_SHAREABLE, Blob, Context, Mapping, Renderer, Resource, SharedBuffer,
+    valid_backing_fd,
 };
 use jni::objects::{GlobalRef, JClass, JValue};
 use jni::{JNIEnv, JavaVM};
@@ -470,7 +471,8 @@ unsafe impl Mapping for Backing {
         self.size
     }
     fn backing_fd(&self) -> Option<(std::os::fd::RawFd, u64)> {
-        self.export_fd.as_ref().map(|f| (f.as_raw_fd(), 0))
+        let fd = self.export_fd.as_ref()?.as_raw_fd();
+        valid_backing_fd(fd, 0, self.size).then_some((fd, 0))
     }
 }
 impl Drop for Backing {
@@ -499,7 +501,12 @@ unsafe impl Mapping for AndroidMapping {
         self.size
     }
     fn backing_fd(&self) -> Option<(std::os::fd::RawFd, u64)> {
-        self.backing.as_ref().and_then(|b| b.backing_fd())
+        let fd = self
+            .backing
+            .as_ref()
+            .and_then(|b| b.export_fd.as_ref())?
+            .as_raw_fd();
+        valid_backing_fd(fd, 0, self.size).then_some((fd, 0))
     }
 }
 impl Resource for AndroidMapping {}

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-24 (full refresh: direct source inspection across retained runtime JNI, audio, display, and import.rs files; 16 adversarial claims independently verified — 14 confirmed, 1 partial and 1 refuted patched)
 >
-> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: displayAttachSurface refresh_mhz parameter, Native.displaySetRefreshRate, and SurfaceMetrics refresh-rate plumbing)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `Native.isNativeSupported` JNI probe and `Native.start` Tier 3 `Tier::Native` dispatch)
 
 ## Responsibilities
 
@@ -23,7 +23,7 @@ Runtime JNI, app startup, in-process AAudio playback and microphone capture, laz
 
 ## Public entry points
 
-All 75 `@JvmStatic external` methods in `Native.kt` map 1:1 to `Java_io_github_mthli_appine_Native_…` in `hosts/android/src/lib.rs` (3 private: `init`, `portMappings`, `pollBatch`; 25 `@Throws(IOException::class)`). Omitted return types mean `Unit`. `MicrophonePermission.install`/`granted` (`MicrophonePermission.kt`), `MainApplication.onCreate` (`MainApplication.kt`), `open-url.c`'s `main`, `GpuService.runWorker` (`android/gpu`), and `VtNative` (`android/vtcore`) are separate entry points.
+All 76 `@JvmStatic external` methods in `Native.kt` map 1:1 to `Java_io_github_mthli_appine_Native_…` in `hosts/android/src/lib.rs` (3 private: `init`, `portMappings`, `pollBatch`; 25 `@Throws(IOException::class)`). Omitted return types mean `Unit`. `MicrophonePermission.install`/`granted` (`MicrophonePermission.kt`), `MainApplication.onCreate` (`MainApplication.kt`), `open-url.c`'s `main`, `GpuService.runWorker` (`android/gpu`), and `VtNative` (`android/vtcore`) are separate entry points.
 
 ### Initialization and rootfs
 
@@ -56,7 +56,8 @@ Paths encode `%`, controls, and invalid UTF-8 as `%XX`; new names are literal UT
 
 | Signature | Contract |
 | --- | --- |
-| `start(store, tier, gpu, gui=false, dmabuf=false): Long` | Starts `Tier::DirectArena` (`tier==2` when `direct_arena_supported()`, else `Tier::Dbt`), `Tier::Dbt` (`tier==1`), or `Tier::Interpreter` with unconditional audio and optional `gpu::renderer` (`android/gpu`) and `AndroidDisplay` (`dmabuf` active only when `gpu` and forward AHB route both hold). |
+| `isNativeSupported(): Boolean` | Returns `appine_kernel::native_supported()` (whether Tier 3 `libappine_native_guest.so` is supported and discoverable on this host). |
+| `start(store, tier, gpu, gui=false, dmabuf=false): Long` | Starts `Tier::Native` (`tier==3` when `native_supported()`, else `Tier::Dbt`), `Tier::DirectArena` (`tier==2` when `direct_arena_supported()`, else `Tier::Dbt`), `Tier::Dbt` (`tier==1`), or `Tier::Interpreter` (`native_guest = None`) with unconditional audio and optional `gpu::renderer` (`android/gpu`) and `AndroidDisplay` (`dmabuf` active only when `gpu` and forward AHB route both hold). |
 | `hasGpu(machine)` / `hasGui(machine)` | Capability flags recorded at machine registration (`false` when missing). |
 | `displaySetListener` / `displayAttachSurface` / `displayDetachSurface` / `displayVsync` / `displaySetScale` / `displaySetRefreshRate` | Registers global-ref `DisplayListener`; attaches/detaches `ANativeWindow` (`appine-gles` join, applying initial `refreshMhz` atomically); drives VSync, scale overrides (`<= 0f` = Auto), and live refresh-rate updates (ignoring `<= 0`, clamped `1_000..=1_000_000` mHz). |
 | `displayWindows` / `readDisplayWindows` / `displayActivateWindow` / `displayCloseWindow` | Snapshots toplevels (`id\ttitle\tappId\tactive`) and activates or closes positive window IDs. |
@@ -120,16 +121,16 @@ Validates `http://` or `https://` URLs `<= 8192` B without control bytes (`<= 0x
 
 ### Inbound
 
-- `android/service` (`TerminalService` calls `start`, `hasGpu`, `hasGui`, `boot`, `poll`, `bklStall`, `readPortMappings`, `takeKills`, `setRoutes`, `setTrackChangedDirs`, `consoleCwd`, `trimMemory`, `shutdown`, `stop`, `displaySetListener`, cancel flags; `Settings` reads `Native.readFile`).
+- `android/service` (`TerminalService` calls `start`, `hasGpu`, `hasGui`, `boot`, `poll`, `bklStall`, `readPortMappings`, `takeKills`, `setRoutes`, `setTrackChangedDirs`, `consoleCwd`, `trimMemory`, `shutdown`, `stop`, `displaySetListener`, cancel flags; `Settings` calls `Native.isNativeSupported` and `Native.readFile`).
 - `android/setup` (`Rootfs`), `android/documents` (`Documents`), `android/file-import` (`TerminalFiles`), `android/vt` (`ConsolePty`, `VtSession`), `android/display` (`DisplayActivity`, `DisplayInputView`, `DisplayKeys`), `android/reports` (`Notifications`), `android/settings` (`SettingsActivity`).
 - `android/vtcore` (`guarded!`, `machine`, `string`, `throw` in `lib.rs`).
 - `android/gpu` (`GpuService.runWorker` invokes `guarded!` from `lib.rs`; `MainApplication.onCreate` sets `GpuService.app`).
-- `android/setup` (packages compiled `open-url.c` binary); `android/tests` (`MachineTest`, `AudioTest`, `BackupTest`, `BrowserTest`, `DisplayTest`, `TerminalFilesTest`, etc.).
+- `android/setup` (packages compiled `open-url.c` binary); `android/tests` (`MachineTest`, `NativeExecTest`, `AudioTest`, `BackupTest`, `BrowserTest`, `DisplayTest`, `TerminalFilesTest`, etc.).
 
 ### Outbound
 
 - `android/gpu` (`lib.rs` `Native.start` calls `gpu::renderer(&mut env, dmabuf)` and derives `dmabuf_active`; `display/import.rs` calls `gpu::ahb_of(buffer)` to downcast `SharedBuffer` to `AhbBuffer`).
-- `appine_kernel` (`Machine`, `MachineOptions`, `HostRoute`, `Power`, `Stdio`, `Tier`, `ExitStatus`, `ListenEvent`, `KillReport`, `KillReason`, `BackupValidationError`, `SHUTDOWN_TIMEOUT`, `vfs::{browse, store::{Stat, Store}}`, `audio`, `dmabuf::DmaBuf`, `display::{DisplayBackend, DisplayConnection}`, rootfs/backup/store/browse wrappers).
+- `appine_kernel` (`Machine`, `MachineOptions`, `HostRoute`, `Power`, `Stdio`, `Tier`, `ExitStatus`, `ListenEvent`, `KillReport`, `KillReason`, `BackupValidationError`, `SHUTDOWN_TIMEOUT`, `direct_arena_supported`, `native_supported`, `vfs::{browse, store::{Stat, Store}}`, `audio`, `dmabuf::DmaBuf`, `display::{DisplayBackend, DisplayConnection}`, rootfs/backup/store/browse wrappers).
 - `appine_wayland` (`Compositor`, `DisplaySink`, `DmabufPlatform`, `OutputConfig`, `PresentTime`, `Rect`, `FRect`, `SceneLayer`, `SceneSnapshot`, `DrawPlan`, `ShmError`, `SurfaceBuffer`, `DmaBufBuffer`, `WindowSummary`, `BufferReleaseToken`, `FramePathStats`, `FrameUploads`, `dmabuf::{ahb_blob_fits, ahb_layout_fits, is_bgra_format}`).
 - `jni`, `libc`, Android NDK (`liblog`, `libandroid` `ANativeWindow` + `AHardwareBuffer`, `libEGL`, `libGLESv3`, `libaaudio`).
 - `MainApplication` calls `android/privacy` (`Privacy.install`) and `android/reports` (`Diagnostics.install`); `open-url.c` connects to `BrowserBridge` (`android/service`).

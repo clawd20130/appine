@@ -88,6 +88,7 @@ enter_guest_initial:
  * Spawns a real host thread via SYS_clone(220) running fn(arg) on child_stack_top.
  * Returns child host tid in parent (or -errno). */
 .global host_clone_thread
+.hidden host_clone_thread
 .type host_clone_thread, %function
 host_clone_thread:
     and x1, x1, #~15
@@ -108,77 +109,72 @@ host_clone_thread:
     ret
 .size host_clone_thread, . - host_clone_thread
 
-/* jump_guest_regs(const struct GuestStartRegs *r):
- * Layout of GuestStartRegs:
- *   0..248:   x[0..30] (31 * 8)
- *   248:      sp
- *   256:      pc
- *   264:      pstate (nzcv in bits 31:28)
- *   272:      tpidr
- *   280:      fpcr (u32), 284: fpsr (u32)
- *   288..800: v[0..31] (32 * 16)
- * Restores NEON, FPCR/FPSR, TPIDR_EL0, NZCV, SP, x0..x15, x18..x30, and jumps to pc. */
-.global jump_guest_regs
-.type jump_guest_regs, %function
-jump_guest_regs:
-    mov x17, x0
+/* host_sigreturn_frame(const void *rt_sigframe, uint64_t tpidr):
+ * Restores TPIDR_EL0, points SP at a 16-byte-aligned Linux AArch64 rt_sigframe on the host
+ * altstack, and executes SYS_rt_sigreturn(139) so the host kernel atomically restores ALL 31
+ * GPRs (including x16 and x17), SP, PC, PSTATE, FPCR/FPSR, and NEON v0..v31. */
+.global host_sigreturn_frame
+.hidden host_sigreturn_frame
+.type host_sigreturn_frame, %function
+host_sigreturn_frame:
+    msr  tpidr_el0, x1
+    mov  sp, x0
+    mov  x8, #139 /* SYS_rt_sigreturn */
+    svc  #0
+    brk  #0
+.size host_sigreturn_frame, . - host_sigreturn_frame
 
-    /* Restore TPIDR_EL0, FPCR, FPSR */
-    ldr x1, [x17, #272]
-    msr tpidr_el0, x1
-    ldr w1, [x17, #280]
-    msr fpcr, x1
-    ldr w1, [x17, #284]
-    msr fpsr, x1
+/* safe_copy_from_guest(struct ThreadCtx *tctx, void *dst, const void *src, size_t len):
+ * Copies `len` bytes from guest `src` to `dst` with per-thread fault recovery registered at
+ * tctx->fault_recover_pc (offset 24). Returns 0 on success or -EFAULT (-14) on SIGSEGV/SIGBUS. */
+.global safe_copy_from_guest
+.hidden safe_copy_from_guest
+.type safe_copy_from_guest, %function
+safe_copy_from_guest:
+    adr  x4, .Lsafe_copy_fault
+    str  x4, [x0, #24]
+    cbz  x3, .Lsafe_copy_done
+1:
+    cmp  x3, #8
+    b.lo 2f
+    ldr  x5, [x2], #8
+    str  x5, [x1], #8
+    sub  x3, x3, #8
+    cbnz x3, 1b
+    b    .Lsafe_copy_done
+2:
+    ldrb w5, [x2], #1
+    strb w5, [x1], #1
+    subs x3, x3, #1
+    b.ne 2b
+.Lsafe_copy_done:
+    str  xzr, [x0, #24]
+    mov  x0, #0
+    ret
+.Lsafe_copy_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-14 /* -EFAULT */
+    ret
+.size safe_copy_from_guest, . - safe_copy_from_guest
 
-    /* Restore NEON v0..v31 */
-    add x2, x17, #288
-    ldp q0,  q1,  [x2, #0]
-    ldp q2,  q3,  [x2, #32]
-    ldp q4,  q5,  [x2, #64]
-    ldp q6,  q7,  [x2, #96]
-    ldp q8,  q9,  [x2, #128]
-    ldp q10, q11, [x2, #160]
-    ldp q12, q13, [x2, #192]
-    ldp q14, q15, [x2, #224]
-    ldp q16, q17, [x2, #256]
-    ldp q18, q19, [x2, #288]
-    ldp q20, q21, [x2, #320]
-    ldp q22, q23, [x2, #352]
-    ldp q24, q25, [x2, #384]
-    ldp q26, q27, [x2, #416]
-    ldp q28, q29, [x2, #448]
-    ldp q30, q31, [x2, #480]
-
-    /* Restore NZCV and SP */
-    ldr x1, [x17, #264]
-    and x1, x1, #0xf0000000
-    msr nzcv, x1
-    ldr x1, [x17, #248]
-    mov sp, x1
-
-    /* Load target PC into x16 */
-    ldr x16, [x17, #256]
-
-    /* Restore GPRs x0..x15, x18..x30 */
-    ldp x0,  x1,  [x17, #0]
-    ldp x2,  x3,  [x17, #16]
-    ldp x4,  x5,  [x17, #32]
-    ldp x6,  x7,  [x17, #48]
-    ldp x8,  x9,  [x17, #64]
-    ldp x10, x11, [x17, #80]
-    ldp x12, x13, [x17, #96]
-    ldp x14, x15, [x17, #112]
-    ldp x18, x19, [x17, #144]
-    ldp x20, x21, [x17, #160]
-    ldp x22, x23, [x17, #176]
-    ldp x24, x25, [x17, #192]
-    ldp x26, x27, [x17, #208]
-    ldp x28, x29, [x17, #224]
-    ldr x30, [x17, #240]
-    mov x17, #0
-    br x16
-.size jump_guest_regs, . - jump_guest_regs
+/* safe_store_u32_guest(struct ThreadCtx *tctx, uint32_t *addr, uint32_t val):
+ * Atomically stores `val` (release) to guest `addr` with per-thread fault recovery at
+ * tctx->fault_recover_pc (offset 24). Returns 0 on success or -EFAULT (-14) on SIGSEGV/SIGBUS. */
+.global safe_store_u32_guest
+.hidden safe_store_u32_guest
+.type safe_store_u32_guest, %function
+safe_store_u32_guest:
+    adr  x3, .Lsafe_store_fault
+    str  x3, [x0, #24]
+    stlr w2, [x1]
+    str  xzr, [x0, #24]
+    mov  x0, #0
+    ret
+.Lsafe_store_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-14 /* -EFAULT */
+    ret
+.size safe_store_u32_guest, . - safe_store_u32_guest
 
 /* ============================================================================
  * Phase 2 Fast-SVC Userspace Trampoline (Zero-SIGSYS syscall path)
@@ -267,11 +263,10 @@ native_fast_svc_entry:
     ret
 
 .Lfast_gettid:
-    /* Single-threaded fast path: tid == pid */
-    adrp x17, g_thread_count
-    add  x17, x17, :lo12:g_thread_count
+    /* Monotonic single-threaded fast path: tid == pid iff no thread was ever cloned */
+    adrp x17, g_ever_multithreaded
+    add  x17, x17, :lo12:g_ever_multithreaded
     ldar w16, [x17]
-    sub  w16, w16, #1
     cbnz w16, .Lfast_slow
     adrp x17, g_shm
     ldr  x17, [x17, :lo12:g_shm]
@@ -282,10 +277,9 @@ native_fast_svc_entry:
  * dispatch in C (`fast_svc_dispatch`), and either return to stub epilogue or jump_guest_regs. */
 .Lfast_slow:
     /* Locate ThreadCtx into x16 without clobbering guest x0..x15, x18..x29, nzcv */
-    adrp x16, g_thread_count
-    add  x16, x16, :lo12:g_thread_count
+    adrp x16, g_ever_multithreaded
+    add  x16, x16, :lo12:g_ever_multithreaded
     ldar w17, [x16]
-    sub  w17, w17, #1
     cbnz w17, .Lfind_tctx_mt
     adrp x16, g_altstacks
     ldr  x16, [x16, :lo12:g_altstacks]
@@ -299,60 +293,45 @@ native_fast_svc_entry:
     stp  x2, x3, [sp, #16]
     mrs  x3, nzcv
 
-    adrp x16, g_tls_unique
-    add  x16, x16, :lo12:g_tls_unique
-    ldar w17, [x16]
-    cbz  w17, .Lfind_tctx_tid
-
-    mrs  x0, tpidr_el0
-    cbz  x0, .Lfind_tctx_tid
-    lsr  x1, x0, #6
-    and  x1, x1, #255                /* hash idx = (tpidr >> 6) & 255 */
-    adrp x16, g_tls_map
-    add  x16, x16, :lo12:g_tls_map
-    mov  x2, #16                     /* probe up to 16 entries */
-.Ltls_probe:
-    add  x17, x16, x1, lsl #4        /* &g_tls_map[idx] (16B per entry) */
-    ldr  x17, [x17, #0]              /* entry.tpidr */
-    cmp  x17, x0
-    b.eq .Ltls_hit
-    cbz  x17, .Lfind_tctx_tid        /* empty slot -> miss */
-    add  x1, x1, #1
-    and  x1, x1, #255
-    subs x2, x2, #1
-    b.ne .Ltls_probe
-    b    .Lfind_tctx_tid
-
-.Ltls_hit:
-    add  x17, x16, x1, lsl #4
-    ldr  x16, [x17, #8]              /* x16 = entry.ctx */
-    cbnz x16, .Lmt_done
-
-.Lfind_tctx_tid:
-    /* Host SYS_gettid (allowed by seccomp since pc >= 0x40_0000_0000) and scan g_altstacks */
+    /* Host SYS_gettid (allowed by seccomp since pc >= 0x40_0000_0000; unforgeable by guest). */
     mov  x2, x8
     mov  x8, #178                    /* SYS_gettid */
     svc  #0
     mov  x8, x2
+
+    /* O(1) lock-free hint lookup in g_tid_hint[tid & 255], verified by ctx->alive_tid == tid. */
+    and  x1, x0, #255
+    adrp x16, g_tid_hint
+    add  x16, x16, :lo12:g_tid_hint
+    add  x16, x16, x1, lsl #3
+    ldar x17, [x16]
+    cbz  x17, .Ltid_scan_start
+    add  x2, x17, #8
+    ldar w2, [x2]                    /* ctx->alive_tid (offset 8 in ThreadCtx) */
+    cmp  w2, w0
+    b.eq .Ltid_hit
+
+.Ltid_scan_start:
     adrp x16, g_altstacks
     add  x16, x16, :lo12:g_altstacks
     mov  x1, #0
 .Ltid_scan:
-    ldr  x17, [x16, x1, lsl #3]
+    add  x17, x16, x1, lsl #3
+    ldar x17, [x17]
     cbz  x17, .Ltid_next
-    ldr  w2, [x17, #8]               /* ctx->alive_tid (offset 8 in ThreadCtx) */
+    add  x2, x17, #8
+    ldar w2, [x2]                    /* ctx->alive_tid */
     cmp  w2, w0
     b.eq .Ltid_hit
 .Ltid_next:
     add  x1, x1, #1
     cmp  x1, #128                    /* NATIVE_MAX_SLOTS */
     b.lo .Ltid_scan
-    /* Fallback: thread 0 */
-    ldr  x17, [x16, #0]
+    /* Unreachable: every live thread sets alive_tid before entering guest code */
+    brk  #0
 .Ltid_hit:
     mov  x16, x17
 
-.Lmt_done:
     msr  nzcv, x3
     ldp  x2, x3, [sp, #16]
     ldp  x0, x1, [sp]

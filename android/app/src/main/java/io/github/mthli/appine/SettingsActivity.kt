@@ -912,7 +912,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private fun onTier() {
         val s = service ?: return
-        val tiers = tierOptions(Settings.isTier2Supported())
+        val tiers = tierOptions(Settings.isTier2Supported(), Settings.isTier3Supported())
         val labels = Array(tiers.size) { getString(tierLabelRes(tiers[it])) }
         val checked = tiers.indexOf(s.tier).coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
@@ -963,8 +963,15 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             "application/octet-stream",
         )
 
-        internal fun tierOptions(tier2Supported: Boolean): IntArray =
-            if (tier2Supported) intArrayOf(1, 2, 3, 0) else intArrayOf(1, 3, 0)
+        internal fun tierOptions(
+            tier2Supported: Boolean,
+            tier3Supported: Boolean = true,
+        ): IntArray = buildList {
+            add(1)
+            if (tier2Supported) add(2)
+            if (tier3Supported) add(3)
+            add(0)
+        }.toIntArray()
 
         internal fun tierLabelRes(tier: Int): Int = when (tier) {
             0 -> R.string.tier_0

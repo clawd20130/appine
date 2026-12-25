@@ -480,6 +480,10 @@ pub(crate) struct ThreadGroup {
     /// The leader's seccomp filter chain when it ended: as on Linux, released only when the
     /// process is reaped ([`crate::seccomp`]).
     pub leader_seccomp: Option<crate::seccomp::Chain>,
+    /// Native helper process backing this thread group under Tier 3, updated and read strictly
+    /// under the BKL so other threads (reparenting, `/proc/<pid>/uid_map`) never borrow a task's
+    /// thread-local `Task::native` `RefCell`.
+    pub(crate) native_proc: Option<std::sync::Arc<crate::native::NativeProc>>,
 }
 
 impl ThreadGroup {
@@ -547,6 +551,7 @@ impl ThreadGroup {
             leader_tracer: None,
             exit_tracer: None,
             leader_seccomp: None,
+            native_proc: None,
         }
     }
 }
@@ -1075,7 +1080,11 @@ pub(crate) fn finish_group(
     sem_undo: Option<Rc<crate::ipc::SemUndo>>,
 ) {
     let (tgid, pgid, sid) = {
-        let g = group.borrow();
+        let mut g = group.borrow_mut();
+        // Release the BKL-side NativeProc reference so a zombie waiting to be reaped never pins
+        // the helper process; the exiting thread still holds its own NativeThread until after BKL
+        // release so NativeProc::drop does not block under the BKL.
+        g.native_proc = None;
         (g.tgid, g.pgid, g.sid)
     };
     k.console_meta_changed();
@@ -1144,13 +1153,11 @@ pub(crate) fn finish_group(
                 cg.ppid = reaper;
                 cg.parent_thread = reaper_thread;
                 cg.exit_signal = Signal::CHLD.number();
-                // Keep native immutable getppid() cache accurate after reparenting.
-                if let Some(&first_tid) = cg.threads.first()
-                    && let Some(ctask) = k.tasks.get(&first_tid)
-                    && let Some(nt) = ctask.native.borrow().as_ref()
-                {
+                // Keep native immutable getppid() cache accurate after reparenting without
+                // borrowing another thread's `Task::native` RefCell.
+                if let Some(proc) = cg.native_proc.as_ref() {
                     let new_vppid = cg.pid_ns.vnr(reaper).unwrap_or(0) as u32;
-                    nt.proc().update_ppid(new_vppid);
+                    proc.update_ppid(new_vppid);
                 }
                 if cg.pgid != pgid && cg.sid == sid {
                     pgrps.push(cg.pgid);

@@ -1,5 +1,6 @@
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <android/hardware_buffer.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -115,6 +116,13 @@ static bool mappable(const struct gpu_mapper *m, uint64_t size, const uint8_t uu
 int appine_ahb_extract_dmabuf_fd(AHardwareBuffer *buffer, uint64_t size) {
     if (!buffer || size == 0)
         return -1;
+    long sc_page = sysconf(_SC_PAGESIZE);
+    size_t probe_len = sc_page >= 4096 ? (size_t)sc_page : 4096u;
+    uint64_t rem = size % probe_len;
+    if (rem != 0 && size > UINT64_MAX - (probe_len - rem))
+        return -1;
+    uint64_t min_len = rem != 0 ? size + (probe_len - rem) : size;
+
     int sv[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
         return -1;
@@ -138,30 +146,59 @@ int appine_ahb_extract_dmabuf_fd(AHardwareBuffer *buffer, uint64_t size) {
         .msg_control = cbuf.buf,
         .msg_controllen = sizeof(cbuf.buf),
     };
-    ssize_t n = recvmsg(sv[1], &msg, MSG_CMSG_CLOEXEC);
+    ssize_t n;
+    do {
+        n = recvmsg(sv[1], &msg, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
     close(sv[1]);
-    if (n <= 0)
+    if (n < 0)
         return -1;
 
+    // On EOF or truncated control data, drain and close any received fds without using them.
+    bool reject = (n == 0) || ((msg.msg_flags & MSG_CTRUNC) != 0);
+    const unsigned char *cbuf_start = (const unsigned char *)cbuf.buf;
+    size_t ctrl_len = msg.msg_controllen <= sizeof(cbuf.buf) ? msg.msg_controllen : sizeof(cbuf.buf);
+    msg.msg_controllen = ctrl_len;
+    const unsigned char *cbuf_end = cbuf_start + ctrl_len;
+
     int chosen = -1;
+    uint64_t chosen_len = UINT64_MAX;
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
         if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
             continue;
-        size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        int *fds = (int *)CMSG_DATA(cm);
+        if (cm->cmsg_len < CMSG_LEN(0))
+            continue;
+        const unsigned char *data = (const unsigned char *)CMSG_DATA(cm);
+        if (data < cbuf_start || data > cbuf_end)
+            continue;
+        size_t payload = cm->cmsg_len - CMSG_LEN(0);
+        size_t avail = (size_t)(cbuf_end - data);
+        if (payload > avail)
+            payload = avail;
+        size_t cnt = payload / sizeof(int);
         for (size_t i = 0; i < cnt; i++) {
-            int fd = fds[i];
+            int fd = -1;
+            memcpy(&fd, data + i * sizeof(int), sizeof(int));
             if (fd < 0)
                 continue;
-            if (chosen < 0) {
-                off_t len = lseek(fd, 0, SEEK_END);
-                if (len >= (off_t)size) {
-                    void *probe = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                    if (probe != MAP_FAILED) {
-                        munmap(probe, 4096);
-                        chosen = fd;
-                        continue;
-                    }
+            if (reject) {
+                close(fd);
+                continue;
+            }
+            off_t len = lseek(fd, 0, SEEK_END);
+            // Require backing size to cover the host-page-aligned mapping length; when gralloc
+            // sends multiple fds (e.g. data + metadata), prefer the closest match >= min_len
+            // (breaking ties in favor of the earlier handle fd).
+            if (len >= 0 && (uint64_t)len >= size && (uint64_t)len >= min_len &&
+                (chosen < 0 || (uint64_t)len < chosen_len)) {
+                void *probe = mmap(NULL, probe_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (probe != MAP_FAILED) {
+                    munmap(probe, probe_len);
+                    if (chosen >= 0)
+                        close(chosen);
+                    chosen = fd;
+                    chosen_len = (uint64_t)len;
+                    continue;
                 }
             }
             close(fd);
@@ -171,7 +208,7 @@ int appine_ahb_extract_dmabuf_fd(AHardwareBuffer *buffer, uint64_t size) {
 }
 
 int appine_gpu_export_dmabuf_fd(struct gpu_mapper *m, VkDeviceMemory memory, uint64_t size) {
-    if (!m || !m->device || !memory)
+    if (!m || !m->device || !memory || size == 0)
         return -1;
     PFN_vkGetMemoryAndroidHardwareBufferANDROID get =
         (PFN_vkGetMemoryAndroidHardwareBufferANDROID)vkGetDeviceProcAddr(
@@ -257,13 +294,17 @@ void *appine_gpu_map(struct gpu_mapper *m, int fd, uint64_t blob, uint64_t size,
         (void)fcntl(fd, F_ADD_SEALS, seals);
         int current = fcntl(fd, F_GET_SEALS);
         if (current < 0 || (current & seals) != seals || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-            st.st_size != (off_t)size)
+            st.st_size < 0 || (uint64_t)st.st_size != size)
             return NULL;
         void *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (base == MAP_FAILED)
             return NULL;
-        if (out_fd)
-            *out_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (out_fd) {
+            long sc_page = sysconf(_SC_PAGESIZE);
+            uint64_t host_page = sc_page >= 4096 ? (uint64_t)sc_page : 4096u;
+            if (size >= host_page && (size % host_page) == 0)
+                *out_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        }
         return base;
     }
     if (!blob || type != VIRGL_RESOURCE_FD_OPAQUE || !mappable(m, size, uuid, index, allocation))

@@ -391,13 +391,21 @@ pub(super) fn mmap(
         }
     }
     if cx.task.native_exec.get() {
+        // Unpopulated FUSE fill FDs rely on soft-MMU demand paging and must not be handed raw
+        // to the native helper.
+        if fuse_fill.is_some() {
+            return Err(Errno::ENODEV);
+        }
         let mut nb = cx.task.native.borrow_mut();
         if let Some(nt) = nb.as_mut() {
+            let shared_map = kind == flags::MAP_SHARED;
             let label_owned = label.map(|(name, ino)| (name.map(|n| n.to_vec()), ino));
             if let Some(mapping) = gpu_mapping {
                 let (host_fd, off) = mapping.backing_fd().ok_or(Errno::ENODEV)?;
+                let readonly_only = shared_map && deny_write;
                 nt.stage_map_fd(
                     host_fd,
+                    readonly_only,
                     addr,
                     len,
                     prot,
@@ -406,8 +414,49 @@ pub(super) fn mmap(
                     label_owned,
                     Some(mapping),
                 )?;
-            } else if let Some((host_fd, off, _may_write)) = file {
-                nt.stage_map_fd(host_fd, addr, len, prot, flags, off, label_owned, None)?;
+            } else if let Some((host_fd, off, may_write)) = file {
+                let readonly_only = shared_map && (!may_write || deny_write);
+                nt.stage_map_fd(
+                    host_fd,
+                    readonly_only,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    off,
+                    label_owned,
+                    None,
+                )?;
+            } else if shared_map && deny_write {
+                // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
+                // helper-local mprotect(PROT_WRITE) cannot escalate VM_MAYWRITE.
+                let aligned = len
+                    .checked_next_multiple_of(page_size)
+                    .ok_or(Errno::ENOMEM)?;
+                let mfd = appine_hal::memfd(c"appine-native-ro-zero").map_err(Errno)?;
+                let size = libc::off_t::try_from(aligned).map_err(|_| Errno::ENOMEM)?;
+                loop {
+                    if unsafe { libc::ftruncate(mfd.as_raw_fd(), size) } == 0 {
+                        break;
+                    }
+                    let err = std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::ENOMEM);
+                    if err != libc::EINTR {
+                        return Err(Errno(err));
+                    }
+                }
+                nt.stage_map_fd(
+                    mfd.as_raw_fd(),
+                    true,
+                    addr,
+                    len,
+                    prot,
+                    flags & !flags::MAP_ANONYMOUS,
+                    0,
+                    label_owned,
+                    None,
+                )?;
             } else {
                 nt.stage_map_anon(addr, len, prot, flags);
             }

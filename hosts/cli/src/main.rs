@@ -49,6 +49,7 @@ const USAGE: &str = "usage: appine-run [options] [--] <program> [args...]
   --tier 1             run in the dynamic binary translator (aarch64 Linux hosts only)
   --tier 2             run in the DBT with 32 GiB Direct Arena (4 KiB aarch64 Linux hosts only)
   --tier 3             run natively via libappine_native_guest.so with Tier 1 DBT fallback
+                       (aarch64 Linux hosts only)
   --native-guest <path>
                        path to libappine_native_guest.so (only valid with --tier 3)
   --rootfs <dir>       resolve <program> in the inode store at <dir>
@@ -68,7 +69,7 @@ const USAGE: &str = "usage: appine-run [options] [--] <program> [args...]
   --init               boot by /etc/inittab first (sysinit, wait, once entries; output in
                        /var/log/boot.log) and shut down by it when the program exits or
                        the guest asks to (reboot, halt, poweroff)
-  --stats              print Tier 1 / Tier 2 statistics to stderr on exit";
+  --stats              print Tier 1 / Tier 2 / Tier 3 statistics to stderr on exit";
 
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -278,7 +279,14 @@ fn main() -> ExitCode {
     let report = match result {
         Ok(report) => report,
         Err(err) => {
-            eprintln!("appine-run: {}: {err}", program.to_string_lossy());
+            match (&err, &options.native_guest) {
+                (RunError::TierUnavailable, Some(helper)) => eprintln!(
+                    "appine-run: {}: {err} (cannot use --native-guest {})",
+                    program.to_string_lossy(),
+                    helper.display()
+                ),
+                _ => eprintln!("appine-run: {}: {err}", program.to_string_lossy()),
+            }
             return match err {
                 RunError::Io(io) if io.kind() == ErrorKind::NotFound => ExitCode::from(127),
                 RunError::Exec(errno) if errno == Errno::ENOENT => ExitCode::from(127),
