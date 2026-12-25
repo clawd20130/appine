@@ -542,6 +542,31 @@ safe_copy_cstr_from_guest:
     ret
 .size safe_copy_cstr_from_guest, . - safe_copy_cstr_from_guest
 
+.global safe_copy_from_guest
+.hidden safe_copy_from_guest
+.type safe_copy_from_guest, %function
+safe_copy_from_guest:
+    mov  x3, #0
+1:
+    add  x5, x3, #8
+    cmp  x5, x2
+    b.hi 2f
+    ldr  x4, [x0, x3]
+    str  x4, [x1, x3]
+    mov  x3, x5
+    b    1b
+2:
+    cmp  x3, x2
+    b.hs 3f
+    ldrb w4, [x0, x3]
+    strb w4, [x1, x3]
+    add  x3, x3, #1
+    b    2b
+3:
+    mov  x0, #0
+    ret
+.size safe_copy_from_guest, . - safe_copy_from_guest
+
 /* long safe_copy_to_guest(uint64_t dst_va, const uint8_t *src, size_t len)
  * Copies len bytes from src into guest dst_va. Returns 0 on success, -1 on fault. */
 .global safe_copy_to_guest
@@ -550,16 +575,60 @@ safe_copy_cstr_from_guest:
 safe_copy_to_guest:
     mov  x3, #0
 1:
+    add  x5, x3, #8
+    cmp  x5, x2
+    b.hi 2f
+    ldr  x4, [x1, x3]
+    str  x4, [x0, x3]
+    mov  x3, x5
+    b    1b
+2:
     cmp  x3, x2
-    b.hs 2f
+    b.hs 3f
     ldrb w4, [x1, x3]
     strb w4, [x0, x3]
     add  x3, x3, #1
-    b    1b
-2:
+    b    2b
+3:
     mov  x0, #0
     ret
 .size safe_copy_to_guest, . - safe_copy_to_guest
+
+.global safe_probe_writable
+.hidden safe_probe_writable
+.type safe_probe_writable, %function
+safe_probe_writable:
+    cbz  x1, .Lprobe_fail
+    cmp  x1, #4096
+    b.hi .Lprobe_fail
+    add  x2, x0, x1
+    sub  x2, x2, #1
+    mov  x3, #4
+.Lprobe_first:
+    ldxrb w4, [x0]
+    stxrb w5, w4, [x0]
+    cbz  w5, .Lprobe_second_check
+    subs x3, x3, #1
+    b.ne .Lprobe_first
+    b    .Lprobe_fail
+.Lprobe_second_check:
+    eor  x4, x0, x2
+    lsr  x4, x4, #12
+    cbz  x4, .Lprobe_ok
+    mov  x3, #4
+.Lprobe_second:
+    ldxrb w4, [x2]
+    stxrb w5, w4, [x2]
+    cbz  w5, .Lprobe_ok
+    subs x3, x3, #1
+    b.ne .Lprobe_second
+.Lprobe_fail:
+    mov  x0, #-1
+    ret
+.Lprobe_ok:
+    mov  x0, #0
+    ret
+.size safe_probe_writable, . - safe_probe_writable
 
 .global uaccess_safe_end
 .hidden uaccess_safe_end

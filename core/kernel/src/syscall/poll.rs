@@ -109,7 +109,7 @@ pub(super) fn ppoll(
         raw_heap = vec![0u8; nfds * 8];
         &mut raw_heap
     };
-    cx.mm().read(UserSlice::new(fds, raw.len()), raw)?;
+    cx.read_user(UserSlice::new(fds, raw.len()), raw)?;
     // struct pollfd: fd, events, revents; negative fds are ignored
     let mut wanted_stack: [(Option<FileRef>, i16); SMALL_POLL] = [const { (None, 0) }; SMALL_POLL];
     let mut wanted_heap;
@@ -167,7 +167,7 @@ pub(super) fn ppoll(
         n += (ev != 0) as u64;
         out[6..8].copy_from_slice(&ev.to_le_bytes());
     }
-    cx.mm().write(UserSlice::new(fds, raw.len()), raw)?;
+    cx.write_user(UserSlice::new(fds, raw.len()), raw)?;
     r.map(|()| n)
 }
 

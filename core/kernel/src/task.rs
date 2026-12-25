@@ -314,6 +314,8 @@ pub(crate) struct Task {
     /// syscall on a native thread, preventing symlinks or submounts escaping OverlayFS from being
     /// inserted into `Shared::ovl_stat`.
     pub(crate) native_last_stat_ovl_mnt: Cell<Option<u64>>,
+    pub(crate) native_inline_active: Cell<bool>,
+    pub(crate) native_inline_io: std::cell::RefCell<crate::native::NativeInlineIo>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -430,6 +432,8 @@ impl Task {
             native_inline_path: std::cell::RefCell::new(None),
             native_last_stat_out: std::cell::RefCell::new(None),
             native_last_stat_ovl_mnt: Cell::new(None),
+            native_inline_active: Cell::new(false),
+            native_inline_io: std::cell::RefCell::new(crate::native::NativeInlineIo::default()),
             state: std::cell::RefCell::new(state),
         }))
     }

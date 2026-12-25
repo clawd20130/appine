@@ -1663,6 +1663,18 @@ impl<'a> Cx<'a> {
     /// below a grows-down mapping grows it first, as Linux's fault handler does for kernel accesses
     /// ([`Mm::grow_for`]).
     pub fn read_user(&self, src: UserSlice, dst: &mut [u8]) -> Result<(), Errno> {
+        if self.task.native_inline_active.get() && !dst.is_empty() {
+            let has_staged_out = {
+                let io = self.task.native_inline_io.borrow();
+                if io.out_cnt == 0 && io.try_read(src.addr, dst) {
+                    return Ok(());
+                }
+                io.out_cnt > 0
+            };
+            if has_staged_out {
+                self.flush_native_inline_out()?;
+            }
+        }
         let r = self.mm().read(src, dst);
         if r.is_err() && self.grow_for(src) {
             return self.mm().read(src, dst);
@@ -1673,11 +1685,48 @@ impl<'a> Cx<'a> {
     /// Writes guest memory as the kernel does (`copy_to_user`, [`Mm::write`]), growing grows-down
     /// mappings like [`Cx::read_user`].
     pub fn write_user(&self, dst: UserSlice, data: &[u8]) -> Result<(), Errno> {
+        if self.task.native_inline_active.get() && !data.is_empty() {
+            if self
+                .task
+                .native_inline_io
+                .borrow_mut()
+                .try_stage_write(dst.addr, data)
+            {
+                return Ok(());
+            }
+            self.flush_native_inline_out()?;
+        }
         let r = self.mm().write(dst, data);
         if r.is_err() && self.grow_for(dst) {
             return self.mm().write(dst, data);
         }
         r
+    }
+
+    pub(crate) fn flush_native_inline_out(&self) -> Result<(), Errno> {
+        if !self.task.native_inline_active.get() {
+            return Ok(());
+        }
+        let (slices, cnt, ptr) = {
+            let mut io = self.task.native_inline_io.borrow_mut();
+            io.in_cnt = 0;
+            if io.out_cnt == 0 {
+                return Ok(());
+            }
+            let out = (io.out_slices, io.out_cnt, io.out_ptr);
+            io.out_cnt = 0;
+            io.out_used = 0;
+            out
+        };
+        if !ptr.is_null() {
+            let mm = self.mm();
+            for s in &slices[..cnt as usize] {
+                let slice =
+                    unsafe { std::slice::from_raw_parts(ptr.add(s.off as usize), s.len as usize) };
+                mm.write(UserSlice::new(s.va, s.len as usize), slice)?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes `data` to guest memory at `addr` and returns how much was written: like Linux's
@@ -1984,6 +2033,7 @@ impl<'a> Cx<'a> {
         interest: u32,
         objects: Option<&[wake::Object]>,
     ) -> Result<(), Errno> {
+        self.flush_native_inline_out()?;
         let k = self.k.take().expect("BKL is held");
         self.task.sleeping.store(true, Ordering::SeqCst);
         let relock = Relock(self);
@@ -1997,6 +2047,7 @@ impl<'a> Cx<'a> {
     /// Runs `f` (host I/O that may block) with the BKL released. `f` must not access any kernel
     /// object: it is `Send`, so it cannot capture `Rc`, `RefCell` or references to them.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R + Send) -> R {
+        let _ = self.flush_native_inline_out();
         crate::cell::assert_none_held();
         self.task.sleeping.store(true, Ordering::SeqCst);
         drop(self.k.take());

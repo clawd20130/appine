@@ -17,17 +17,28 @@
 #include <stdint.h>
 
 /* ---- AArch64 Linux syscall numbers ---- */
+#define SYS_io_getevents    4
+#define SYS_getcwd          17
+#define SYS_epoll_pwait     22
+#define SYS_ioctl           29
+#define SYS_statfs          43
+#define SYS_fstatfs         44
 #define SYS_faccessat       48
 #define SYS_openat          56
 #define SYS_close           57
+#define SYS_getdents64      61
 #define SYS_read            63
 #define SYS_write           64
 #define SYS_pread64         67
+#define SYS_pwrite64        68
+#define SYS_pselect6        72
+#define SYS_ppoll           73
 #define SYS_readlinkat      78
 #define SYS_newfstatat      79
 #define SYS_fstat           80
 #define SYS_exit            93
 #define SYS_exit_group      94
+#define SYS_waitid          95
 #define SYS_set_tid_address 96
 #define SYS_futex           98
 #define SYS_set_robust_list 99
@@ -39,8 +50,10 @@
 #define SYS_sched_yield     124
 #define SYS_tgkill          131
 #define SYS_sigaltstack     132
+#define SYS_rt_sigsuspend   133
 #define SYS_rt_sigaction    134
 #define SYS_rt_sigprocmask  135
+#define SYS_rt_sigtimedwait 137
 #define SYS_rt_sigreturn    139
 #define SYS_prctl           167
 #define SYS_getcpu          168
@@ -52,6 +65,9 @@
 #define SYS_getgid          176
 #define SYS_getegid         177
 #define SYS_gettid          178
+#define SYS_accept          202
+#define SYS_sendto          206
+#define SYS_recvfrom        207
 #define SYS_sendmsg         211
 #define SYS_recvmsg         212
 #define SYS_brk             214
@@ -61,14 +77,23 @@
 #define SYS_mmap            222
 #define SYS_mprotect        226
 #define SYS_madvise         233
+#define SYS_accept4         242
+#define SYS_wait4           260
 #define SYS_seccomp         277
 #define SYS_membarrier      283
 #define SYS_statx           291
+#define SYS_io_pgetevents   292
 #define SYS_rseq            293
 #define SYS_clone3          435
 #define SYS_dup3            24
 #define SYS_close_range     436
 #define SYS_faccessat2      439
+#define SYS_epoll_pwait2    441
+
+#define WNOHANG                         1ULL
+#define IOCTL_VIRTGPU_EXECBUFFER        0x6442u
+#define IOCTL_VIRTGPU_RESOURCE_CREATE   0x644au
+#define IOCTL_SYNC_IOC_FILE_INFO        0x3e04u
 
 /* ---- Linux ABI constants ---- */
 #define PAGE_SIZE           4096ULL
@@ -313,7 +338,21 @@ extern const uint8_t uaccess_safe_start[] __attribute__((visibility("hidden")));
 extern const uint8_t uaccess_safe_end[] __attribute__((visibility("hidden")));
 extern void uaccess_fault_resume(void) __attribute__((visibility("hidden")));
 extern long safe_copy_cstr_from_guest(uint64_t src_va, uint8_t *dst, size_t max_len) __attribute__((visibility("hidden")));
+extern long safe_copy_from_guest(uint64_t src_va, uint8_t *dst, size_t len) __attribute__((visibility("hidden")));
 extern long safe_copy_to_guest(uint64_t dst_va, const uint8_t *src, size_t len) __attribute__((visibility("hidden")));
+extern long safe_probe_writable(uint64_t va, size_t len) __attribute__((visibility("hidden")));
+
+static inline uint64_t read_cntvct(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t read_cntfrq(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
 
 /* ---- Raw syscalls ---- */
 static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -429,6 +468,8 @@ static uint32_t g_mem_lock;
 static uint32_t g_ctrl_lock;
 static uint32_t g_fast_svc_enabled;
 static uint32_t g_memfd_exec_blocked;
+static uint64_t g_spin_active_ticks;
+static uint64_t g_spin_short_ticks;
 
 static uint64_t g_brk_start;
 static uint64_t g_brk_cur;
@@ -1150,21 +1191,26 @@ static void clone_child_entry(void *arg) {
     jump_guest_regs(&regs);
 }
 
-/* ---- Adaptive short-spin-then-futex RPC round-trip ---- */
-static void rpc_exchange(struct NativeSlot *slot) {
+static void rpc_exchange(struct NativeSlot *slot, uint64_t spin_ticks) {
     __atomic_store_n(&slot->state, SLOT_REQ_READY, __ATOMIC_RELEASE);
     if (__atomic_load_n(&slot->host_wait, __ATOMIC_ACQUIRE) != 0) {
         sc6(SYS_futex, (long)&slot->state, FUTEX_WAKE, 1, 0, 0, 0);
     }
 
     for (;;) {
-        /* Adaptive short spin (~25-40 us) for ~1.45 us syscall round-trips */
-        for (int i = 0; i < 2000; i++) {
-            if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
-                return;
-            }
-            __asm__ volatile("yield" ::: "memory");
+        if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
+            return;
         }
+        uint64_t deadline = read_cntvct() + spin_ticks;
+        do {
+            for (int i = 0; i < 64; i++) {
+                if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
+                    return;
+                }
+                __asm__ volatile("yield" ::: "memory");
+            }
+        } while (read_cntvct() < deadline);
+
         __atomic_store_n(&slot->guest_wait, 1, __ATOMIC_RELEASE);
         if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
             __atomic_store_n(&slot->guest_wait, 0, __ATOMIC_RELAXED);
@@ -1172,6 +1218,71 @@ static void rpc_exchange(struct NativeSlot *slot) {
         }
         sc6(SYS_futex, (long)&slot->state, FUTEX_WAIT, SLOT_REQ_READY, 0, 0, 0);
         __atomic_store_n(&slot->guest_wait, 0, __ATOMIC_RELAXED);
+        spin_ticks = g_spin_short_ticks;
+    }
+}
+
+static int guest_timespec_is_zero(uint64_t ts_va) {
+    if (ts_va == 0 || !in_guest_va(ts_va, 16)) return 0;
+    uint64_t ts[2];
+    return safe_copy_from_guest(ts_va, (uint8_t *)ts, 16) == 0 && ts[0] == 0 && ts[1] == 0;
+}
+
+static uint64_t spin_ticks_for_rpc(uint32_t op, uint64_t nr, uint64_t a2, uint64_t a3) {
+    if (op != RPC_SYSCALL) {
+        return g_spin_active_ticks;
+    }
+    switch (nr) {
+    case SYS_epoll_pwait:
+        return (a3 == 0) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_epoll_pwait2:
+        return guest_timespec_is_zero(a3) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_ppoll:
+        return guest_timespec_is_zero(a2) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_wait4:
+        return (a2 & WNOHANG) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_waitid:
+        return (a3 & WNOHANG) ? g_spin_active_ticks : g_spin_short_ticks;
+    case SYS_pselect6:
+    case SYS_rt_sigsuspend:
+    case SYS_rt_sigtimedwait:
+    case SYS_accept:
+    case SYS_accept4:
+    case SYS_io_getevents:
+    case SYS_io_pgetevents:
+        return g_spin_short_ticks;
+    default:
+        return g_spin_active_ticks;
+    }
+}
+
+static int push_inline_in(struct NativeSlot *slot, size_t *in_used, uint64_t va, size_t len) {
+    uint8_t idx = slot->inline_in_cnt;
+    if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 || len > NATIVE_INLINE_IN_MAX - *in_used) {
+        return -1;
+    }
+    if (!in_guest_va(va, len)) return -1;
+    size_t off = *in_used;
+    if (safe_copy_from_guest(va, slot->inline_in + off, len) != 0) return -1;
+    slot->inline_in_slices[idx].va = va;
+    slot->inline_in_slices[idx].off = (uint16_t)off;
+    slot->inline_in_slices[idx].len = (uint16_t)len;
+    slot->inline_in_slices[idx]._pad = 0;
+    slot->inline_in_cnt = (uint8_t)(idx + 1u);
+    *in_used = off + len;
+    return (int)off;
+}
+
+static void push_inline_out_cap(struct NativeSlot *slot, uint64_t va, size_t len) {
+    uint8_t idx = slot->inline_out_cap_cnt;
+    if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 || len > NATIVE_INLINE_OUT_MAX) return;
+    if (!in_guest_va(va, len)) return;
+    if (safe_probe_writable(va, len) == 0) {
+        slot->inline_out_caps[idx].va = va;
+        slot->inline_out_caps[idx].off = 0;
+        slot->inline_out_caps[idx].len = (uint16_t)len;
+        slot->inline_out_caps[idx]._pad = 0;
+        slot->inline_out_cap_cnt = (uint8_t)(idx + 1u);
     }
 }
 
@@ -1197,25 +1308,156 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     slot->aux0 = kick_restart;
     slot->inline_flags = 0;
     slot->inline_path_len = 0;
-    slot->inline_out_len = 0;
-    slot->inline_out_va = 0;
-    if (op == RPC_SYSCALL &&
-        (nr == SYS_faccessat || nr == SYS_openat || nr == SYS_readlinkat ||
-         nr == SYS_newfstatat || nr == SYS_statx || nr == SYS_faccessat2)) {
-        if (a1 >= NATIVE_GUEST_VA_MIN && a1 < NATIVE_GUEST_VA_LIMIT) {
-            uint64_t rem = NATIVE_GUEST_VA_LIMIT - a1;
-            size_t avail = (rem < NATIVE_INLINE_PATH_MAX) ? (size_t)rem : (size_t)NATIVE_INLINE_PATH_MAX;
-            long plen = safe_copy_cstr_from_guest(a1, slot->inline_path, avail);
-            if (plen >= 0 && plen < (long)NATIVE_INLINE_PATH_MAX) {
-                slot->inline_path_len = (uint16_t)plen;
-                slot->inline_flags = INLINE_FLAG_PATH_VALID;
+    slot->inline_in_cnt = 0;
+    slot->inline_out_cap_cnt = 0;
+    slot->inline_out_cnt = 0;
+    if (op == RPC_SYSCALL) {
+        size_t in_used = 0;
+        if (nr == SYS_faccessat || nr == SYS_openat || nr == SYS_readlinkat ||
+            nr == SYS_newfstatat || nr == SYS_statx || nr == SYS_faccessat2) {
+            if (a1 >= NATIVE_GUEST_VA_MIN && a1 < NATIVE_GUEST_VA_LIMIT) {
+                uint64_t rem = NATIVE_GUEST_VA_LIMIT - a1;
+                size_t avail = (rem < NATIVE_INLINE_PATH_MAX) ? (size_t)rem : (size_t)NATIVE_INLINE_PATH_MAX;
+                long plen = safe_copy_cstr_from_guest(a1, slot->inline_path, avail);
+                if (plen >= 0 && plen < (long)NATIVE_INLINE_PATH_MAX) {
+                    slot->inline_path_len = (uint16_t)plen;
+                    slot->inline_flags |= INLINE_FLAG_PATH_VALID;
+                }
             }
+        }
+        switch (nr) {
+        case SYS_read:
+        case SYS_pread64:
+        case SYS_getdents64:
+        case SYS_recvfrom:
+            push_inline_out_cap(slot, a1, (size_t)a2);
+            break;
+        case SYS_write:
+        case SYS_pwrite64:
+        case SYS_sendto:
+            push_inline_in(slot, &in_used, a1, (size_t)a2);
+            break;
+        case SYS_fstat:
+            push_inline_out_cap(slot, a1, 128);
+            break;
+        case SYS_newfstatat:
+            push_inline_out_cap(slot, a2, 128);
+            break;
+        case SYS_statx:
+            push_inline_out_cap(slot, a4, 256);
+            break;
+        case SYS_readlinkat:
+            push_inline_out_cap(slot, a2, (size_t)a3);
+            break;
+        case SYS_getcwd:
+            push_inline_out_cap(slot, a0, (size_t)a1);
+            break;
+        case SYS_statfs:
+        case SYS_fstatfs:
+            push_inline_out_cap(slot, a1, 120);
+            break;
+        case SYS_ppoll:
+            if (a1 > 0 && a1 <= 64) {
+                size_t bytes = (size_t)a1 * 8u;
+                push_inline_in(slot, &in_used, a0, bytes);
+                push_inline_out_cap(slot, a0, bytes);
+            }
+            break;
+        case SYS_sendmsg: {
+            int hdr_off = push_inline_in(slot, &in_used, a1, sizeof(struct k_msghdr));
+            if (hdr_off >= 0) {
+                struct k_msghdr mh;
+                __builtin_memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
+                if (mh.msg_iovlen == 1 && mh.msg_iov != 0) {
+                    int iv_off = push_inline_in(slot, &in_used, (uint64_t)(uintptr_t)mh.msg_iov, 16);
+                    if (iv_off >= 0) {
+                        uint64_t base = 0, ilen = 0;
+                        __builtin_memcpy(&base, slot->inline_in + iv_off, 8);
+                        __builtin_memcpy(&ilen, slot->inline_in + iv_off + 8, 8);
+                        if (ilen <= 1536) {
+                            push_inline_in(slot, &in_used, base, (size_t)ilen);
+                        }
+                    }
+                }
+                if (mh.msg_control != 0 && mh.msg_controllen <= 256) {
+                    push_inline_in(slot, &in_used, (uint64_t)(uintptr_t)mh.msg_control,
+                                   (size_t)mh.msg_controllen);
+                }
+            }
+            break;
+        }
+        case SYS_recvmsg: {
+            int hdr_off = push_inline_in(slot, &in_used, a1, sizeof(struct k_msghdr));
+            if (hdr_off >= 0) {
+                struct k_msghdr mh;
+                __builtin_memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
+                push_inline_out_cap(slot, a1, sizeof(struct k_msghdr));
+                if (mh.msg_iovlen == 1 && mh.msg_iov != 0) {
+                    int iv_off = push_inline_in(slot, &in_used, (uint64_t)(uintptr_t)mh.msg_iov, 16);
+                    if (iv_off >= 0) {
+                        uint64_t base = 0, ilen = 0;
+                        __builtin_memcpy(&base, slot->inline_in + iv_off, 8);
+                        __builtin_memcpy(&ilen, slot->inline_in + iv_off + 8, 8);
+                        if (ilen <= 3072) {
+                            push_inline_out_cap(slot, base, (size_t)ilen);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case SYS_ioctl: {
+            uint32_t dir = (uint32_t)((a1 >> 30) & 3u);
+            size_t sz = (size_t)((a1 >> 16) & 0x3fffu);
+            uint32_t tn = (uint32_t)(a1 & 0xffffu);
+            int req_off = -1;
+            if ((dir & 1u) != 0) {
+                req_off = push_inline_in(slot, &in_used, a2, sz);
+                if (req_off >= 0) {
+                    if (tn == IOCTL_VIRTGPU_EXECBUFFER && sz >= 28) {
+                        uint32_t clen = 0, handles = 0;
+                        uint64_t cptr = 0, hptr = 0;
+                        __builtin_memcpy(&clen, slot->inline_in + req_off + 4, 4);
+                        __builtin_memcpy(&cptr, slot->inline_in + req_off + 8, 8);
+                        __builtin_memcpy(&hptr, slot->inline_in + req_off + 16, 8);
+                        __builtin_memcpy(&handles, slot->inline_in + req_off + 24, 4);
+                        push_inline_in(slot, &in_used, cptr, clen);
+                        if (handles <= 64) {
+                            push_inline_in(slot, &in_used, hptr, (size_t)handles * 4u);
+                        }
+                    } else if (tn == IOCTL_VIRTGPU_RESOURCE_CREATE && sz >= 40) {
+                        uint32_t clen = 0;
+                        uint64_t cptr = 0;
+                        __builtin_memcpy(&clen, slot->inline_in + req_off + 28, 4);
+                        __builtin_memcpy(&cptr, slot->inline_in + req_off + 32, 8);
+                        push_inline_in(slot, &in_used, cptr, clen);
+                    }
+                }
+            }
+            if ((dir & 2u) != 0) {
+                push_inline_out_cap(slot, a2, sz);
+                if (tn == IOCTL_SYNC_IOC_FILE_INFO && req_off >= 0 && sz >= 56) {
+                    uint32_t nfences = 0;
+                    uint64_t fptr = 0;
+                    __builtin_memcpy(&nfences, slot->inline_in + req_off + 40, 4);
+                    __builtin_memcpy(&fptr, slot->inline_in + req_off + 48, 8);
+                    if (nfences > 0 && fptr != 0) {
+                        push_inline_out_cap(slot, fptr, 80);
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            break;
         }
     }
     save_regs_to_slot(slot, regs);
 
+    uint64_t spin_ticks = spin_ticks_for_rpc(op, nr, a2, a3);
     for (;;) {
-        rpc_exchange(slot);
+        rpc_exchange(slot, spin_ticks);
+        spin_ticks = g_spin_active_ticks;
         uint32_t action = slot->action;
         uint64_t ret = slot->ret;
         uint32_t aux_u32 = slot->aux_u32;
@@ -1230,12 +1472,18 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
             }
             if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) != 0) {
-                uint16_t olen = slot->inline_out_len;
-                uint64_t ova = slot->inline_out_va;
-                if (olen > 0 && olen <= NATIVE_INLINE_OUT_MAX) {
-                    if (!in_guest_va(ova, olen) ||
-                        safe_copy_to_guest(ova, slot->inline_out, olen) != 0) {
-                        ret = (uint64_t)(-EFAULT);
+                uint8_t ocnt = slot->inline_out_cnt;
+                if (ocnt > NATIVE_INLINE_MAX_SLICES) ocnt = NATIVE_INLINE_MAX_SLICES;
+                for (uint8_t i = 0; i < ocnt; i++) {
+                    uint64_t ova = slot->inline_out_slices[i].va;
+                    uint16_t ooff = slot->inline_out_slices[i].off;
+                    uint16_t olen = slot->inline_out_slices[i].len;
+                    if (olen > 0 && (uint32_t)ooff + (uint32_t)olen <= NATIVE_INLINE_OUT_MAX) {
+                        if (!in_guest_va(ova, olen) ||
+                            safe_copy_to_guest(ova, slot->inline_out + ooff, olen) != 0) {
+                            ret = (uint64_t)(-EFAULT);
+                            break;
+                        }
                     }
                 }
             }
@@ -1998,6 +2246,12 @@ static void guest_bootstrap_and_run(uint64_t hwcap, uint64_t hwcap2, uint64_t ho
     g_has_sme = (hwcap2 & HWCAP2_SME_BIT) ? 1u : 0u;
     g_thread_count = 1u;
     g_tls_unique = 1u;
+    uint64_t cntfrq = read_cntfrq();
+    if (cntfrq == 0) cntfrq = 19200000ULL;
+    g_spin_active_ticks = (cntfrq * 150ULL) / 1000000ULL;
+    g_spin_short_ticks = (cntfrq * 5ULL) / 1000000ULL;
+    if (g_spin_active_ticks < 64ULL) g_spin_active_ticks = 64ULL;
+    if (g_spin_short_ticks < 8ULL) g_spin_short_ticks = 8ULL;
 
     /* Die immediately if parent (Appine or Zygote) dies unexpectedly (cleared in forked children). */
     sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
@@ -2050,6 +2304,7 @@ static void guest_bootstrap_and_run(uint64_t hwcap, uint64_t hwcap2, uint64_t ho
             uint64_t seg_start = msg.vaddr & PAGE_MASK;
             uint64_t seg_end = page_up(msg.vaddr + msg.memsz);
             uint64_t seg_len = seg_end - seg_start;
+            /* Must set before patch_elf_exec_segment() runs during BOOT_CMD_MAP_SEG (before BOOT_CMD_GO). */
             if ((msg.aux0 & BOOT_GO_FLAG_FAST_SVC) != 0) {
                 g_fast_svc_enabled = 1u;
             }

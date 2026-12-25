@@ -11400,30 +11400,48 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
         len
     };
     let result = if len == 0 {
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        let r = appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW));
+        drop(f);
+        r
     } else if tmpfs.is_some() && !zero {
         // Reserve guest quota while leaving host holes sparse. On ext4, readahead into an
         // unwritten extent can make SEEK_DATA and overlay copy-up see an untouched page.
         if !keep && end > size {
             host.set_len(end).map_err(host_errno)?;
         }
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        let r = appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW));
+        drop(f);
+        r
+    } else if tmpfs.is_none() && !zero && mode == 0 && len >= 64 * 1024 {
+        let cloned = host.try_clone().map_err(host_errno)?;
+        drop(f);
+        cx.unlocked(move || {
+            appine_hal::fallocate(std::os::fd::AsRawFd::as_raw_fd(&cloned), 0, offset, len)
+        })
     } else {
-        appine_hal::fallocate(fd, mode as i32, offset, len)
+        let r = appine_hal::fallocate(fd, mode as i32, offset, len);
+        drop(f);
+        r
     };
+    let f = file.borrow();
+    let FileKind::Regular { file: host, .. } = &f.kind else {
+        unreachable!("checked Regular above");
+    };
+    let cur_host_size = host.metadata().map_err(host_errno)?.len();
+    let cur_size = cur_host_size.max(vfs.memfd_size(ino).unwrap_or(0));
     match result {
         Ok(()) => {}
         Err(e) if e == Errno::EOPNOTSUPP.0 => {
             if zero {
                 let zeros = vec![0u8; IO_CHUNK];
                 let mut pos = offset;
-                while pos < end.min(host_size) {
-                    let n = (end.min(host_size) - pos).min(IO_CHUNK as u64) as usize;
+                while pos < end.min(cur_host_size) {
+                    let n = (end.min(cur_host_size) - pos).min(IO_CHUNK as u64) as usize;
                     host.write_all_at(&zeros[..n], pos).map_err(host_errno)?;
                     pos += n as u64;
                 }
             }
-            if !keep && end > size {
+            if !keep && end > cur_size {
                 host.set_len(end).map_err(host_errno)?;
             }
         }
