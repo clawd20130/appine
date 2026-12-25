@@ -609,7 +609,12 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
         }
     } else {
         bool s1 = !m->simd && is_stolen(m->rt), s2 = !m->simd && is_stolen(m->rt2);
-        unsigned h1 = s1 ? T0 : m->rt, h2 = s2 ? T1 : m->rt2;
+        /* Because the host base is renamed to T2, hardware will not protect a non-stolen Rn
+         * overwritten by one half of a page-crossing LDP that faults on the other half. Stage
+         * Rt/Rt2 == Rn through T0/T1 and commit only after LDP succeeds. */
+        bool r1 = m->load && !m->simd && m->rn != 31 && !s1 && m->rt == m->rn;
+        bool r2 = m->load && !m->simd && m->rn != 31 && !s2 && m->rt2 == m->rn;
+        unsigned h1 = (s1 || r1) ? T0 : m->rt, h2 = (s2 || r2) ? T1 : m->rt2;
         if (!m->load) {
             if (s1)
                 emit_load_guest_cached(x, T0, m->rt);
@@ -620,10 +625,18 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
         dbt_record_arena_fault(x, pc, !m->load, 0, false);
         emit(x, m->final | imm7 | h2 << 10 | T2 << 5 | h1);
         if (m->load) {
-            if (s1)
+            if (s1) {
                 emit_store_guest_cached(x, T0, m->rt);
-            if (s2)
+            } else if (r1) {
+                emit(x, enc_mov(m->rt, T0));
+                dbt_tmp_kill(x, T0);
+            }
+            if (s2) {
                 emit_store_guest_cached(x, T1, m->rt2);
+            } else if (r2) {
+                emit(x, enc_mov(m->rt2, T1));
+                dbt_tmp_kill(x, T1);
+            }
         }
     }
 

@@ -1463,7 +1463,14 @@ impl DbtSpace {
     /// Creates a Direct-Arena-enabled instance (or takes a matching one from the pool) whose Tier 1
     /// loads/stores lower directly against `[arena_base, arena_base + 32 GiB)`. Passing `0` is
     /// identical to [`Self::new`] (soft-MMU).
-    pub fn new_with_arena(key: u64, regs: DbtRegs, arena_base: u64) -> Option<Arc<Self>> {
+    ///
+    /// # Safety
+    ///
+    /// When `arena_base != 0`, the caller must reserve 64 KiB `PROT_NONE` guard bands at
+    /// `[arena_base - 64 KiB, arena_base)` and `[arena_base + 32 GiB, arena_base + 32 GiB + 64 KiB)`
+    /// and keep the entire `[arena_base - 64 KiB, arena_base + 32 GiB + 64 KiB)` virtual address
+    /// span reserved for the lifetime of Tier 1 execution against this `DbtSpace`.
+    pub unsafe fn new_with_arena(key: u64, regs: DbtRegs, arena_base: u64) -> Option<Arc<Self>> {
         NonNull::new(unsafe { appine_dbt_new_arena(key, regs, arena_base) })
             .map(|raw| Arc::new(DbtSpace { raw, key, regs }))
     }

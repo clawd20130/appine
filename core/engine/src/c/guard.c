@@ -225,34 +225,6 @@ static void save_ucontext_fpsimd(struct appine_cpu *cpu, const ucontext_t *u)
     }
 }
 
-static void report_arena_miss(unsigned reason, uint64_t host_pc, uint64_t cache_start,
-                              uint64_t arena_base, uint64_t fault_addr, size_t nf,
-                              uint32_t word_off, uint32_t insn, uint32_t last_off)
-{
-    struct line l = {.n = 0};
-    put_str(&l, "appine: arena_miss r=");
-    put_num(&l, reason, 10);
-    put_str(&l, " pc=");
-    put_num(&l, host_pc, 16);
-    put_str(&l, " cs=");
-    put_num(&l, cache_start, 16);
-    put_str(&l, " off=");
-    put_num(&l, word_off, 16);
-    put_str(&l, " ab=");
-    put_num(&l, arena_base, 16);
-    put_str(&l, " fa=");
-    put_num(&l, fault_addr, 16);
-    put_str(&l, " nf=");
-    put_num(&l, nf, 10);
-    put_str(&l, " lo=");
-    put_num(&l, last_off, 16);
-    put_str(&l, " in=");
-    put_num(&l, insn, 16);
-    put_str(&l, "\n");
-    ssize_t r = write(2, l.buf, l.n);
-    (void)r;
-}
-
 /* Attempt to recover a synchronous SIGSEGV/SIGBUS from a direct-arena Tier 1 memory instruction.
  * Returns 1 (fault fields populated for APPINE_EXIT_FAULT), 2 (step one instruction in Tier 0),
  * or 0 (not a direct-arena fault: fall through to fatal APPINE_EXIT_HOST_FAULT). */
@@ -263,28 +235,16 @@ static int try_recover_arena_sigsegv(struct guard *g, int sig, const siginfo_t *
     if (!a || !cpu || !a->faults || !a->fault_count)
         return 0;
     uint64_t host_pc = ((const ucontext_t *)uc)->uc_mcontext.pc;
+    if (host_pc < a->cache_start || host_pc >= a->cache_end || ((host_pc - a->cache_start) & 3u))
+        return 0;
     uint64_t fault_host_addr = (uint64_t)(uintptr_t)info->si_addr;
-    size_t nf = atomic_load_explicit(a->fault_count, memory_order_acquire);
-    uint32_t last_off = nf ? a->faults[nf - 1].host_word_off : 0;
-    if (host_pc < a->cache_start || host_pc >= a->cache_end || ((host_pc - a->cache_start) & 3u)) {
-        report_arena_miss(2, host_pc, a->cache_start, a->arena_base, fault_host_addr, nf, 0, 0,
-                          last_off);
-        return 0;
-    }
-    uint32_t word_off = (uint32_t)((host_pc - a->cache_start) >> 2);
-    uint32_t insn = *(const uint32_t *)(uintptr_t)host_pc;
     if (fault_host_addr < a->arena_base - a->guard_bytes ||
-        fault_host_addr >= a->arena_base + a->arena_size + a->guard_bytes) {
-        report_arena_miss(3, host_pc, a->cache_start, a->arena_base, fault_host_addr, nf, word_off,
-                          insn, last_off);
+        fault_host_addr >= a->arena_base + a->arena_size + a->guard_bytes)
         return 0;
-    }
+    uint32_t word_off = (uint32_t)((host_pc - a->cache_start) >> 2);
     const struct appine_arena_fault_entry *e = find_arena_fault(a, word_off);
-    if (!e) {
-        report_arena_miss(4, host_pc, a->cache_start, a->arena_base, fault_host_addr, nf, word_off,
-                          insn, last_off);
+    if (!e)
         return 0;
-    }
 
     const ucontext_t *u = (const ucontext_t *)uc;
     uint32_t skip = a->stolen_mask | (uint32_t)e->borrow_mask;
@@ -296,12 +256,12 @@ static int try_recover_arena_sigsegv(struct guard *g, int sig, const siginfo_t *
     cpu->nzcv = u->uc_mcontext.pstate & UINT64_C(0xf0000000);
     if (cpu->dbt_fp_loaded)
         save_ucontext_fpsimd(cpu, u);
-    cpu->excl_size = 0;
     cpu->pc = e->guest_pc;
 
     if (sig == SIGSEGV && fault_host_addr >= a->arena_base &&
         fault_host_addr < a->arena_base + a->arena_size &&
         !(e->flags & ARENA_FAULT_FORCE_TIER0)) {
+        cpu->excl_size = 0;
         cpu->fault_addr = fault_host_addr - a->arena_base;
         cpu->fault_access =
             (e->flags & ARENA_FAULT_WRITE) ? APPINE_ACCESS_WRITE : APPINE_ACCESS_READ;
@@ -575,6 +535,7 @@ enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct ap
     g->armed = 1;
     enum appine_exit r = fn(ctx, cpu);
     g->armed = 0;
+    __atomic_signal_fence(__ATOMIC_RELEASE);
     g->arena = NULL;
     g->arena_cpu = NULL;
     return r;

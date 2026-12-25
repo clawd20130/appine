@@ -3814,6 +3814,18 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             clear_exclusive(c);
             return APPINE_EXIT_KICK;
         }
+        if (UNLIKELY(d->direct_arena_base && c->nwatch != 0)) {
+            /* Hardware watchpoints active: step via Tier 0 soft-MMU so watchpoints never miss
+             * without translating or installing new blocks on each step. */
+            patch_site = NULL;
+            appine_sync_dit(c);
+            enum appine_exit r = appine_interp_step(c);
+            if (r == APPINE_EXIT_CODE)
+                code_changed(t, c, c->fault_addr);
+            else if (r != APPINE_EXIT_NONE)
+                return r;
+            continue;
+        }
 
         /* Sample before lookup and execution: a block may be retired while still running,
          * before its old conditional side exit reaches the dispatcher. */
@@ -3952,7 +3964,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                 !(patch_shared && found)) {
                 uint32_t *link_target = target;
                 size_t tramp_before = d->used_words;
-                if (!d->direct_arena_base && !patch_forward && !patch_no_prof &&
+                if (!patch_forward && !patch_no_prof &&
                     (!publish_alone || !t->prep->fast_loop)) {
                     uint32_t *tramp = dbt_trace_trampoline_locked(
                         d, t, c->pc, code, patch_site,
@@ -4008,7 +4020,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             uint32_t *target = dbt_link_entry_target(d, code, patch_forward, patch_fp_live);
             if (patch_generation == t->generation && target != patch_site && !(patch_shared && found)) {
                 uint32_t *link_target = target;
-                if (!d->direct_arena_base && !patch_forward && !patch_no_prof) {
+                if (!patch_forward && !patch_no_prof) {
                     uint32_t *tramp = dbt_trace_maybe_trampoline(
                         t, c->pc, code, patch_site,
                         patch_retire_gen == retire_gen ? patch_branch_site : NULL, found);
@@ -4052,16 +4064,6 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             }
         }
 
-        if (UNLIKELY(d->direct_arena_base && c->nwatch != 0)) {
-            /* Hardware watchpoints active: step via Tier 0 soft-MMU so watchpoints never miss. */
-            appine_sync_dit(c);
-            enum appine_exit r = appine_interp_step(c);
-            if (r == APPINE_EXIT_CODE)
-                code_changed(t, c, c->fault_addr);
-            else if (r != APPINE_EXIT_NONE)
-                return r;
-            continue;
-        }
         if (!t->rs_prof_dirty && atomic_load_explicit(&d->prof_tramps, memory_order_relaxed) != 0)
             t->rs_prof_dirty = true;
         uint64_t reason = enter(c, code);
@@ -4159,6 +4161,17 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
     }
 }
 
+static enum appine_exit dbt_arena_tier0_step(void *ctx, struct appine_cpu *c)
+{
+    struct appine_dbt_thread *t = ctx;
+    enum appine_exit r = appine_interp_step(c);
+    if (r == APPINE_EXIT_CODE) {
+        code_changed(t, c, c->fault_addr);
+        return APPINE_EXIT_NONE;
+    }
+    return r;
+}
+
 enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *c)
 {
     struct appine_dbt *d = t->d;
@@ -4191,9 +4204,10 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
         r = appine_guard_run_arena(dbt_run, t, c, arena_ptr, &arena_status);
         if (UNLIKELY(arena_status == 2)) {
             /* Direct Arena guard-band underflow/overflow or forced Tier 0 recovery: step one
-             * instruction via Tier 0 to produce the exact 64-bit architectural fault or result. */
+             * instruction via Tier 0 inside the host fault guard to produce the exact 64-bit
+             * architectural fault or result without crashing on a repeated SIGBUS. */
             appine_sync_dit(c);
-            r = appine_interp_step(c);
+            r = appine_guard_run(dbt_arena_tier0_step, t, c);
             if (r == APPINE_EXIT_NONE)
                 continue;
             break;
