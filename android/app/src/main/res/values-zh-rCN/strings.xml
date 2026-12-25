@@ -264,13 +264,16 @@
     <string name="settings_tier">执行模式</string>
     <string name="tier_1">Tier 1：翻译执行（默认）</string>
     <string name="tier_2">Tier 2：直接内存映射（实验性，更快）</string>
+    <string name="tier_3">Tier 3：原生执行（实验性，最快）</string>
     <string name="tier_0">Tier 0：解释执行（较慢，用于排查问题）</string>
     <string name="tier_1_summary">翻译执行 · Tier 1</string>
     <string name="tier_2_summary">直接内存映射 · Tier 2（实验性）</string>
+    <string name="tier_3_summary">原生执行 · Tier 3（实验性）</string>
     <string name="tier_0_summary">解释执行 · Tier 0（较慢）</string>
     <string name="restart_title">重启？</string>
     <string name="restart_message">所有会话都会结束，系统将以新的执行模式重新启动。</string>
     <string name="tier_2_enable_message">所有会话都会结束，系统将开启实验性 Tier 2 并重新启动。支持情况因设备而异，可能出现异常。</string>
+    <string name="tier_3_enable_message">所有会话都会结束，系统将开启实验性 Tier 3 并重新启动。支持情况因设备而异，可能出现异常。</string>
     <string name="restart">重启</string>
 
     <string name="gpu_summary">实验性功能，支持情况因设备而异</string>

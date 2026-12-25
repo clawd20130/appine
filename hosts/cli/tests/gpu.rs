@@ -242,6 +242,7 @@ fn run_prime(mode: &str, dmabuf: bool) {
         appine_kernel::write_file(&store.0, "/prime", bytes, 0o755, true, 0, 0).unwrap();
         let options = MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.0.clone()),
             memory_limit: None,
             low_port_offset: None,

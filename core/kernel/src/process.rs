@@ -179,17 +179,25 @@ pub enum Tier {
     /// Tier 2: Tier 1 DBT with a 32 GiB hardware-sandboxed Direct Arena (only on 4 KiB-page
     /// aarch64 Linux hosts).
     DirectArena,
+    /// Tier 3: hybrid ARM64 native execution backend with Tier 1 DBT fallback.
+    Native,
 }
 
 impl Tier {
-    /// Whether this tier runs the dynamic binary translator (Tier 1 or Tier 2).
+    /// Whether this tier runs the dynamic binary translator (Tier 1, Tier 2, or Tier 3's DBT
+    /// fallback).
     pub const fn uses_dbt(self) -> bool {
-        matches!(self, Tier::Dbt | Tier::DirectArena)
+        matches!(self, Tier::Dbt | Tier::DirectArena | Tier::Native)
     }
 
     /// Whether this tier enables the 32 GiB Direct Arena memory backend (Tier 2).
     pub const fn uses_direct_arena(self) -> bool {
         matches!(self, Tier::DirectArena)
+    }
+
+    /// Whether this tier enables the ARM64 native execution backend (Tier 3).
+    pub const fn uses_native(self) -> bool {
+        matches!(self, Tier::Native)
     }
 }
 
@@ -198,6 +206,9 @@ impl Tier {
 pub struct RunOptions {
     /// Execution engine.
     pub tier: Tier,
+    /// Explicit path (or `<apk>!/<entry>` spec) to `libappine_native_guest.so` when running under
+    /// [`Tier::Native`]. When `None`, the helper is discovered beside the host library.
+    pub native_guest: Option<PathBuf>,
     /// Host directory of the inode store. When set, program paths are resolved as guest paths in
     /// the store; otherwise they are read as host paths, and the guest sees no filesystem at all.
     pub rootfs: Option<PathBuf>,
@@ -469,6 +480,10 @@ pub(crate) struct ThreadGroup {
     /// The leader's seccomp filter chain when it ended: as on Linux, released only when the
     /// process is reaped ([`crate::seccomp`]).
     pub leader_seccomp: Option<crate::seccomp::Chain>,
+    /// Native helper process backing this thread group under Tier 3, updated and read strictly
+    /// under the BKL so other threads (reparenting, `/proc/<pid>/uid_map`) never borrow a task's
+    /// thread-local `Task::native` `RefCell`.
+    pub(crate) native_proc: Option<std::sync::Arc<crate::native::NativeProc>>,
 }
 
 impl ThreadGroup {
@@ -536,6 +551,7 @@ impl ThreadGroup {
             leader_tracer: None,
             exit_tracer: None,
             leader_seccomp: None,
+            native_proc: None,
         }
     }
 }
@@ -1064,7 +1080,11 @@ pub(crate) fn finish_group(
     sem_undo: Option<Rc<crate::ipc::SemUndo>>,
 ) {
     let (tgid, pgid, sid) = {
-        let g = group.borrow();
+        let mut g = group.borrow_mut();
+        // Release the BKL-side NativeProc reference so a zombie waiting to be reaped never pins
+        // the helper process; the exiting thread still holds its own NativeThread until after BKL
+        // release so NativeProc::drop does not block under the BKL.
+        g.native_proc = None;
         (g.tgid, g.pgid, g.sid)
     };
     k.console_meta_changed();
@@ -1133,6 +1153,12 @@ pub(crate) fn finish_group(
                 cg.ppid = reaper;
                 cg.parent_thread = reaper_thread;
                 cg.exit_signal = Signal::CHLD.number();
+                // Keep native immutable getppid() cache accurate after reparenting without
+                // borrowing another thread's `Task::native` RefCell.
+                if let Some(proc) = cg.native_proc.as_ref() {
+                    let new_vppid = cg.pid_ns.vnr(reaper).unwrap_or(0) as u32;
+                    proc.update_ppid(new_vppid);
+                }
                 if cg.pgid != pgid && cg.sid == sid {
                     pgrps.push(cg.pgid);
                 }

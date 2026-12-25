@@ -1,6 +1,6 @@
 //! Host interface for a Venus render node. Each open file description owns one context.
 use std::any::Any;
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -80,4 +80,123 @@ pub unsafe trait Mapping: Send + Sync {
     fn base(&self) -> NonNull<u8>;
     /// Accessible bytes from the base.
     fn size(&self) -> usize;
+    /// Optional shareable host file descriptor and byte offset backing this mapping so the
+    /// native execution backend can `mmap(MAP_SHARED)` the exact same physical pages across
+    /// processes with zero copies.
+    ///
+    /// Host page-size contract: when returning `Some((fd, offset))`, `offset` must be aligned to
+    /// `appine_hal::page_size().max(4096)` and `fd` must cover at least
+    /// `[offset, offset + self.size().next_multiple_of(host_page))` so native `ACT_MAP_FD`
+    /// rounding to the host page size (e.g. 16 KiB) never fails with `EINVAL` or maps past EOF.
+    /// Return `None` (checked via [`valid_backing_fd`]) when the backing descriptor does not meet
+    /// these requirements.
+    fn backing_fd(&self) -> Option<(RawFd, u64)> {
+        None
+    }
+}
+
+/// Returns the backing byte size of a mappable host fd (`memfd`, regular file, or `dma-buf`).
+fn backing_fd_size(fd: RawFd) -> Option<u64> {
+    let st = appine_hal::fstat(fd).ok()?;
+    if st.st_size < 0 {
+        return None;
+    }
+    let size = st.st_size as u64;
+    // Regular files (including memfds) always report authoritative `st_size`. Non-regular fds such
+    // as dma-bufs on older kernels may report `st_size == 0` while exposing their length via
+    // `lseek(SEEK_END)`.
+    if size > 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+        return Some(size);
+    }
+    appine_hal::lseek(fd, 0, libc::SEEK_END).ok()
+}
+
+/// Checks whether `fd` at `offset` can safely back a `MAP_SHARED` host mapping of `len` bytes
+/// when the host rounds mapping lengths up to `host_page` bytes.
+pub(crate) fn valid_backing_fd_for_page(
+    fd: RawFd,
+    offset: u64,
+    len: usize,
+    host_page: usize,
+) -> bool {
+    if fd < 0 || len == 0 || host_page < 4096 || !host_page.is_power_of_two() {
+        return false;
+    }
+    if !offset.is_multiple_of(host_page as u64) {
+        return false;
+    }
+    let Some(mapped_len) = len.checked_next_multiple_of(host_page) else {
+        return false;
+    };
+    let Some(required_end) = offset.checked_add(mapped_len as u64) else {
+        return false;
+    };
+    backing_fd_size(fd).is_some_and(|size| size >= required_end)
+}
+
+/// Checks whether `fd` at `offset` satisfies the [`Mapping::backing_fd`] host-page alignment and
+/// backing-size contract for `len` bytes on the current host.
+pub fn valid_backing_fd(fd: RawFd, offset: u64, len: usize) -> bool {
+    let host_page = appine_hal::page_size().max(4096);
+    valid_backing_fd_for_page(fd, offset, len, host_page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn memfd_of(len: usize) -> std::fs::File {
+        let f = appine_hal::memfd(c"gpu-backing-test").expect("memfd");
+        f.set_len(len as u64).expect("set_len");
+        f
+    }
+
+    #[test]
+    fn valid_backing_fd_enforces_host_page_alignment_and_size() {
+        let f4k = memfd_of(4096);
+        let f16k = memfd_of(16384);
+        let f20k = memfd_of(20480);
+        let f32k = memfd_of(32768);
+
+        // 4 KiB host page accepts 4 KiB backing; 16 KiB host page rejects it to prevent past-EOF mmap.
+        assert!(valid_backing_fd_for_page(f4k.as_raw_fd(), 0, 4096, 4096));
+        assert!(!valid_backing_fd_for_page(f4k.as_raw_fd(), 0, 4096, 16384));
+
+        // 16 KiB backing covers a 4 KiB guest mapping at offset 0 on a 16 KiB host.
+        assert!(valid_backing_fd_for_page(f16k.as_raw_fd(), 0, 4096, 16384));
+        // Unaligned offset is rejected.
+        assert!(!valid_backing_fd_for_page(
+            f16k.as_raw_fd(),
+            4096,
+            4096,
+            16384
+        ));
+
+        // Sub-range at 16 KiB offset needs another full 16 KiB host page (32 KiB total).
+        assert!(!valid_backing_fd_for_page(
+            f20k.as_raw_fd(),
+            16384,
+            4096,
+            16384
+        ));
+        assert!(valid_backing_fd_for_page(
+            f32k.as_raw_fd(),
+            16384,
+            4096,
+            16384
+        ));
+
+        // Edge cases: non-seekable pipe, empty length, negative fd, and offset overflow.
+        let (r, _w) = appine_hal::pipe_nonblock().expect("pipe");
+        assert!(!valid_backing_fd_for_page(r.as_raw_fd(), 0, 4096, 4096));
+        assert!(!valid_backing_fd_for_page(f16k.as_raw_fd(), 0, 0, 4096));
+        assert!(!valid_backing_fd_for_page(-1, 0, 4096, 4096));
+        assert!(!valid_backing_fd_for_page(
+            f16k.as_raw_fd(),
+            u64::MAX - 4095,
+            4096,
+            4096
+        ));
+    }
 }

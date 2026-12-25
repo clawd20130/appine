@@ -554,6 +554,7 @@ fn machines_can_start_with_exception_reports_on() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Interpreter,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: None,
         low_port_offset: None,
@@ -584,6 +585,7 @@ fn console_tells_password_input() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Interpreter,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: None,
         low_port_offset: None,
@@ -640,6 +642,7 @@ fn console_tells_background_output() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Interpreter,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: None,
         low_port_offset: None,
@@ -1796,6 +1799,7 @@ fn oom_kills_are_reported_to_the_app() {
     let limit = 96 << 20;
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Dbt,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: Some(limit),
         low_port_offset: None,
@@ -2041,6 +2045,7 @@ fn low_ports_bind_the_real_port_or_elsewhere() {
         };
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.to_path_buf()),
             memory_limit: None,
             low_port_offset: None,
@@ -2099,6 +2104,7 @@ fn one_machine_runs_several_terminal_sessions() {
     for tier in [Tier::Interpreter, Tier::Dbt] {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.to_path_buf()),
             memory_limit: None,
             low_port_offset: None,
@@ -2254,6 +2260,7 @@ tty1::respawn:/sbin/getty 38400 tty1
     for tier in [Tier::Interpreter, Tier::Dbt] {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.to_path_buf()),
             memory_limit: None,
             low_port_offset: None,
@@ -2328,6 +2335,7 @@ fn files_app_changes_reach_inotify_watchers() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Dbt,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: None,
         low_port_offset: None,
@@ -2415,6 +2423,7 @@ fn files_app_writes_stay_out_of_clones() {
     assert_ok("1", &out);
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Dbt,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: None,
         low_port_offset: None,

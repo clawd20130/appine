@@ -264,13 +264,16 @@
     <string name="settings_tier">실행 모드</string>
     <string name="tier_1">Tier 1: 변환 실행(기본값)</string>
     <string name="tier_2">Tier 2: 직접 메모리 매핑(실험적, 더 빠름)</string>
+    <string name="tier_3">Tier 3: 네이티브 실행(실험적, 가장 빠름)</string>
     <string name="tier_0">Tier 0: 인터프리터 실행(느림, 문제 해결용)</string>
     <string name="tier_1_summary">변환 실행 · Tier 1</string>
     <string name="tier_2_summary">직접 메모리 매핑 · Tier 2(실험적)</string>
+    <string name="tier_3_summary">네이티브 실행 · Tier 3(실험적)</string>
     <string name="tier_0_summary">인터프리터 실행 · Tier 0(느림)</string>
     <string name="restart_title">다시 시작할까요?</string>
     <string name="restart_message">모든 세션이 종료되고 새 실행 모드로 시스템이 다시 시작됩니다.</string>
     <string name="tier_2_enable_message">모든 세션이 종료되고 실험적 Tier 2를 켜고 시스템이 다시 시작됩니다. 기기에 따라 지원 여부가 다르며 오류가 발생할 수 있습니다.</string>
+    <string name="tier_3_enable_message">모든 세션이 종료되고 실험적 Tier 3을 켜고 시스템이 다시 시작됩니다. 기기에 따라 지원 여부가 다르며 오류가 발생할 수 있습니다.</string>
     <string name="restart">다시 시작</string>
 
     <string name="gpu_summary">실험적 기능이며 기기에 따라 지원 여부가 다릅니다</string>

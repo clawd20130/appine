@@ -3040,7 +3040,11 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
     let ns = ps.pid_ns(mnt);
     let s = match node {
         Global(g) => match g {
-            self::Global::Cpuinfo => cpuinfo(),
+            self::Global::Cpuinfo => {
+                let native =
+                    crate::task::current().is_some_and(|(t, _)| t.native_exec.get());
+                cpuinfo(native)
+            }
             self::Global::Meminfo => meminfo(),
             self::Global::Vmstat => {
                 vmstat(appine_hal::host_vmstat(), &appine_hal::host_meminfo())
@@ -3997,6 +4001,9 @@ fn limits(rlimits: &[(u64, u64); crate::process::RLIM_NLIMITS]) -> String {
 fn maps(vfs: &Vfs, task: &Task) -> String {
     let res = task.res.borrow();
     let mm = res.mm.borrow();
+    if let Some(host_pid) = mm.native_pid() {
+        return crate::native::read_proc_maps(host_pid, &mm);
+    }
     let fuse_paths = crate::vfs::fuse::mapped_paths(&mm);
     mm.regions()
         .iter()
@@ -5003,9 +5010,14 @@ fn named_hwcaps(names: &'static [&'static str], caps: u64) -> impl Iterator<Item
         .map(|(_, name)| *name)
 }
 
-fn cpuinfo() -> String {
-    let features: Vec<&str> = named_hwcaps(&HWCAP_NAMES, appine_engine::guest_hwcap())
-        .chain(named_hwcaps(&HWCAP2_NAMES, appine_engine::guest_hwcap2()))
+fn cpuinfo(native: bool) -> String {
+    let (hwcap, hwcap2) = if native {
+        (crate::native::host_hwcap(), crate::native::host_hwcap2())
+    } else {
+        (appine_engine::guest_hwcap(), appine_engine::guest_hwcap2())
+    };
+    let features: Vec<&str> = named_hwcaps(&HWCAP_NAMES, hwcap)
+        .chain(named_hwcaps(&HWCAP2_NAMES, hwcap2))
         .collect();
     let midr = appine_engine::guest_midr();
     let mut s = String::new();
@@ -6530,6 +6542,33 @@ fn write_id_map(
     }
     let kernel = new.lower_to_kernel(&parent_map)?;
     *map.borrow_mut() = kernel;
+    // Keep native helper Fast-SVC ID caches coherent for processes in this user namespace
+    // without touching any task's thread-local `Task::native` RefCell.
+    for grp in k.groups.values() {
+        let g = grp.borrow();
+        let Some(proc) = g.native_proc.as_ref() else {
+            continue;
+        };
+        let in_ns = g.cred.user_ns.id == ns.id
+            || g.threads.iter().any(|tid| {
+                k.tasks
+                    .get(tid)
+                    .is_some_and(|t| t.cred.borrow().user_ns.id == ns.id)
+            });
+        if in_ns {
+            if g.threads.len() == 1 && g.cred.user_ns.id == ns.id {
+                let c = &g.cred;
+                proc.update_creds(
+                    c.uid_out(c.ruid),
+                    c.uid_out(c.euid),
+                    c.gid_out(c.rgid),
+                    c.gid_out(c.egid),
+                );
+            } else {
+                proc.disable_id_cache();
+            }
+        }
+    }
     // Cached user-namespace uid/gid translations in `syscall::fast` depend on uid_map/gid_map.
     k.fast_changed();
     Ok(())

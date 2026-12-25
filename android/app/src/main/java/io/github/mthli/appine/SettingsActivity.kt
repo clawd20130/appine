@@ -912,7 +912,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private fun onTier() {
         val s = service ?: return
-        val tiers = tierOptions(Settings.isTier2Supported())
+        val tiers = tierOptions(Settings.isTier2Supported(), Settings.isTier3Supported())
         val labels = Array(tiers.size) { getString(tierLabelRes(tiers[it])) }
         val checked = tiers.indexOf(s.tier).coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
@@ -963,23 +963,35 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             "application/octet-stream",
         )
 
-        internal fun tierOptions(tier2Supported: Boolean): IntArray =
-            if (tier2Supported) intArrayOf(1, 2, 0) else intArrayOf(1, 0)
+        internal fun tierOptions(
+            tier2Supported: Boolean,
+            tier3Supported: Boolean = true,
+        ): IntArray = buildList {
+            add(1)
+            if (tier2Supported) add(2)
+            if (tier3Supported) add(3)
+            add(0)
+        }.toIntArray()
 
         internal fun tierLabelRes(tier: Int): Int = when (tier) {
             0 -> R.string.tier_0
             2 -> R.string.tier_2
+            3 -> R.string.tier_3
             else -> R.string.tier_1
         }
 
         internal fun tierSummaryRes(tier: Int): Int = when (tier) {
             0 -> R.string.tier_0_summary
             2 -> R.string.tier_2_summary
+            3 -> R.string.tier_3_summary
             else -> R.string.tier_1_summary
         }
 
-        internal fun tierRestartMessageRes(tier: Int): Int =
-            if (tier == 2) R.string.tier_2_enable_message else R.string.restart_message
+        internal fun tierRestartMessageRes(tier: Int): Int = when (tier) {
+            2 -> R.string.tier_2_enable_message
+            3 -> R.string.tier_3_enable_message
+            else -> R.string.restart_message
+        }
 
         internal fun gpuDmabufEnabled(
             running: Boolean,

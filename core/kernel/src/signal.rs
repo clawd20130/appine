@@ -851,6 +851,7 @@ pub(crate) fn wake(task: &Task) {
     // SAFETY: a thread is removed from kernel.tasks (with the BKL held) before its Cpu is
     // destroyed, and the BKL is held here too
     unsafe { task.sync.kicker.kick() };
+    task.sync.kick_native();
     crate::kernel::signal_later(&task.event);
 }
 
@@ -1127,6 +1128,19 @@ pub(crate) fn interrupted(cx: &Cx<'_>) -> bool {
 ///
 /// `syscall` true means a syscall has just been handled and x0 is its return value.
 pub(crate) fn deliver(cx: &mut Cx<'_>, cpu: &mut Cpu, syscall: bool) -> Flow {
+    if cx
+        .task
+        .native
+        .borrow()
+        .as_ref()
+        .is_some_and(|nt| nt.has_pending_action())
+    {
+        // A native syscall staged a PendingAction (ACT_MAP_FD / ACT_MAP_ANON / ACT_CLONE_THREAD)
+        // whose actual guest return value or child thread is produced by the helper. Defer signal
+        // delivery until `native::run_loop` finishes the helper handshake so signals are neither
+        // dropped nor delivered with a placeholder x0.
+        return Flow::Continue;
+    }
     // (restart code, pc after the syscall): first set up for "re-execute", then changed back to
     // EINTR by the rules when there is a handler. As in Linux's do_signal, this is done before
     // checking whether the thread was killed: a killed thread stops on the svc with x0 holding the
@@ -1653,6 +1667,23 @@ fn setup_frame(
     }
     let record = top.checked_sub(FRAME_RECORD as u64).ok_or(Errno::EFAULT)? & !15;
     let frame = record.checked_sub(FRAME_SIZE as u64).ok_or(Errno::EFAULT)?;
+    let is_native = cx.mm().is_native();
+    let restorer = if act.flags & sa::RESTORER != 0 {
+        act.restorer
+    } else if is_native {
+        crate::native::SIGRET_STUB_VA
+    } else {
+        cx.mm().vdso + crate::vdso::sigreturn_offset()
+    };
+    if is_native {
+        let limit = crate::native::GUEST_VA_LIMIT;
+        let frame_end = frame
+            .checked_add((FRAME_SIZE + FRAME_RECORD) as u64)
+            .ok_or(Errno::EFAULT)?;
+        if act.handler >= limit || restorer >= limit || frame_end > limit {
+            return Err(Errno::EFAULT);
+        }
+    }
 
     let mut b = vec![0u8; FRAME_SIZE + FRAME_RECORD];
     b[..128].copy_from_slice(&info.encode(sig));
@@ -1697,11 +1728,6 @@ fn setup_frame(
     if alt.flags & ss::AUTODISARM != 0 {
         cx.t.altstack = AltStack::default();
     }
-    let restorer = if act.flags & sa::RESTORER != 0 {
-        act.restorer
-    } else {
-        cx.mm().vdso + crate::vdso::sigreturn_offset()
-    };
     st.x[0] = sig.number() as u64;
     if act.flags & sa::SIGINFO != 0 {
         st.x[1] = frame;
@@ -1789,13 +1815,20 @@ fn restore_frame(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Result<(), Errno> {
         off += size;
     }
     let fp = fpsimd.ok_or(Errno::EINVAL)?;
+    let new_sp = r64(&b, SP);
+    let new_pc = r64(&b, PC);
+    if cx.mm().is_native()
+        && (new_pc >= crate::native::GUEST_VA_LIMIT || new_sp >= crate::native::GUEST_VA_LIMIT)
+    {
+        return Err(Errno::EFAULT);
+    }
 
     let st = cpu.state_mut();
     for (i, x) in st.x.iter_mut().enumerate() {
         *x = r64(&b, REGS + 8 * i);
     }
-    st.sp = r64(&b, SP);
-    st.pc = r64(&b, PC);
+    st.sp = new_sp;
+    st.pc = new_pc;
     crate::ptrace::set_pstate(st, pstate);
     st.fpsr = r32(&b, fp + 8) as u64;
     st.fpcr = u64::from(r32(&b, fp + 12)) & appine_engine::fpcr_write_mask();
@@ -2344,6 +2377,167 @@ mod tests {
         restore_frame(&mut cx, &mut cpu).unwrap();
         assert_eq!(cpu.state().fpcr, appine_engine::fpcr_write_mask());
         assert_eq!(cpu.state().fpsr, 0x1f);
+    }
+
+    #[test]
+    fn native_signal_frame_enforces_guest_va_limit() {
+        use crate::kernel::{Cx, Shared};
+        use std::sync::Arc;
+
+        let limit = crate::native::GUEST_VA_LIMIT;
+        let shared = Arc::new(Shared::new(Kernel::new(crate::process::Tier::Interpreter)));
+        let mut k = shared.lock();
+        let group = Rc::new(RefCell::new(ThreadGroup::new(
+            21,
+            1,
+            Rc::new(RefCell::new(SigHandlers::default())),
+        )));
+        k.groups.insert(21, group.clone());
+        let (mut cpus, tasks) = spawn_test_tasks(&mut k, &group, &[(21, 0)]);
+        let mut cpu = cpus.pop().unwrap();
+        let task = tasks.into_iter().next().unwrap();
+        let mut state = task.state.borrow_mut();
+
+        // Mark Mm as native pointing at our own process so vm_read/vm_write work on a low page.
+        state.mm.borrow_mut().set_native(std::process::id() as i32);
+
+        let page = crate::native::host_page_size() as usize;
+        let map_len = (2 * page).max(16384);
+        let ptr = unsafe {
+            libc::mmap(
+                0x2100_0000usize as *mut libc::c_void,
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        struct UnmapGuard(*mut libc::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.0, self.1);
+                }
+            }
+        }
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let _unmap = UnmapGuard(ptr, map_len);
+        let base = ptr as u64;
+        assert!(base + (map_len as u64) <= limit);
+
+        let mut cx = Cx::new(&shared, k, &task, &mut state);
+        cpu.state_mut().sp = base + map_len as u64;
+        cpu.state_mut().pc = base + 0x10;
+
+        // 1. setup_frame rejects handler >= GUEST_VA_LIMIT.
+        let bad_handler = SigAction {
+            handler: limit,
+            flags: 0,
+            restorer: 0,
+            mask: 0,
+            immutable: false,
+        };
+        assert_eq!(
+            setup_frame(
+                &mut cx,
+                &mut cpu,
+                Signal::USR1,
+                &SigInfo::kernel(),
+                &bad_handler,
+                0
+            ),
+            Err(Errno::EFAULT)
+        );
+
+        // 2. setup_frame rejects SA_RESTORER restorer >= GUEST_VA_LIMIT.
+        let bad_restorer = SigAction {
+            handler: base + 0x20,
+            flags: sa::RESTORER,
+            restorer: limit + 0x1000,
+            mask: 0,
+            immutable: false,
+        };
+        assert_eq!(
+            setup_frame(
+                &mut cx,
+                &mut cpu,
+                Signal::USR1,
+                &SigInfo::kernel(),
+                &bad_restorer,
+                0
+            ),
+            Err(Errno::EFAULT)
+        );
+
+        // 3. setup_frame rejects sp >= GUEST_VA_LIMIT.
+        cpu.state_mut().sp = limit + 0x4000;
+        let good_act = SigAction {
+            handler: base + 0x20,
+            flags: sa::RESTORER,
+            restorer: base + 0x40,
+            mask: 0,
+            immutable: false,
+        };
+        assert_eq!(
+            setup_frame(
+                &mut cx,
+                &mut cpu,
+                Signal::USR1,
+                &SigInfo::kernel(),
+                &good_act,
+                0
+            ),
+            Err(Errno::EFAULT)
+        );
+
+        // 4. Valid setup_frame succeeds below GUEST_VA_LIMIT.
+        cpu.state_mut().sp = base + map_len as u64;
+        setup_frame(
+            &mut cx,
+            &mut cpu,
+            Signal::USR1,
+            &SigInfo::kernel(),
+            &good_act,
+            0,
+        )
+        .unwrap();
+        assert_eq!(cpu.state().pc, base + 0x20);
+        assert_eq!(cpu.state().x[30], base + 0x40);
+
+        // 5. restore_frame rejects ucontext.pc >= GUEST_VA_LIMIT and ucontext.sp >= GUEST_VA_LIMIT.
+        let frame = base + 0x100;
+        let mut buf = vec![0u8; FRAME_SIZE];
+        w32(&mut buf, RESERVED, FPSIMD_MAGIC);
+        w32(&mut buf, RESERVED + 4, FPSIMD_SIZE as u32);
+
+        w64(&mut buf, PC, limit);
+        w64(&mut buf, SP, base + 0x2000);
+        cx.mm()
+            .write(UserSlice::new(frame, buf.len()), &buf)
+            .unwrap();
+        cpu.state_mut().sp = frame;
+        let prev_pc = cpu.state().pc;
+        assert_eq!(restore_frame(&mut cx, &mut cpu), Err(Errno::EFAULT));
+        assert_eq!(cpu.state().pc, prev_pc);
+
+        w64(&mut buf, PC, base + 0x10);
+        w64(&mut buf, SP, limit);
+        cx.mm()
+            .write(UserSlice::new(frame, buf.len()), &buf)
+            .unwrap();
+        assert_eq!(restore_frame(&mut cx, &mut cpu), Err(Errno::EFAULT));
+        assert_eq!(cpu.state().sp, frame);
+
+        // 6. Valid restore_frame (< GUEST_VA_LIMIT) succeeds.
+        w64(&mut buf, PC, base + 0x10);
+        w64(&mut buf, SP, base + 0x2000);
+        cx.mm()
+            .write(UserSlice::new(frame, buf.len()), &buf)
+            .unwrap();
+        restore_frame(&mut cx, &mut cpu).unwrap();
+        assert_eq!(cpu.state().pc, base + 0x10);
+        assert_eq!(cpu.state().sp, base + 0x2000);
     }
 
     #[test]

@@ -1173,10 +1173,16 @@ mod tests {
 
         assert!(!Tier::Interpreter.uses_dbt());
         assert!(!Tier::Interpreter.uses_direct_arena());
+        assert!(!Tier::Interpreter.uses_native());
         assert!(Tier::Dbt.uses_dbt());
         assert!(!Tier::Dbt.uses_direct_arena());
+        assert!(!Tier::Dbt.uses_native());
         assert!(Tier::DirectArena.uses_dbt());
         assert!(Tier::DirectArena.uses_direct_arena());
+        assert!(!Tier::DirectArena.uses_native());
+        assert!(Tier::Native.uses_dbt());
+        assert!(!Tier::Native.uses_direct_arena());
+        assert!(Tier::Native.uses_native());
         assert_eq!(
             is_supported(),
             appine_engine::Dbt::is_supported() && host_page_eligible()
@@ -1721,6 +1727,7 @@ mod tests {
                 in_guest: AtomicBool::new(false),
                 kicker: cpu.kicker(),
                 entry: crate::task::KernelEntry::default(),
+                native_host_ids: std::sync::atomic::AtomicU64::new(0),
             });
             mm.write_force(addr, &[0x55, 0x66, 0x77, 0x88], &sync)
                 .unwrap();

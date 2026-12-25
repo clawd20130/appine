@@ -48,6 +48,9 @@ use crate::watchdog::Watchdog;
 pub struct MachineOptions {
     /// The execution engine.
     pub tier: Tier,
+    /// Explicit path (or `<apk>!/<entry>` spec) to `libappine_native_guest.so` when running under
+    /// [`Tier::Native`]. When `None`, the helper is discovered beside the host library.
+    pub native_guest: Option<PathBuf>,
     /// The host directory of the inode store. When set, program paths are resolved as guest paths
     /// in the store; otherwise they are read as host paths and the guest sees no filesystem at all.
     pub rootfs: Option<PathBuf>,
@@ -155,6 +158,13 @@ impl Machine {
         if options.tier.uses_direct_arena() && !crate::direct_arena::is_supported() {
             return Err(RunError::TierUnavailable);
         }
+        let native_guest = if options.tier.uses_native() {
+            let launch = crate::native::resolve_helper_launch(options.native_guest.as_deref())
+                .ok_or(RunError::TierUnavailable)?;
+            Some(Arc::new(launch))
+        } else {
+            None
+        };
         let vfs = match &options.rootfs {
             Some(dir) => Some(Rc::new(
                 Vfs::open_with_devices(dir, gpu.is_some(), audio.is_some(), display.is_some())
@@ -184,6 +194,7 @@ impl Machine {
                     )));
                 }
             }
+            k.native_guest = native_guest;
             k.vfs = vfs;
             k.gpu = gpu;
             k.audio = audio.map(crate::audio::AudioCard::new);
@@ -329,25 +340,6 @@ impl Machine {
             stack_limit: loader::STACK_SIZE,
             arg_limit: loader::arg_limit(loader::STACK_SIZE),
         };
-        let mut mm = Mm::new();
-        mm.share_files(&k.file_maps);
-        let mut read_interp = |p: &[u8]| match &vfs {
-            Some(vfs) => read_executable(vfs, &offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p),
-            None => Err(Errno::ENOENT),
-        };
-        let image = loader::load_with_arena(
-            &mut mm,
-            &file,
-            &args,
-            k.tier.uses_direct_arena(),
-            &mut read_interp,
-        )
-        .map_err(RunError::Load)?;
-        if image.doomed {
-            return Err(RunError::Load(loader::LoadError::Malformed(
-                "program image cannot be mapped",
-            )));
-        }
         let walked = vfs.as_ref().and_then(|vfs| {
             vfs.walk(
                 &offline,
@@ -367,6 +359,60 @@ impl Machine {
         };
         let exe: Rc<[u8]> =
             Rc::from(real.unwrap_or_else(|| crate::vfs::normalize(&[b"/", program].concat())));
+        let read_interp = |p: &[u8]| match &vfs {
+            Some(vfs) => read_executable(vfs, &offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p),
+            None => Err(Errno::ENOENT),
+        };
+        let prepared = loader::prepare(&file, &mut |path, _| read_interp(path), &mut 0)
+            .map_err(RunError::Load)?;
+        let tid = k.alloc_tid().map_err(io_err)?;
+        let tier = k.tier;
+        let native_reservation =
+            crate::native::reserve_for_exec(tier, k.native_guest.as_ref(), envp, &exe, None);
+        let (mut mm, image, spawned_native) = {
+            let mut spawned_native = None;
+            if let Some((reservation, helper)) = native_reservation {
+                let native_ids = [tid as u32, INIT as u32, 0, 0, 0, 0];
+                let fast_svc = crate::native::fast_svc_enabled(envp);
+                drop(k);
+                let spawned_res = crate::native::spawn_and_load(
+                    &prepared,
+                    &args,
+                    tid,
+                    native_ids,
+                    fast_svc,
+                    reservation,
+                    &helper,
+                );
+                k = self.shared.lock();
+                match spawned_res {
+                    Ok(spawned) => spawned_native = Some(spawned),
+                    Err(e) => {
+                        crate::debug::log(format_args!(
+                            "native_exec: spawn_and_load failed ({e}); falling back to DBT"
+                        ));
+                    }
+                }
+            }
+            if let Some(spawned) = spawned_native {
+                let (mm, image) = Mm::from_native_spawn(&spawned);
+                (mm, image, Some(spawned))
+            } else {
+                let mut mm = Mm::new();
+                mm.share_files(&k.file_maps);
+                let image =
+                    loader::load_prepared(&mut mm, &prepared, &args, tier.uses_direct_arena())
+                        .map_err(RunError::Load)?;
+                (mm, image, None)
+            }
+        };
+        if image.doomed {
+            drop(k);
+            drop(spawned_native);
+            return Err(RunError::Load(loader::LoadError::Malformed(
+                "program image cannot be mapped",
+            )));
+        }
         let ino_of = |p: &[u8]| {
             vfs.as_ref()
                 .and_then(|vfs| {
@@ -391,9 +437,12 @@ impl Machine {
         // group sharing translations)
         mm.exe = Some(ino_of(program)).filter(|&ino| ino != 0);
 
-        let tid = k.alloc_tid().map_err(io_err)?;
+        // Keep an extra Arc<NativeProc> outside the BKL error paths so a failed spawn drops the
+        // helper process (and runs waitpid) strictly after releasing the BKL.
+        let keep_native = spawned_native.as_ref().map(|s| s.proc.clone());
         let mut group = ThreadGroup::new(tid, INIT, Rc::new(RefCell::new(SigHandlers::default())));
         group.pid_ns = k.pid_ns_of(INIT);
+        group.native_proc = keep_native.clone();
         group.exe = Some(Rc::new(crate::process::ExeFile::new(
             exe.clone(),
             walked,
@@ -410,7 +459,16 @@ impl Machine {
             Stdio::Host => FdTable::with_host_stdio(),
             Stdio::Console(id) => {
                 let attached = k.consoles.get(&id).is_some_and(|c| c.attached);
-                let (slave, tty) = terminal::attach(&mut k, id, tid).map_err(RunError::Console)?;
+                let (slave, tty) = match terminal::attach(&mut k, id, tid) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(group);
+                        drop(k);
+                        drop(spawned_native);
+                        drop(keep_native);
+                        return Err(RunError::Console(e));
+                    }
+                };
                 console = Some((id, attached));
                 group.ctty = Some(tty);
                 let mut table = FdTable::new();
@@ -455,14 +513,20 @@ impl Machine {
             sem_undo: Rc::new(crate::ipc::SemUndo::new()),
         };
         let ns = k.init_ns.clone();
-        let started = Task::new(tid, tid, &cpu, state, ns, 0, comm_of(program))
-            .and_then(|task| task::start(&self.shared, &mut k, task, cpu));
+        let started = Task::new(tid, tid, &cpu, state, ns, 0, comm_of(program)).and_then(|task| {
+            if let Some(spawned) = spawned_native {
+                task.attach_native_main(spawned.proc, spawned.host_pid, spawned.host_tid);
+            }
+            task::start(&self.shared, &mut k, task, cpu)
+        });
         if let Err(e) = started {
             // Nothing refers to the process yet, but the console has it as its session: give the
             // console back, so a later spawn can attach to it
             if let Some((id, attached)) = console {
                 terminal::detach(&mut k, id, tid, attached);
             }
+            drop(k);
+            drop(keep_native);
             return Err(io_err(e));
         }
         // Only a started child can exit and fill its watched slot.
@@ -1414,6 +1478,7 @@ pub fn run(
 ) -> Result<RunReport, RunError> {
     let machine = Machine::start(&MachineOptions {
         tier: options.tier,
+        native_guest: options.native_guest.clone(),
         rootfs: options.rootfs.clone(),
         memory_limit: options.memory_limit,
         low_port_offset: options.low_port_offset,

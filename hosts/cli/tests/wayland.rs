@@ -179,6 +179,7 @@ fn wayland_shm_guest_end_to_end() {
 
         let options = MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.path().to_path_buf()),
             memory_limit: None,
             low_port_offset: None,

@@ -223,6 +223,9 @@ pub(crate) struct Kernel {
     held_reapers: Vec<HeldReaper>,
     /// Execution engine.
     pub tier: Tier,
+    /// Resolved Tier 3 native guest launch target for this machine (`None` outside
+    /// [`Tier::Native`]).
+    pub native_guest: Option<Arc<crate::native::HelperLaunch>>,
     /// Processes whose end the host is waiting for (started by [`crate::Machine::spawn`]): how each
     /// ended is recorded once it ends.
     pub watched: BTreeMap<Tid, Option<ExitStatus>>,
@@ -461,6 +464,7 @@ impl Kernel {
             pid_nss: Default::default(),
             held_reapers: Vec::new(),
             tier,
+            native_guest: None,
             watched: BTreeMap::new(),
             gpu: None,
             audio: None,

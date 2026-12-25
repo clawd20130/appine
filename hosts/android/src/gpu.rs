@@ -2,16 +2,21 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, mpsc};
 
 use appine_kernel::errno::Errno;
 use appine_kernel::gpu::{
     BLOB_MAPPABLE, BLOB_SHAREABLE, Blob, Context, Mapping, Renderer, Resource, SharedBuffer,
+    valid_backing_fd,
 };
 use jni::objects::{GlobalRef, JClass, JValue};
 use jni::{JNIEnv, JavaVM};
+
+unsafe fn owned_fd_opt(raw: RawFd) -> Option<OwnedFd> {
+    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
+}
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -60,6 +65,7 @@ unsafe extern "C" {
         index: u32,
         allocation: u64,
         memory: *mut u64,
+        out_fd: *mut i32,
     ) -> *mut u8;
     fn appine_gpu_unmap(mapper: *mut c_void, memory: u64, base: *mut u8, size: usize);
     fn appine_gpu_receive_ahb(fd: i32) -> *mut c_void;
@@ -71,7 +77,9 @@ unsafe extern "C" {
         index: u32,
         allocation: u64,
         memory: *mut u64,
+        out_fd: *mut i32,
     ) -> *mut u8;
+    fn appine_gpu_export_dmabuf_fd(mapper: *mut c_void, memory: u64, size: u64) -> i32;
     fn appine_export_ahb(buffer: *mut c_void) -> i32;
     fn appine_ahb_release(buffer: *mut c_void);
 }
@@ -347,10 +355,14 @@ impl CpuExports {
             let base =
                 unsafe { appine_gpu_allocate_export(mapper.0.as_ptr(), &route, size, &mut memory) };
             let backing = NonNull::new(base).map(|base| {
+                let raw_export =
+                    unsafe { appine_gpu_export_dmabuf_fd(mapper.0.as_ptr(), memory, size) };
+                let export_fd = unsafe { owned_fd_opt(raw_export) };
                 Arc::new(Backing {
                     base,
                     memory,
                     size: size as usize,
+                    export_fd,
                     mapper: mapper.clone(),
                 })
             });
@@ -447,7 +459,15 @@ struct Backing {
     memory: u64,
     base: NonNull<u8>,
     size: usize,
+    export_fd: Option<OwnedFd>,
 }
+impl Backing {
+    fn backing_fd_for(&self, size: usize) -> Option<(RawFd, u64)> {
+        let fd = self.export_fd.as_ref()?.as_raw_fd();
+        valid_backing_fd(fd, 0, size).then_some((fd, 0))
+    }
+}
+
 // The mapping is freed only by its last owner. No Rust reference aliases its bytes.
 unsafe impl Send for Backing {}
 unsafe impl Sync for Backing {}
@@ -459,6 +479,9 @@ unsafe impl Mapping for Backing {
     }
     fn size(&self) -> usize {
         self.size
+    }
+    fn backing_fd(&self) -> Option<(RawFd, u64)> {
+        self.backing_fd_for(self.size)
     }
 }
 impl Drop for Backing {
@@ -485,6 +508,9 @@ unsafe impl Mapping for AndroidMapping {
     }
     fn size(&self) -> usize {
         self.size
+    }
+    fn backing_fd(&self) -> Option<(RawFd, u64)> {
+        self.backing.as_ref()?.backing_fd_for(self.size)
     }
 }
 impl Resource for AndroidMapping {}
@@ -561,6 +587,7 @@ impl AndroidContext {
         };
         if flags & BLOB_MAPPABLE != 0 {
             let mut memory = 0;
+            let mut out_fd = -1;
             let base = unsafe {
                 appine_gpu_map_ahb(
                     self.mapper.0.as_ptr(),
@@ -570,13 +597,16 @@ impl AndroidContext {
                     created.index,
                     created.allocation,
                     &mut memory,
+                    &mut out_fd,
                 )
             };
+            let export_fd = unsafe { owned_fd_opt(out_fd) };
             let backing = Arc::new(Backing {
                 mapper: self.mapper.clone(),
                 memory,
                 base: NonNull::new(base)?,
                 size: size as usize,
+                export_fd,
             });
             if !(backing.base.as_ptr() as usize).is_multiple_of(4096) {
                 return None;
@@ -616,7 +646,7 @@ impl Context for AndroidContext {
                 uuid,
                 index,
                 allocation,
-                handle: (handle >= 0).then(|| unsafe { OwnedFd::from_raw_fd(handle) }),
+                handle: unsafe { owned_fd_opt(handle) },
             };
             if let Some(buffer) = self.shared(size, flags, created) {
                 return Ok(Blob {
@@ -640,6 +670,7 @@ impl Context for AndroidContext {
         } else {
             let handle = unsafe { OwnedFd::from_raw_fd(handle) };
             let mut memory = 0;
+            let mut out_fd = -1;
             let base = unsafe {
                 appine_gpu_map(
                     self.mapper.0.as_ptr(),
@@ -651,14 +682,17 @@ impl Context for AndroidContext {
                     index,
                     allocation,
                     &mut memory,
+                    &mut out_fd,
                 )
             };
+            let export_fd = unsafe { owned_fd_opt(out_fd) };
             NonNull::new(base).map(|base| {
                 Arc::new(Backing {
                     mapper: self.mapper.clone(),
                     memory,
                     base,
                     size: size as usize,
+                    export_fd,
                 })
             })
         };

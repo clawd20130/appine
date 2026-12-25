@@ -40,6 +40,44 @@ pub(crate) struct TaskSync {
     pub kicker: Kicker,
     /// Why the thread is in the kernel, for `/proc/<pid>/syscall`.
     pub entry: KernelEntry,
+    /// Packed `(host_pid as u32) << 32 | (host_tid as u32)` of the active native helper thread
+    /// (0 when running DBT). Packed into a single atomic to prevent torn `(old_pid, new_tid)` reads.
+    pub native_host_ids: AtomicU64,
+}
+
+impl TaskSync {
+    #[inline]
+    fn pack_native_ids(pid: i32, tid: i32) -> u64 {
+        if pid <= 0 {
+            0
+        } else {
+            ((pid as u32 as u64) << 32) | (tid.max(0) as u32 as u64)
+        }
+    }
+
+    pub(crate) fn set_native_ids(&self, pid: i32, tid: i32) {
+        self.native_host_ids
+            .store(Self::pack_native_ids(pid, tid), Ordering::Release);
+    }
+
+    pub(crate) fn clear_native_ids(&self) {
+        self.native_host_ids.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn native_ids(&self) -> (i32, i32) {
+        let packed = self.native_host_ids.load(Ordering::Acquire);
+        (
+            (packed >> 32) as u32 as i32,
+            (packed & 0xffff_ffff) as u32 as i32,
+        )
+    }
+
+    pub(crate) fn kick_native(&self) {
+        let (pid, tid) = self.native_ids();
+        if pid > 0 && tid > 0 {
+            crate::native::kick_thread(pid, tid);
+        }
+    }
 }
 
 /// What a thread entered the kernel with and has not yet gone back to guest code from, as Linux's
@@ -79,7 +117,7 @@ impl KernelEntry {
     }
 
     /// The thread runs guest code again.
-    fn leave(&self) {
+    pub(crate) fn leave(&self) {
         if self.inside.load(Ordering::Relaxed) {
             self.inside.store(false, Ordering::Relaxed);
         }
@@ -276,6 +314,10 @@ pub(crate) struct Task {
     /// `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE` segment reservation with the
     /// shared library being loaded.
     pub(crate) last_ro_regular_fd: Cell<Option<(i32, u64)>>,
+    /// True while this thread runs natively via `libappine_native_guest.so`.
+    pub(crate) native_exec: Cell<bool>,
+    /// Per-thread native execution handle (accessed only by the owning thread).
+    pub(crate) native: std::cell::RefCell<Option<crate::native::NativeThread>>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -316,6 +358,18 @@ pub(crate) struct TaskState {
 }
 
 impl Task {
+    /// Attaches a freshly spawned native helper process as this main thread's execution backend.
+    pub(crate) fn attach_native_main(
+        &self,
+        proc: Arc<crate::native::NativeProc>,
+        host_pid: i32,
+        host_tid: i32,
+    ) {
+        *self.native.borrow_mut() = Some(crate::native::NativeThread::new_main(proc));
+        self.native_exec.set(true);
+        self.sync.set_native_ids(host_pid, host_tid);
+    }
+
     /// Creates a thread for `cpu`, with its thread group's credentials.
     pub fn new(
         tid: Tid,
@@ -364,6 +418,7 @@ impl Task {
                 in_guest: AtomicBool::new(false),
                 kicker: cpu.kicker(),
                 entry: KernelEntry::default(),
+                native_host_ids: AtomicU64::new(0),
             }),
             event: Arc::new(event),
             res: RefCell::new(res),
@@ -385,6 +440,8 @@ impl Task {
             stepping: AtomicBool::new(false),
             step_again: AtomicBool::new(false),
             last_ro_regular_fd: Cell::new(None),
+            native_exec: Cell::new(false),
+            native: std::cell::RefCell::new(None),
             state: std::cell::RefCell::new(state),
         }))
     }
@@ -713,7 +770,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
         Tier::Interpreter => (None, None),
-        Tier::Dbt | Tier::DirectArena => {
+        Tier::Dbt | Tier::DirectArena | Tier::Native => {
             let state = task.state.borrow();
             let mut mm = state.mm.borrow_mut();
             let mut arenas = tier
@@ -740,7 +797,11 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             d.map(|d| (d, s))
         })
     };
-    let space = space_of(&k);
+    let space = if task.native_exec.get() {
+        (None, None)
+    } else {
+        space_of(&k)
+    };
     let mut fast = Fast::new(shared, &task, &task.state.borrow());
     let load = |g: &Generations| {
         (
@@ -755,6 +816,27 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     let mut in_guest = false;
     let mut arena_step_once = false;
     loop {
+        if task.native_exec.get() {
+            if in_guest {
+                sync.in_guest.store(false, Ordering::Release);
+                in_guest = false;
+            }
+            drop(dbt.take());
+            match crate::native::run_loop(shared, &task, cpu) {
+                crate::native::NativeExit::Exit => break,
+                crate::native::NativeExit::ToDbt => {
+                    let space = {
+                        let k = shared.lock();
+                        generations = task.state.borrow().mm.borrow().generations();
+                        seen = load(&generations);
+                        fast.refresh(shared, &task, &task.state.borrow());
+                        space_of(&k)
+                    };
+                    dbt = attach(space);
+                    continue;
+                }
+            }
+        }
         if !in_guest {
             // When every thread is waiting, the timer thread's periodic checks stop (crate::oom,
             // crate::loadavg)
@@ -774,7 +856,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             if now.2 != seen.2 {
                 sync.in_guest.store(false, Ordering::Release);
                 in_guest = false;
-                if dbt.take().is_some() {
+                if dbt.take().is_some() && !task.native_exec.get() {
                     let space = space_of(&shared.lock());
                     dbt = attach(space);
                 }
@@ -955,7 +1037,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 // the pool, and the new address space most likely gets them. The next exec is
                 // most likely the same program (busybox in a shell script), and the kept
                 // translations are checked and reused
-                if dbt.take().is_some() {
+                if dbt.take().is_some() && !task.native_exec.get() {
                     let space = space_of(&shared.lock());
                     dbt = attach(space);
                 }
@@ -1225,6 +1307,9 @@ fn invalidate_code(cx: &mut Cx<'_>, pages: &[u64]) {
 /// ended and the later steps are still done, so the thread is always deregistered from the kernel
 /// and the process always ends, and its waiting parent and the host do not get stuck.
 fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<DbtStats>) {
+    // Take the thread's NativeThread before acquiring the BKL so any final NativeProc::drop
+    // (including waitpid on direct helper children) runs only after the BKL is released.
+    let exiting_native = task.native.borrow_mut().take();
     let pc = state.pc;
     let mut k = shared.lock();
     let (tid, tgid) = (task.tid.get(), task.tgid);
@@ -1444,6 +1529,8 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     // Rc::downgrade) on the same count; a lost update frees it early, and later accesses all
     // land on freed memory
     CURRENT.set(None);
+    drop(k);
+    drop(exiting_native);
 }
 
 fn add_stats(total: &mut DbtStats, s: &DbtStats) {
@@ -1472,24 +1559,26 @@ fn add_stats(total: &mut DbtStats, s: &DbtStats) {
 /// continue, and deregisters it from the users.
 pub(crate) fn release_mm(shared: &Shared, task: &Task, st: &mut TaskState) {
     let (head, _) = task.robust_list.replace((0, 0));
-    // The lock records the tid the thread itself sees (in its pid namespace)
-    let tid = st.group.borrow().pid_ns.vnr(task.tid.get()).unwrap_or(0);
-    let mut futexes = shared.futexes();
-    crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
     let addr = std::mem::take(&mut st.clear_child_tid);
-    {
-        let mm = st.mm.borrow();
-        // As in Linux's mm_release, no notification is needed when nobody else uses the address
-        // space
-        if addr != 0
-            && mm.shared_with_others()
-            && mm.write(UserSlice::new(addr, 4), &[0; 4]).is_ok()
-            && let Some(key) = mm.futex_key(addr, false)
+    if !st.mm.borrow().is_native() {
+        // The lock records the tid the thread itself sees (in its pid namespace)
+        let tid = st.group.borrow().pid_ns.vnr(task.tid.get()).unwrap_or(0);
+        let mut futexes = shared.futexes();
+        crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
         {
-            futexes.wake(key, 1, u32::MAX);
+            let mm = st.mm.borrow();
+            // As in Linux's mm_release, no notification is needed when nobody else uses the address
+            // space
+            if addr != 0
+                && mm.shared_with_others()
+                && mm.write(UserSlice::new(addr, 4), &[0; 4]).is_ok()
+                && let Some(key) = mm.futex_key(addr, false)
+            {
+                futexes.wake(key, 1, u32::MAX);
+            }
         }
+        drop(futexes);
     }
-    drop(futexes);
     // The parent waits only for the direct notification: this used to wake every waiter, so each
     // posix_spawn (musl and glibc both use CLONE_VFORK) woke every thread reading a pipe and
     // parked in poll
@@ -1591,6 +1680,28 @@ mod tests {
     }
 
     #[test]
+    fn task_sync_packs_native_host_ids_atomically() {
+        let mm = Mm::new();
+        let cpu = unsafe { Cpu::new(mm.mmu()) };
+        let sync = TaskSync {
+            in_guest: AtomicBool::new(false),
+            kicker: cpu.kicker(),
+            entry: KernelEntry::default(),
+            native_host_ids: AtomicU64::new(0),
+        };
+        assert_eq!(sync.native_ids(), (0, 0));
+        sync.set_native_ids(12345, 0);
+        assert_eq!(sync.native_ids(), (12345, 0));
+        sync.set_native_ids(12345, 67890);
+        assert_eq!(sync.native_ids(), (12345, 67890));
+        sync.set_native_ids(-1, 99);
+        assert_eq!(sync.native_ids(), (0, 0));
+        sync.set_native_ids(42, 43);
+        sync.clear_native_ids();
+        assert_eq!(sync.native_ids(), (0, 0));
+    }
+
+    #[test]
     fn fast_syscall_loop_responds_to_quiesce_and_code_invalidation() {
         use std::time::{Duration, Instant};
 
@@ -1681,6 +1792,7 @@ mod tests {
                 in_guest: AtomicBool::new(false),
                 kicker: dummy_cpu.kicker(),
                 entry: KernelEntry::default(),
+                native_host_ids: AtomicU64::new(0),
             });
 
             // 1. Mm::quiesce must kick and stop the fast-syscall loop without starving.

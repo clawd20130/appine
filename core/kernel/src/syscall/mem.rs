@@ -130,7 +130,12 @@ pub(super) fn mmap(
     let implies_exec = prot & prot::READ != 0
         && read_implies_exec(cx)
         && !(prot & prot::WRITE != 0 && cx.mm().mdwe_refuse_exec_gain());
-    if !offset.is_multiple_of(PAGE_SIZE) {
+    let page_size = if cx.task.native_exec.get() {
+        crate::native::host_page_size()
+    } else {
+        PAGE_SIZE
+    };
+    if !offset.is_multiple_of(page_size) {
         return Err(Errno::EINVAL);
     }
     let kind = match flags & flags::MAP_TYPE {
@@ -374,7 +379,7 @@ pub(super) fn mmap(
             _ => return Err(Errno::ENODEV),
         }
     };
-    if let Some(aligned) = len.checked_next_multiple_of(PAGE_SIZE).filter(|&l| l != 0) {
+    if let Some(aligned) = len.checked_next_multiple_of(page_size).filter(|&l| l != 0) {
         cx.mm().check_mmap_prot(prot)?;
         let map_locked = flags & flags::MAP_LOCKED != 0;
         if map_locked && cx.memlock_limit() == 0 {
@@ -383,6 +388,83 @@ pub(super) fn mmap(
         }
         if map_locked || cx.mm().lock_future && kind != flags::MAP_DROPPABLE {
             check_memlock_future(cx, aligned)?;
+        }
+    }
+    if cx.task.native_exec.get() {
+        // Unpopulated FUSE fill FDs rely on soft-MMU demand paging and must not be handed raw
+        // to the native helper.
+        if fuse_fill.is_some() {
+            return Err(Errno::ENODEV);
+        }
+        let mut nb = cx.task.native.borrow_mut();
+        if let Some(nt) = nb.as_mut() {
+            let shared_map = kind == flags::MAP_SHARED;
+            let label_owned = label.map(|(name, ino)| (name.map(|n| n.to_vec()), ino));
+            if let Some(mapping) = gpu_mapping {
+                let (host_fd, off) = mapping.backing_fd().ok_or(Errno::ENODEV)?;
+                let readonly_only = shared_map && deny_write;
+                nt.stage_map_fd(
+                    host_fd,
+                    readonly_only,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    off,
+                    label_owned,
+                    Some(mapping),
+                    false,
+                )?;
+            } else if let Some((host_fd, off, may_write)) = file {
+                let readonly_only = shared_map && (!may_write || deny_write);
+                let scan_fast_svc = (prot & prot::EXEC) != 0
+                    && !shared_map
+                    && crate::native::should_scan_fast_svc_lib(
+                        label_owned.as_ref().and_then(|(n, _)| n.as_deref()),
+                    );
+                nt.stage_map_fd(
+                    host_fd,
+                    readonly_only,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    off,
+                    label_owned,
+                    None,
+                    scan_fast_svc,
+                )?;
+            } else if shared_map && deny_write {
+                // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
+                // helper-local mprotect(PROT_WRITE) cannot escalate VM_MAYWRITE.
+                let aligned = len
+                    .checked_next_multiple_of(page_size)
+                    .ok_or(Errno::ENOMEM)?;
+                let mfd = appine_hal::memfd(c"appine-native-ro-zero").map_err(Errno)?;
+                libc::off_t::try_from(aligned).map_err(|_| Errno::ENOMEM)?;
+                mfd.set_len(aligned)
+                    .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::ENOMEM)))?;
+                nt.stage_map_fd(
+                    mfd.as_raw_fd(),
+                    true,
+                    addr,
+                    len,
+                    prot,
+                    flags & !flags::MAP_ANONYMOUS,
+                    0,
+                    label_owned,
+                    None,
+                    false,
+                )?;
+            } else {
+                nt.stage_map_anon(addr, len, prot, flags);
+            }
+            drop(nb);
+            drop(mapping_object);
+            if let Some(file) = accessed {
+                super::fs::file_accessed(cx, &file.borrow());
+            }
+            return Ok(0);
         }
     }
     let start = if let Some(mapping) = gpu_mapping {
@@ -1002,6 +1084,13 @@ pub(super) fn mseal(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResu
 }
 
 pub(super) fn munmap(cx: &mut Cx<'_>, addr: u64, len: u64) -> SysResult {
+    if cx.task.native_exec.get() {
+        let aligned = len
+            .checked_next_multiple_of(crate::native::host_page_size())
+            .ok_or(Errno::EINVAL)?;
+        cx.mm_mut().native_unmap(addr, aligned);
+        return Ok(0);
+    }
     cx.mm_mut().munmap(addr, len)?;
     // A segment marked for removal goes with its last attachment, whatever detaches it
     crate::ipc::reap_shm(cx.k());

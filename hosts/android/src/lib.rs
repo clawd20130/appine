@@ -1103,6 +1103,17 @@ struct RegisteredMachine {
 static MACHINES: Mutex<BTreeMap<jlong, RegisteredMachine>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
+/// Whether this host supports Tier 3 (`Tier::Native`) with the packaged helper.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_isNativeSupported<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jboolean {
+    guarded!("Native.isNativeSupported", 0, {
+        jboolean::from(appine_kernel::native_supported())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     mut env: JNIEnv<'l>,
@@ -1119,10 +1130,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
         };
         let options = MachineOptions {
             tier: match tier {
+                3 if appine_kernel::native_supported() => Tier::Native,
                 2 if appine_kernel::direct_arena_supported() => Tier::DirectArena,
-                1 | 2 => Tier::Dbt,
+                1..=3 => Tier::Dbt,
                 _ => Tier::Interpreter,
             },
+            native_guest: None,
             rootfs: Some(PathBuf::from(store)),
             memory_limit: None,
             low_port_offset: None,

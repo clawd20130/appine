@@ -1776,6 +1776,22 @@ pub struct Mm {
     direct_arena_eligible: bool,
     /// Active `32 GiB` hardware-sandboxed Direct Arena slot lease (if currently attached).
     direct_arena: Option<ArenaLease>,
+    /// Host helper PID when this address space runs under the Native Execution Backend.
+    native_pid: Option<i32>,
+    /// Lightweight guest metadata & pinned GPU/audio mappings for native processes (keyed by start VA).
+    native_maps: BTreeMap<u64, NativeMapEntry>,
+}
+
+/// Metadata for a guest-visible file/memfd/GPU/image mapping in a native helper process.
+/// Keeps `pinned` (`Arc<dyn Mapping>`) alive until `munmap` or address space teardown, and
+/// supplies guest path/inode labels when rendering `/proc/<pid>/maps`.
+#[derive(Clone)]
+pub(crate) struct NativeMapEntry {
+    pub end: u64,
+    pub offset: u64,
+    pub name: Option<Vec<u8>>,
+    pub ino: u64,
+    pub _pinned: Option<Arc<dyn crate::gpu::Mapping>>,
 }
 
 struct ArenaCowInterval {
@@ -1856,7 +1872,155 @@ impl Mm {
             unmapped_fills: Vec::new(),
             direct_arena_eligible: false,
             direct_arena: None,
+            native_pid: None,
+            native_maps: BTreeMap::new(),
         }
+    }
+
+    /// Marks this address space as backed by native helper process `host_pid`.
+    pub(crate) fn set_native(&mut self, host_pid: i32) {
+        self.native_pid = Some(host_pid);
+    }
+
+    /// Host helper PID when this address space runs natively.
+    #[inline]
+    pub(crate) fn native_pid(&self) -> Option<i32> {
+        self.native_pid
+    }
+
+    /// Whether this address space runs under the Native Execution Backend.
+    #[inline]
+    pub(crate) fn is_native(&self) -> bool {
+        self.native_pid.is_some()
+    }
+
+    /// Records a guest-labeled or pinned mapping `[start, start + len)` for a native process,
+    /// splitting/replacing any overlapping metadata entries cleanly.
+    pub(crate) fn native_record_map(
+        &mut self,
+        start: u64,
+        len: u64,
+        offset: u64,
+        name: Option<Vec<u8>>,
+        ino: u64,
+        pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+    ) {
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        if end <= start {
+            return;
+        }
+        self.native_unmap(start, len);
+        self.native_maps.insert(
+            start,
+            NativeMapEntry {
+                end,
+                offset,
+                name,
+                ino,
+                _pinned: pinned,
+            },
+        );
+    }
+
+    /// Removes or splits any native metadata / pinned mapping overlapping `[start, start + len)`.
+    pub(crate) fn native_unmap(&mut self, start: u64, len: u64) {
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        if end <= start || self.native_maps.is_empty() {
+            return;
+        }
+        let keys: Vec<u64> = self
+            .native_maps
+            .range(..end)
+            .filter_map(|(&s, e)| (e.end > start).then_some(s))
+            .collect();
+        for s in keys {
+            if let Some(entry) = self.native_maps.remove(&s) {
+                if s < start {
+                    let mut left = entry.clone();
+                    left.end = start;
+                    self.native_maps.insert(s, left);
+                }
+                if entry.end > end {
+                    let mut right = entry;
+                    right.offset = right.offset.saturating_add(end - s);
+                    self.native_maps.insert(end, right);
+                }
+            }
+        }
+    }
+
+    /// Looks up the guest label entry covering `start` within `[start, end)` for
+    /// `/proc/<pid>/maps`. Only returns an entry whose start is `<= start` so merged host VMAs
+    /// starting before a labeled mapping are never mislabeled.
+    pub(crate) fn native_label_for(&self, start: u64, end: u64) -> Option<(u64, &NativeMapEntry)> {
+        if start >= end {
+            return None;
+        }
+        self.native_maps
+            .range(..=start)
+            .next_back()
+            .filter(|(_, e)| e.end > start)
+            .map(|(&s, e)| (s, e))
+    }
+
+    /// Returns the start address of the first native label entry strictly after `addr`.
+    pub(crate) fn native_next_map_after(&self, addr: u64) -> Option<u64> {
+        self.native_maps
+            .range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded))
+            .next()
+            .map(|(&s, _)| s)
+    }
+
+    /// Builds a native-execution `Mm` and corresponding [`crate::loader::Image`] from a newly
+    /// spawned native helper process.
+    pub(crate) fn from_native_spawn(
+        spawned: &crate::native::SpawnedNative,
+    ) -> (Mm, crate::loader::Image) {
+        let mut mm = Mm::new();
+        mm.set_native(spawned.host_pid);
+        mm.code = spawned.code;
+        mm.data = spawned.data;
+        mm.args = spawned.args_range;
+        mm.env = spawned.env_range;
+        mm.auxv = spawned.auxv.clone();
+        mm.native_record_map(
+            crate::native::STACK_TOP - crate::native::STACK_SIZE,
+            crate::native::STACK_SIZE,
+            0,
+            Some(b"[stack]".to_vec()),
+            0,
+            None,
+        );
+        let image = crate::loader::Image {
+            entry: spawned.entry,
+            sp: spawned.sp,
+            main: spawned.main_range,
+            interp: spawned.interp.clone(),
+            doomed: false,
+        };
+        (mm, image)
+    }
+
+    /// Creates a forked native-execution `Mm` inheriting VMA metadata, pinned mappings, and
+    /// layout metadata from `self`.
+    pub(crate) fn fork_native(&self, child_host_pid: i32) -> Mm {
+        let mut child = Mm::new();
+        child.set_native(child_host_pid);
+        child.native_maps = self.native_maps.clone();
+        child.brk_start = self.brk_start;
+        child.brk = self.brk;
+        child.code = self.code;
+        child.data = self.data;
+        child.args = self.args;
+        child.env = self.env;
+        child.auxv = self.auxv.clone();
+        child.exe = self.exe;
+        child.exe_open = self.exe_open.clone();
+        child
     }
 
     /// Shares read-only file mappings with other address spaces ([`FileMaps`]).
@@ -4314,6 +4478,9 @@ impl Mm {
     /// with `CAP_IPC_LOCK`) when the grows-down VMA is locked (`VM_LOCKED`, Linux's
     /// `acct_stack_growth`).
     pub fn grow_down_limited(&mut self, addr: u64, limit: u64, memlock_limit: u64) -> bool {
+        if self.native_pid.is_some() {
+            return false;
+        }
         let page = addr & !(PAGE_SIZE - 1);
         if page < mmap_min() || self.is_mapped(addr) {
             return false;
@@ -4444,6 +4611,9 @@ impl Mm {
         limit: u64,
         memlock_limit: u64,
     ) -> bool {
+        if self.native_pid.is_some() {
+            return false;
+        }
         let end = addr.saturating_add(len as u64);
         let (mut page, mut grew) = (addr & !(PAGE_SIZE - 1), false);
         while page < end {
@@ -4488,6 +4658,9 @@ impl Mm {
     /// Reads from guest memory (like Linux's `copy_from_user`); every page must be readable.
     pub fn read(&self, src: UserSlice, dst: &mut [u8]) -> Result<(), Errno> {
         assert_eq!(src.len, dst.len());
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_read(pid, src.addr, dst);
+        }
         self.for_each_page(src.addr, src.len, prot::READ, |host, done, chunk| unsafe {
             std::ptr::copy_nonoverlapping(host, dst[done..].as_mut_ptr(), chunk);
         })
@@ -4496,6 +4669,9 @@ impl Mm {
     /// Reads guest memory for a debugger (Linux's FOLL_FORCE). Guest access permissions and
     /// page-table entries stay untouched, including for CoW loans hidden by PROT_NONE.
     pub(crate) fn read_force(&mut self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_read(pid, addr, dst);
+        }
         let mut done = 0;
         while done < dst.len() {
             let cur = addr.checked_add(done as u64).ok_or(Errno::EFAULT)?;
@@ -4544,6 +4720,9 @@ impl Mm {
     /// Writes to guest memory (like Linux's `copy_to_user`); every page must be writable.
     pub fn write(&self, dst: UserSlice, data: &[u8]) -> Result<(), Errno> {
         assert_eq!(dst.len, data.len());
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_write(pid, dst.addr, data);
+        }
         self.for_each_page(dst.addr, dst.len, prot::WRITE, |host, done, chunk| unsafe {
             std::ptr::copy_nonoverlapping(data[done..].as_ptr(), host, chunk);
         })
@@ -4720,6 +4899,13 @@ impl Mm {
     /// When `write` is false (host `pwrite` reading from guest memory), it stops before any
     /// `cow.borrowed` page so an owner's concurrent CoW recall cannot overwrite pinned bytes.
     pub(crate) fn pin_io(&self, addr: u64, len: usize, write: bool) -> PinnedRange {
+        if self.native_pid.is_some() {
+            return PinnedRange {
+                io: PinnedIo::new(write),
+                len: 0,
+                faulted: false,
+            };
+        }
         let mut io = PinnedIo::new(write);
         let mut total = 0usize;
         let mut faulted = false;
@@ -4845,6 +5031,9 @@ impl Mm {
         buf: &mut [u8],
         max: usize,
     ) -> Result<Option<usize>, Errno> {
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_read_cstr_into(pid, addr, buf, max);
+        }
         let cap = buf.len().min(max);
         let mut out_len = 0;
         let mut cur = addr;
@@ -4882,6 +5071,9 @@ impl Mm {
     /// Reads a NUL-terminated string (without the NUL), at most `max` bytes; ENAMETOOLONG if
     /// longer.
     pub fn read_cstr(&self, addr: u64, max: usize) -> Result<Vec<u8>, Errno> {
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_read_cstr(pid, addr, max);
+        }
         let mut out = Vec::new();
         let mut cur = addr;
         loop {
@@ -4912,6 +5104,9 @@ impl Mm {
     /// memory is found by VMA: `PROT_NONE` pages are not in the page table. The part of a file
     /// mapping past the end of the file cannot be written.
     pub(crate) fn write_kernel(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_write(pid, addr, data);
+        }
         // Write the VMA's own host memory directly: copy-on-write pages are first replaced by our
         // own, and file mappings sharing host memory with other address spaces first copy their
         // own
@@ -5059,6 +5254,9 @@ impl Mm {
         data: &[u8],
         current: &Arc<TaskSync>,
     ) -> Result<(), Errno> {
+        if let Some(pid) = self.native_pid {
+            return crate::native::vm_write(pid, addr, data);
+        }
         let end = addr.checked_add(data.len() as u64).ok_or(Errno::EFAULT)?;
         let mut cur = addr;
         while cur < end {
@@ -7647,6 +7845,7 @@ impl Mm {
     /// mappings are left alone: the former's translations would have to be invalidated (the vDSO
     /// among them), the latter hold nothing.
     pub fn release(&mut self) {
+        self.native_maps.clear();
         let kept = |v: &Vma| v.prot & prot::EXEC != 0 || v.reserved();
         let mut retained = self.cow.borrow().lent.clone();
         let mut remapped = Vec::new();
@@ -19229,6 +19428,7 @@ pub(crate) mod tests {
             in_guest: std::sync::atomic::AtomicBool::new(false),
             kicker: cpu.kicker(),
             entry: crate::task::KernelEntry::default(),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         // Removing EXEC on page 0 prunes pc0.
         mm.mprotect(base, PAGE_SIZE, prot::READ).unwrap();
@@ -21386,6 +21586,7 @@ pub(crate) mod tests {
                 in_guest: std::sync::atomic::AtomicBool::new(in_guest),
                 kicker: cpu.kicker(),
                 entry: crate::task::KernelEntry::default(),
+                native_host_ids: std::sync::atomic::AtomicU64::new(0),
             })
         };
         let current = make_sync(&current_cpu, false);
@@ -21466,11 +21667,13 @@ pub(crate) mod tests {
             in_guest: std::sync::atomic::AtomicBool::new(false),
             kicker: current_cpu.kicker(),
             entry: crate::task::KernelEntry::default(),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         let active = Arc::new(TaskSync {
             in_guest: std::sync::atomic::AtomicBool::new(true),
             kicker: active_cpu.kicker(),
             entry: crate::task::KernelEntry::default(),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         mm.add_user(current.clone());
         mm.add_user(active.clone());
@@ -22121,6 +22324,7 @@ pub(crate) mod tests {
             in_guest: std::sync::atomic::AtomicBool::new(false),
             kicker: cpu4.kicker(),
             entry: crate::task::KernelEntry::default(),
+            native_host_ids: std::sync::atomic::AtomicU64::new(0),
         });
         mm4.write_force(RELRO_VA, &0x9999_aaaa_bbbb_cccc_u64.to_le_bytes(), &sync4)
             .unwrap();

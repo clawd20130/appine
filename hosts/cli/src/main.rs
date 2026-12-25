@@ -48,6 +48,10 @@ const USAGE: &str = "usage: appine-run [options] [--] <program> [args...]
   --tier 0             run in the interpreter (default)
   --tier 1             run in the dynamic binary translator (aarch64 Linux hosts only)
   --tier 2             run in the DBT with 32 GiB Direct Arena (4 KiB aarch64 Linux hosts only)
+  --tier 3             run natively via libappine_native_guest.so with Tier 1 DBT fallback
+                       (aarch64 Linux hosts only)
+  --native-guest <path>
+                       path to libappine_native_guest.so (only valid with --tier 3)
   --rootfs <dir>       resolve <program> in the inode store at <dir>
   --import <tar.gz>    create the inode store at <dir> from a rootfs tarball, then exit
   --export <tar.gz>    export the inode store at <dir> as a backup tarball, then exit
@@ -65,7 +69,7 @@ const USAGE: &str = "usage: appine-run [options] [--] <program> [args...]
   --init               boot by /etc/inittab first (sysinit, wait, once entries; output in
                        /var/log/boot.log) and shut down by it when the program exits or
                        the guest asks to (reboot, halt, poweroff)
-  --stats              print Tier 1 / Tier 2 statistics to stderr on exit";
+  --stats              print Tier 1 / Tier 2 / Tier 3 statistics to stderr on exit";
 
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -125,9 +129,14 @@ fn main() -> ExitCode {
                     Some("0") => Tier::Interpreter,
                     Some("1") => Tier::Dbt,
                     Some("2") => Tier::DirectArena,
+                    Some("3") => Tier::Native,
                     _ => return usage_error(),
                 };
             }
+            "--native-guest" => match value() {
+                Some(v) if !v.is_empty() => options.native_guest = Some(PathBuf::from(v)),
+                _ => return usage_error(),
+            },
             "--rootfs" => match value() {
                 Some(v) => options.rootfs = Some(PathBuf::from(v)),
                 None => return usage_error(),
@@ -156,6 +165,9 @@ fn main() -> ExitCode {
         }
     }
 
+    if options.native_guest.is_some() && !options.tier.uses_native() {
+        return usage_error();
+    }
     if import.is_some() && export.is_some() {
         return usage_error();
     }
@@ -267,7 +279,14 @@ fn main() -> ExitCode {
     let report = match result {
         Ok(report) => report,
         Err(err) => {
-            eprintln!("appine-run: {}: {err}", program.to_string_lossy());
+            match (&err, &options.native_guest) {
+                (RunError::TierUnavailable, Some(helper)) => eprintln!(
+                    "appine-run: {}: {err} (cannot use --native-guest {})",
+                    program.to_string_lossy(),
+                    helper.display()
+                ),
+                _ => eprintln!("appine-run: {}: {err}", program.to_string_lossy()),
+            }
             return match err {
                 RunError::Io(io) if io.kind() == ErrorKind::NotFound => ExitCode::from(127),
                 RunError::Exec(errno) if errno == Errno::ENOENT => ExitCode::from(127),
@@ -364,7 +383,9 @@ fn usage_error() -> ExitCode {
 
 fn print_stats(tier: Tier, s: &DbtStats) {
     let pct = |n: u64| 100.0 * n as f64 / s.insns.max(1) as f64;
-    let label = if tier.uses_direct_arena() {
+    let label = if tier.uses_native() {
+        "tier 3 (dbt fallback)"
+    } else if tier.uses_direct_arena() {
         "tier 2"
     } else {
         "tier 1"

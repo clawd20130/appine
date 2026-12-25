@@ -97,6 +97,8 @@ internal object Diagnostics {
             gpu = Settings.gpu(context),
             gpuDmabuf = Settings.gpuDmabuf(context),
             gui = Settings.gui(context),
+            tier2Supported = Settings.isTier2Supported(),
+            tier3Supported = Settings.isTier3Supported(),
         ))
     }
 
@@ -106,14 +108,17 @@ internal object Diagnostics {
         gpu: Boolean,
         gpuDmabuf: Boolean,
         gui: Boolean,
+        tier2Supported: Boolean = true,
+        tier3Supported: Boolean = true,
     ): String {
+        val effectiveTier = Settings.normalizeTier(tier, tier2Supported, tier3Supported)
         val gpuLabel = if (gpu) {
             if (gpuDmabuf) ", Vulkan GPU (dma-buf)" else ", Vulkan GPU"
         } else {
             ""
         }
         val guiLabel = if (gui) ", Wayland GUI" else ""
-        return "${distro ?: "unknown distribution"}, Tier $tier$gpuLabel$guiLabel"
+        return "${distro ?: "unknown distribution"}, Tier $effectiveTier$gpuLabel$guiLabel"
     }
 
     /** Called off the main thread, only after the settings page has authorized this export. */
