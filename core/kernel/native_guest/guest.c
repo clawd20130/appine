@@ -144,6 +144,7 @@
 #define SA_SIGINFO          0x00000004UL
 #define SA_RESTORER         0x04000000UL
 #define SA_ONSTACK          0x08000000UL
+#define SA_NODEFER          0x40000000UL
 
 #define SIG_UNBLOCK         1
 #define SIG_SETMASK         2
@@ -2591,6 +2592,7 @@ static void drain_released_holds(struct ThreadCtx *tctx) {
     for (;;) {
         lock_acquire(&g_mem_lock);
         uint64_t hid = pop_released_hold_locked();
+        uint64_t seq_tag = (hid != 0) ? alloc_unmap_seq_locked() : 0ULL;
         lock_release(&g_mem_lock);
         if (hid == 0) {
             break;
@@ -2600,6 +2602,7 @@ static void drain_released_holds(struct ThreadCtx *tctx) {
         slot->inline_flags = 0;
         slot->regs_valid = 0;
         slot->aux0 = hid;
+        slot->aux1 = seq_tag;
         rpc_exchange(slot, g_spin_short_ticks);
         uint32_t action = slot->action;
         __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
@@ -2812,11 +2815,15 @@ static void install_signal_handlers(void) {
     sa.mask = 1ULL << (SIGUSR2 - 1);
     sc4(SYS_rt_sigaction, SIGUSR2, (long)&sa, 0, 8);
 
-    /* Synchronous guest fault handlers */
+    /* Synchronous guest fault handlers: set SA_NODEFER on SIGSEGV/SIGBUS so
+     * fault_recover_pc recovery (for example safe_store_u32_guest during ACT_EXIT_THREAD
+     * inside fault_handler) traps cleanly instead of being killed by force_sig_fault. */
     sa.handler = fault_handler;
     sa.mask = 0;
+    sa.flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER;
     sc4(SYS_rt_sigaction, SIGSEGV, (long)&sa, 0, 8);
     sc4(SYS_rt_sigaction, SIGBUS,  (long)&sa, 0, 8);
+    sa.flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER;
     sc4(SYS_rt_sigaction, SIGILL,  (long)&sa, 0, 8);
     sc4(SYS_rt_sigaction, SIGFPE,  (long)&sa, 0, 8);
     sc4(SYS_rt_sigaction, SIGTRAP, (long)&sa, 0, 8);

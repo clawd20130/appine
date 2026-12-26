@@ -198,14 +198,17 @@ impl OvlStatCacheInner {
 /// `/dev/shm` Wayland buffers.
 pub(crate) struct OvlWritableMapHold {
     cache: Arc<OverlayStatCache>,
+    host_writers: Option<Arc<HostWriterState>>,
     tmpfs_dev: Option<u64>,
 }
 
 impl OvlWritableMapHold {
+    #[cfg(test)]
     pub(crate) fn new(cache: Arc<OverlayStatCache>) -> Self {
         cache.enter_mutation();
         Self {
             cache,
+            host_writers: None,
             tmpfs_dev: None,
         }
     }
@@ -214,14 +217,29 @@ impl OvlWritableMapHold {
         cache.enter_tmpfs_writable_map(dev);
         Self {
             cache,
+            host_writers: None,
             tmpfs_dev: Some(dev),
         }
     }
 
-    pub(crate) fn for_regular(cache: Arc<OverlayStatCache>, tmpfs_dev: Option<u64>) -> Self {
+    pub(crate) fn for_regular(
+        cache: Arc<OverlayStatCache>,
+        host_writers: Option<Arc<HostWriterState>>,
+        tmpfs_dev: Option<u64>,
+    ) -> Self {
         match tmpfs_dev {
             Some(dev) => Self::for_tmpfs(cache, dev),
-            None => Self::new(cache),
+            None => {
+                cache.enter_mutation();
+                if let Some(hw) = host_writers.as_ref() {
+                    hw.enter();
+                }
+                Self {
+                    cache,
+                    host_writers,
+                    tmpfs_dev: None,
+                }
+            }
         }
     }
 }
@@ -230,7 +248,12 @@ impl Drop for OvlWritableMapHold {
     fn drop(&mut self) {
         match self.tmpfs_dev {
             Some(dev) => self.cache.leave_tmpfs_writable_map(dev),
-            None => self.cache.leave_mutation(),
+            None => {
+                if let Some(hw) = self.host_writers.as_ref() {
+                    hw.leave();
+                }
+                self.cache.leave_mutation();
+            }
         }
     }
 }
@@ -7845,6 +7868,372 @@ mod tests {
         assert!(
             total_hits.load(Ordering::Relaxed) > 0,
             "host-writer stress test must exercise real concurrent cache hits"
+        );
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_store_fifo_fchmod_and_fchown() {
+        use crate::vfs::store::{ROOT, mode};
+
+        let mut fx = OverlayNativeFixture::new("fifo-fchmod-fchown");
+
+        // Create a Store-backed named FIFO in the overlay's lower layer and install a non-overlay
+        // `FileKind::Pipe` fd whose `OpenFile::node()` resolves to `Node::Store(ROOT_MOUNT, ino)`.
+        let fifo_fd = {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let state = task.state.borrow();
+            let vfs = state.vfs.as_ref().unwrap();
+            let store = vfs.store();
+            let lower = store.lookup(ROOT, b"lower").unwrap().unwrap();
+            let etc = store.lookup(lower, b"etc").unwrap().unwrap();
+            let fifo_ino = store
+                .mknod(etc, b"myfifo", mode::S_IFIFO | 0o644, 0, 0, 0)
+                .unwrap();
+            let pipe = crate::pipe::Pipe::fifo(fifo_ino, 1024);
+            let file = crate::fd::OpenFile::new(
+                crate::fd::FileKind::Pipe(crate::pipe::PipeEnd::open(&pipe, true, false)),
+                oflags::O_RDONLY | oflags::O_NONBLOCK,
+            );
+            file.borrow_mut().mnt = ROOT_MOUNT;
+            state
+                .fds
+                .borrow_mut()
+                .install_capped(file, false, 0..1024, 1024)
+                .unwrap()
+        };
+
+        // 1. Warm OverlayStatCache for /etc/myfifo.
+        let (r1, st1, hit1) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r1, Ok(0));
+        assert!(!hit1);
+        assert_eq!(stat_mode(&st1) & 0o777, 0o644);
+
+        let (r2, st2, hit2) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r2, Ok(0));
+        assert!(hit2);
+        assert_eq!(stat_mode(&st2) & 0o777, 0o644);
+
+        // 2. fchmod(52) on the non-overlay Store-backed FIFO fd must invalidate OverlayStatCache.
+        fx.sys(52, [fifo_fd as u64, 0o600, 0, 0, 0, 0]).unwrap();
+        let (r3, st3, hit3) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r3, Ok(0));
+        assert!(!hit3, "fchmod on Store-backed FIFO must invalidate cache");
+        assert_eq!(stat_mode(&st3) & 0o777, 0o600);
+
+        // Re-warm and verify fchown(55) also invalidates OverlayStatCache.
+        let (_, _, hit4) = fx.stat_path(b"/etc/myfifo", 0);
+        assert!(hit4);
+        fx.sys(55, [fifo_fd as u64, 1234, 5678, 0, 0, 0]).unwrap();
+        let (r5, st5, hit5) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r5, Ok(0));
+        assert!(!hit5, "fchown on Store-backed FIFO must invalidate cache");
+        assert_eq!(stat_uid(&st5), 1234);
+        assert_eq!(stat_gid(&st5), 5678);
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_coredump_write() {
+        let mut fx = OverlayNativeFixture::new("coredump-invalidate");
+
+        // Chdir into /etc so default `core_pattern` ("core") writes `/etc/core` in the overlay.
+        let p_etc = fx.put_cstr(0x000, b"/etc");
+        fx.sys(49, [p_etc, 0, 0, 0, 0, 0]).unwrap();
+
+        // Warm OverlayStatCache with negative ENOENT for /etc/core.
+        let (r1, _, hit1) = fx.stat_path(b"/etc/core", 0);
+        assert_eq!(r1, Err(Errno::ENOENT));
+        assert!(!hit1);
+        let (r2, _, hit2) = fx.stat_path(b"/etc/core", 0);
+        assert_eq!(r2, Err(Errno::ENOENT));
+        assert!(hit2);
+
+        // Run `coredump::dump` (writes ELF header + resident pages via `CoreWriter::put` ->
+        // `unlocked_io` outside `syscall::dispatch`).
+        let dumped = {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            {
+                let mut g = state.group.borrow_mut();
+                g.rlimits[crate::process::RLIMIT_CORE as usize] =
+                    (16 * 1024 * 1024, 16 * 1024 * 1024);
+            }
+            let mut cx = Cx::new(&fx.shared, k, &task, &mut state);
+            let cpu_state = fx.cpu.state();
+            let dumped = crate::coredump::dump(
+                &mut cx,
+                cpu_state,
+                crate::Signal::SEGV,
+                &crate::signal::SigInfo::fault(1 /* SEGV_MAPERR */, 0, 0),
+            );
+            fx.fast.refresh(&fx.shared, cx.task, cx.t);
+            dumped
+        };
+        assert!(dumped, "expected coredump::dump to write /etc/core");
+
+        // Next stat must miss cache and observe the full non-empty core file.
+        let (r3, st3, hit3) = fx.stat_path(b"/etc/core", 0);
+        assert_eq!(r3, Ok(0));
+        assert!(!hit3, "coredump::dump must invalidate OverlayStatCache");
+        assert!(
+            stat_size(&st3) >= PAGE_SIZE,
+            "expected full ELF core size, got {}",
+            stat_size(&st3)
+        );
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_shared_store_peer_and_truncate_host_object() {
+        use crate::vfs::store::{ROOT, Store};
+
+        let mut fx = OverlayNativeFixture::new("shared-store-peer");
+
+        // Warm OverlayStatCache for /etc/demo.conf (initial size 5: "hello").
+        let (r1, st1, hit1) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r1, Ok(0));
+        assert!(!hit1);
+        assert_eq!(stat_size(&st1), 5);
+        let (_, _, hit2) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit2);
+
+        // Flush the fixture's initial deferred setup commit (no timer thread runs in unit tests)
+        // before opening a peer Store connection against the same directory.
+        fx.shared
+            .lock()
+            .vfs
+            .as_ref()
+            .unwrap()
+            .store()
+            .commit()
+            .unwrap();
+        let peer = Store::open_short(&fx._dir.0).unwrap();
+
+        // 1. `write_file_in` commits via SQLite on the peer connection -> must invalidate.
+        crate::write_file_in(
+            &peer,
+            "/lower/etc/demo.conf",
+            b"updated-by-peer",
+            0o644,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+        let (r3, st3, hit3) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r3, Ok(0));
+        assert!(!hit3, "peer write_file_in commit must invalidate cache");
+        assert_eq!(stat_size(&st3), 15);
+
+        // 2. Peer host-object truncate (`object_modified` with active_users > 1) -> must invalidate.
+        let (_, _, hit4) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit4);
+        let demo_ino = {
+            let lower = peer.lookup(ROOT, b"lower").unwrap().unwrap();
+            let etc = peer.lookup(lower, b"etc").unwrap().unwrap();
+            peer.lookup(etc, b"demo.conf").unwrap().unwrap()
+        };
+        peer.truncate(demo_ino, 2).unwrap();
+        let (r5, st5, hit5) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r5, Ok(0));
+        assert!(!hit5, "peer Store::truncate must invalidate cache");
+        assert_eq!(stat_size(&st5), 2);
+
+        // 3. `truncate_host_object` without `host_opened` (simulating partial failure in
+        //    `browse::open_write`) -> must invalidate.
+        let (_, _, hit6) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit6);
+        let f = peer.open_object(demo_ino, true).unwrap();
+        peer.truncate_host_object(&f).unwrap();
+        drop(f);
+        let (r7, st7, hit7) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r7, Ok(0));
+        assert!(!hit7, "truncate_host_object must invalidate cache");
+        assert_eq!(stat_size(&st7), 0);
+
+        // 4. Writable `MAP_SHARED` hold on a peer Machine sharing the same Store must keep this
+        //    Machine's OverlayStatCache bypassed via `HostWriterState` until released.
+        let (_, _, hit8) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit8);
+        let peer_cache = Arc::new(OverlayStatCache::new());
+        let peer_hold = OvlWritableMapHold::for_regular(
+            peer_cache,
+            Some(peer.host_writer_state().clone()),
+            None,
+        );
+        let (r9, _, hit9) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r9, Ok(0));
+        assert!(
+            !hit9,
+            "active peer writable MAP_SHARED hold must bypass OverlayStatCache"
+        );
+        drop(peer_hold);
+        let (_, _, hit10) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit10, "first lookup after peer hold drops repopulates");
+        let (_, _, hit11) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit11, "caching must resume after peer hold drops");
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_loopdev_open_autoload() {
+        use crate::vfs::Vfs;
+        use crate::vfs::store::{ROOT, Store, mode};
+
+        let dir = std::env::temp_dir().join(format!(
+            "appine-ovl-fast-{}-loopdev-autoload",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _dir = TempDir(dir.clone());
+        {
+            let store = Store::create(&dir).unwrap();
+            store.mkdir(ROOT, b"dev", 0o755, 0, 0).unwrap();
+            let lower = store.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+            store.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
+            store.mkdir(ROOT, b"work", 0o755, 0, 0).unwrap();
+            store.mkdir(ROOT, b"merged", 0o755, 0, 0).unwrap();
+            let etc = store.mkdir(lower, b"etc", 0o755, 0, 0).unwrap();
+            // Block device node for unused loop minor 42 (major 7).
+            store
+                .mknod(
+                    etc,
+                    b"trigger_loop42",
+                    mode::S_IFBLK | 0o660,
+                    (7 << 8) | 42,
+                    0,
+                    0,
+                )
+                .unwrap();
+            store.create_file(etc, b"marker", 0o644, 0, 0).unwrap();
+        }
+
+        let mut kernel = Kernel::new(Tier::Interpreter);
+        kernel.vfs = Some(Rc::new(Vfs::open(&dir).unwrap()));
+        let (proc, _, mut cpu) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let shared = Arc::new(Shared::new(kernel));
+        let (page, mut fast) = {
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            task.native_exec.set(true);
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let page = cx
+                .mm_mut()
+                .mmap(
+                    0,
+                    PAGE_SIZE * 4,
+                    prot::READ | prot::WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            let put = |cx: &Cx<'_>, off: u64, b: &[u8]| {
+                write_cstr(cx, page + off, b);
+                page + off
+            };
+            let call = |cx: &mut Cx<'_>, cpu: &mut Cpu, nr: u64, args: [u64; 6]| {
+                let s = cpu.state_mut();
+                s.x[..6].copy_from_slice(&args);
+                s.x[8] = nr;
+                let _ = super::super::dispatch(cx, cpu);
+                assert_eq!(cpu.state().x[0] as i64, 0, "setup syscall {nr} failed");
+            };
+            let s_ovl = put(&cx, 0x000, b"overlay");
+            let s_tgt = put(&cx, 0x100, b"/merged");
+            let s_opts = put(&cx, 0x200, b"lowerdir=/lower,upperdir=/upper,workdir=/work");
+            call(&mut cx, &mut cpu, 40, [s_ovl, s_tgt, s_ovl, 0, s_opts, 0]);
+            call(&mut cx, &mut cpu, 51, [s_tgt, 0, 0, 0, 0, 0]);
+            let s_slash = put(&cx, 0x300, b"/");
+            call(&mut cx, &mut cpu, 49, [s_slash, 0, 0, 0, 0, 0]);
+            let fast = Fast::new(&shared, cx.task, cx.t);
+            (page, fast)
+        };
+
+        let stat_marker = |fast: &mut Fast, cpu: &mut Cpu| -> bool {
+            let task = shared.lock().tasks[&proc.pid].clone();
+            let mut out = [0u8; 512];
+            let p_va = page + 0x400;
+            let buf_va = page + 0x1000;
+            {
+                let k = shared.lock();
+                let mut state = task.state.borrow_mut();
+                let cx = Cx::new(&shared, k, &task, &mut state);
+                write_cstr(&cx, p_va, b"/etc/marker");
+            }
+            let args = [AT_FDCWD as i64 as u64, p_va, buf_va, 0, 0, 0];
+            if fast
+                .native_syscall(&shared, &task, 79, &args, Some(b"/etc/marker"), &mut out)
+                .is_some()
+            {
+                return true;
+            }
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let ep = shared
+                .ovl_stat()
+                .snapshot_epoch(cx.t.vfs.as_ref().unwrap().store().host_writer_state());
+            let mut buf = [0u8; 256];
+            buf[..11].copy_from_slice(b"/etc/marker");
+            *cx.task.native_inline_path.borrow_mut() = Some((p_va, buf, 11));
+            let s = cpu.state_mut();
+            s.x[..6].copy_from_slice(&args);
+            s.x[8] = 79;
+            let _ = super::super::dispatch(&mut cx, cpu);
+            *cx.task.native_inline_path.borrow_mut() = None;
+            let stat_out = cx.task.native_last_stat_out.borrow_mut().take();
+            let stat_ovl_mnt = cx.task.native_last_stat_ovl_mnt.take();
+            fast.refresh(&shared, cx.task, cx.t);
+            record_native_stat_cache(
+                &shared,
+                &cx,
+                fast,
+                79,
+                &args,
+                Some(b"/etc/marker"),
+                ep,
+                cpu.state().x[0] as i64,
+                stat_out,
+                stat_ovl_mnt,
+            );
+            false
+        };
+
+        assert!(!stat_marker(&mut fast, &mut cpu));
+        assert!(stat_marker(&mut fast, &mut cpu));
+
+        // Plain `openat(O_RDONLY)` (whitelisted by `is_non_fs_mutating_syscall`) opening loop
+        // minor 42 triggers `loopdev::add_node` -> `mknod("/dev/loop42")` and must invalidate
+        // `OverlayStatCache`.
+        {
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            write_cstr(&cx, page + 0x500, b"/etc/trigger_loop42");
+            let s = cpu.state_mut();
+            s.x[..6].copy_from_slice(&[
+                AT_FDCWD as i64 as u64,
+                page + 0x500,
+                oflags::O_RDONLY as u64,
+                0,
+                0,
+                0,
+            ]);
+            s.x[8] = 56;
+            let _ = super::super::dispatch(&mut cx, &mut cpu);
+            assert!(
+                (cpu.state().x[0] as i64) >= 0,
+                "openat(O_RDONLY) on loop42 block node failed: {}",
+                cpu.state().x[0] as i64
+            );
+            fast.refresh(&shared, cx.task, cx.t);
+        }
+
+        assert!(
+            !stat_marker(&mut fast, &mut cpu),
+            "openat(O_RDONLY) autoloading /dev/loop42 must invalidate OverlayStatCache"
         );
     }
 }

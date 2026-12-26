@@ -170,6 +170,15 @@ impl HostWriterState {
         debug_assert!((prev & HOST_WRITER_ACTIVE_MASK) > 0);
     }
 
+    /// Advances the cross-connection invalidation epoch without changing `active_writers`,
+    /// ensuring peer `Machine`s and live `OverlayStatCache` readers observe shared-store commits,
+    /// `write_file*`, and host-object writes/truncations.
+    #[inline]
+    pub(crate) fn bump(&self) {
+        self.state
+            .fetch_add(HOST_WRITER_EPOCH_STEP, Ordering::AcqRel);
+    }
+
     /// Returns `Some(epoch)` when no host writer is currently open on this store, or `None` while
     /// any host writer is active.
     #[inline]
@@ -4172,6 +4181,9 @@ impl Store {
         // for deletion: the thread judges by the counter whether this commit is durable
         // ([`Meta::sync_metadata`])
         let before = self.meta.commits.bump();
+        if self.meta.commits.active_users() > 1 {
+            self.host_writers.bump();
+        }
         let id = before + 1;
         if self.last_seen_commit.replace(id) != before {
             self.meta_commits_floor.set(before);
@@ -4502,6 +4514,9 @@ impl Store {
             return;
         }
         self.mark_dirty_object(ino);
+        if self.meta.commits.active_users() > 1 {
+            self.host_writers.bump();
+        }
         self.meta.note_mutation();
         if self.cached(|c| c.row(ino).is_some_and(|(_, d)| d.obj_stat.is_some())) {
             let _ = self.clear_persisted_object_stat(ino, false);
@@ -4993,7 +5008,9 @@ impl Store {
     /// transaction before taking guest kernel locks, then clip their page tables before ftruncate.
     pub(crate) fn truncate_host_object(&self, file: &File) -> Result<(), Errno> {
         self.commit()?;
-        crate::machine::truncate_host_object(self.objects.parent().unwrap(), file)
+        let res = crate::machine::truncate_host_object(self.objects.parent().unwrap(), file);
+        self.host_writers.bump();
+        res
     }
 
     /// Truncates a regular file.

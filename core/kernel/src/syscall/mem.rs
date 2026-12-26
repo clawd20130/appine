@@ -453,9 +453,14 @@ pub(super) fn mmap(
                     .then_some(ovl_map_hold_kind)
                     .flatten()
                     .map(|tmpfs_dev| {
+                        let host_writers = tmpfs_dev
+                            .is_none()
+                            .then(|| cx.vfs().ok().map(|v| v.store().host_writer_state().clone()))
+                            .flatten();
                         let hold = std::sync::Arc::new(
                             crate::syscall::fast::OvlWritableMapHold::for_regular(
                                 cx.shared.ovl_stat_arc(),
+                                host_writers,
                                 tmpfs_dev,
                             ),
                         );
@@ -560,8 +565,13 @@ pub(super) fn mmap(
     if deny_write {
         cx.mm_mut().deny_write(start, len);
     } else if let Some(tmpfs_dev) = ovl_map_hold_kind {
+        let host_writers = tmpfs_dev
+            .is_none()
+            .then(|| cx.vfs().ok().map(|v| v.store().host_writer_state().clone()))
+            .flatten();
         let hold = std::sync::Arc::new(crate::syscall::fast::OvlWritableMapHold::for_regular(
             cx.shared.ovl_stat_arc(),
+            host_writers,
             tmpfs_dev,
         ));
         cx.mm_mut().set_ovl_writable(start, len, hold);

@@ -682,6 +682,127 @@ __asm__(
 }
 
 #[test]
+fn tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_sigsegv_nodefer.so");
+    let (_, guest_src_base) = output("tier3_sigsegv_nodefer_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_sigsegv_nodefer_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static unsigned char g_child_stack[65536] __attribute__((aligned(16)));
+
+__attribute__((noreturn)) static void child_fault_main(void) {
+    /* Point clear_child_tid at an unmapped < 256 GiB address, then trigger a fatal SIGSEGV.
+     * Inside fault_handler (with SIGSEGV active), ACT_EXIT_THREAD runs safe_store_u32_guest,
+     * which requires SA_NODEFER on SIGSEGV so fault_recover_pc recovers cleanly instead of
+     * letting Linux force_sig_fault kill the shared helper process (and the parent!). */
+    sc6(96, 0x00100000L, 0, 0, 0, 0, 0); /* SYS_set_tid_address */
+    *(volatile unsigned int *)0 = 1u;
+    sc6(94, 99, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static long spawn_vm_child(void *stack_top) {
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    register long x0 __asm__("x0") = 0x100 | 17; /* CLONE_VM | SIGCHLD */
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register void (*x9)(void) __asm__("x9") = child_fault_main;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "br x9\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x9)
+        : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) void _start(void) {
+    long child = spawn_vm_child(g_child_stack + sizeof(g_child_stack));
+    if (child <= 0) {
+        sc6(94, 10, 0, 0, 0, 0, 0);
+    }
+    int wstatus = 0;
+    long waited = sc6(260, child, (long)&wstatus, 0, 0, 0, 0); /* SYS_wait4 */
+    if (waited != child) {
+        sc6(94, 11, 0, 0, 0, 0, 0);
+    }
+    if ((wstatus & 0x7f) != 11 /* SIGSEGV */) {
+        sc6(94, 12, 0, 0, 0, 0, 0);
+    }
+    const char msg[] = "parent_survived\n";
+    sc6(64, 1, (long)msg, (long)(sizeof(msg) - 1), 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 sigsegv nodefer guest",
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1"])
+        .arg(&guest_bin_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run tier 3 sigsegv nodefer guest: {e}"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "parent died or failed after CLONE_VM child faulted with invalid clear_child_tid: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out), "parent_survived\n");
+    assert!(
+        !stderr(&out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

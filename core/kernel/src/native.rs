@@ -4468,13 +4468,23 @@ pub(crate) fn run_loop(
         let op = slot.read_op();
         if op == RPC_RELEASE_HOLD {
             let hold_id = slot.read_aux0();
-            if hold_id != 0 {
+            let unmap_seq = decode_unmap_seq_tag(slot.read_aux1());
+            if let Some(seq) = unmap_seq {
+                wait_unmap_fork_barrier(&proc, seq);
+            }
+            {
                 let _k = shared.lock();
-                task.res
-                    .borrow()
-                    .mm
-                    .borrow_mut()
-                    .native_release_ovl_hold(hold_id);
+                // Declared after `_k` so `UnmapCommitGuard::drop` runs under BKL after
+                // `native_release_ovl_hold`, ensuring `execute_fork` never clones a pre-fork
+                // released hold into a forked child.
+                let _unmap_commit = unmap_seq.map(|seq| UnmapCommitGuard::new(&proc, seq));
+                if hold_id != 0 {
+                    task.res
+                        .borrow()
+                        .mm
+                        .borrow_mut()
+                        .native_release_ovl_hold(hold_id);
+                }
             }
             slot.write_simple_reply(ACT_RESUME, 0, 0);
             wake_guest_slot(slot);
@@ -4532,6 +4542,9 @@ pub(crate) fn run_loop(
                         let mut cx = Cx::new(shared, k, task, &mut state);
                         prepare_exit(&mut cx)
                     };
+                    if let Some(nt) = task.native.borrow_mut().as_mut() {
+                        nt.in_rpc = true;
+                    }
                     return reply_exit_for_task(task, exit_is_group, clear_tid_for_exit);
                 }
             }
@@ -6484,5 +6497,110 @@ mod tests {
             assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_flags).read(), 0);
             assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_len).read(), 0);
         }
+    }
+
+    #[test]
+    fn fork_unmap_barrier_orders_pre_fork_release_hold_before_fork_native() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+        let (proc, _gctrl) = make_test_proc(std::process::id() as i32);
+        proc.mark_clean_exit();
+
+        let mut kernel = crate::kernel::Kernel::new(Tier::Interpreter);
+        let (p, _, _) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let shared = Arc::new(Shared::new(kernel));
+        let host_writers = crate::vfs::store::HostWriterState::new();
+        let hold_id = {
+            let k = shared.lock();
+            let task = k.tasks[&p.pid].clone();
+            let state = task.state.borrow();
+            let mut mm = state.mm.borrow_mut();
+            mm.set_native(std::process::id() as i32);
+            let hold = Arc::new(crate::syscall::fast::OvlWritableMapHold::new(
+                shared.ovl_stat_arc(),
+            ));
+            mm.native_alloc_ovl_hold(hold)
+        };
+        assert!(
+            shared.ovl_stat().snapshot_epoch(&host_writers).is_none(),
+            "active native OvlWritableMapHold must keep OverlayStatCache bypassed"
+        );
+
+        // Simulate `drain_released_holds` allocating `seq = 1` under `g_mem_lock` BEFORE
+        // `ACT_FORK_PROC`, while `RPC_RELEASE_HOLD(hold_id, seq=1)` races with `execute_fork`.
+        let fguard = ForkFlightGuard::begin(Arc::clone(&proc));
+        let proc_rel = Arc::clone(&proc);
+        let shared_rel = Arc::clone(&shared);
+        let pid = p.pid;
+        let rel_t = std::thread::spawn(move || {
+            wait_unmap_fork_barrier(&proc_rel, 1);
+            let k = shared_rel.lock();
+            let _commit = UnmapCommitGuard::new(&proc_rel, 1);
+            let task = k.tasks[&pid].clone();
+            task.res
+                .borrow()
+                .mm
+                .borrow_mut()
+                .native_release_ovl_hold(hold_id);
+        });
+
+        // Publishing `fork_unmap_seq = 1` must let pre-fork `RPC_RELEASE_HOLD(seq = 1)` finish
+        // and drop `hold_id` from parent `Mm` BEFORE `wait_pre_fork_unmaps_committed` returns.
+        fguard.publish_unmap_seq(1);
+        assert!(wait_pre_fork_unmaps_committed(&proc, 1));
+        rel_t.join().unwrap();
+
+        let child_mm = {
+            let k = shared.lock();
+            let task = k.tasks[&pid].clone();
+            let state = task.state.borrow();
+            let child = state.mm.borrow().fork_native(9999);
+            drop(fguard);
+            child
+        };
+
+        assert!(
+            shared.ovl_stat().snapshot_epoch(&host_writers).is_some(),
+            "forked child must not inherit a pre-fork released OvlWritableMapHold"
+        );
+        drop(child_mm);
+    }
+
+    #[test]
+    fn reply_exit_for_task_wakes_helper_slot_only_when_in_rpc_is_set() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+        let (proc, _gctrl) = make_test_proc(std::process::id() as i32);
+        proc.mark_clean_exit();
+
+        let mut kernel = crate::kernel::Kernel::new(Tier::Interpreter);
+        let (p, _, _) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let task = kernel.tasks[&p.pid].clone();
+        // Simulate a multi-threaded native process with two live threads (`active_threads == 2`)
+        // so `reply_exit` sends `ACT_EXIT_THREAD` with `clear_child_tid`.
+        let sibling = NativeThread::new_clone_child(Arc::clone(&proc), 1, false);
+        let mut main_nt = NativeThread::new_main(Arc::clone(&proc));
+        let slot0 = proc.shm.slot(0);
+        slot0.state().store(SLOT_REQ_READY, Ordering::Release);
+
+        // With `in_rpc == false` (the pre-fix state during BKL-free fast-path panic),
+        // `reply_exit` does not wake the helper slot.
+        main_nt.in_rpc = false;
+        main_nt.reply_exit(false, 0x2000_0000);
+        assert_eq!(slot0.state().load(Ordering::Acquire), SLOT_REQ_READY);
+
+        // Marking `in_rpc = true` before `reply_exit_for_task` (the fixed panic path) wakes the
+        // helper thread cleanly with `ACT_EXIT_THREAD` and `aux0 = clear_child_tid`.
+        main_nt.in_rpc = true;
+        *task.native.borrow_mut() = Some(main_nt);
+        let exit = reply_exit_for_task(&task, false, 0x2000_0000);
+        assert!(matches!(exit, NativeExit::Exit));
+        assert_eq!(slot0.state().load(Ordering::Acquire), SLOT_RESP_READY);
+        unsafe {
+            assert_eq!(
+                std::ptr::addr_of!((*slot0.ptr).action).read(),
+                ACT_EXIT_THREAD
+            );
+            assert_eq!(std::ptr::addr_of!((*slot0.ptr).aux0).read(), 0x2000_0000);
+        }
+        drop(sibling);
     }
 }

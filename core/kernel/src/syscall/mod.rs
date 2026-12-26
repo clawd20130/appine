@@ -217,6 +217,28 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
                     {
                         return false;
                     }
+                    let is_unpinned_store_node =
+                        |n: &crate::vfs::Node, ino: crate::vfs::store::Ino| {
+                            fb.pseudo
+                                || cx.t.vfs.as_ref().is_some_and(|vfs| {
+                                    vfs.mapped_tmpfs_dev(n, ino).is_some_and(|dev| {
+                                        !vfs.overlay().pinned().any(|p| p == dev)
+                                    })
+                                })
+                        };
+                    if matches!(nr, 52 | 55) {
+                        // `fchmod` / `fchown` mutate Store inode metadata for any fd backed by a
+                        // `Node::Store` (named FIFOs, dev-node PTYs, Render/ALSA device nodes,
+                        // regular files). Skip only when there is no Store backing node or it
+                        // lives on a pseudo file or unpinned tmpfs.
+                        return match fb.node() {
+                            None | Some(crate::vfs::Node::Pseudo(..)) => true,
+                            Some(n @ crate::vfs::Node::Store(_, ino)) => {
+                                is_unpinned_store_node(&n, ino)
+                            }
+                            _ => false,
+                        };
+                    }
                     match &fb.kind {
                         crate::fd::FileKind::Pipe(_)
                         | crate::fd::FileKind::Socket(_)
@@ -234,14 +256,7 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
                         | crate::fd::FileKind::AlsaTimer { .. }
                         | crate::fd::FileKind::Pty(_) => true,
                         crate::fd::FileKind::Regular { ino, .. } => {
-                            fb.pseudo
-                                || fb.node().is_some_and(|n| {
-                                    cx.t.vfs.as_ref().is_some_and(|vfs| {
-                                        vfs.mapped_tmpfs_dev(&n, *ino).is_some_and(|dev| {
-                                            !vfs.overlay().pinned().any(|p| p == dev)
-                                        })
-                                    })
-                                })
+                            fb.pseudo || fb.node().is_some_and(|n| is_unpinned_store_node(&n, *ino))
                         }
                         _ => false,
                     }
