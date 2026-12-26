@@ -1692,30 +1692,8 @@ impl<'a> Cx<'a> {
     /// below a grows-down mapping grows it first, as Linux's fault handler does for kernel accesses
     /// ([`Mm::grow_for`]).
     pub fn read_user(&self, src: UserSlice, dst: &mut [u8]) -> Result<(), Errno> {
-        if self.task.native_inline_active.get() {
-            let (hit, has_staged_out, flush_fault) = {
-                let borrow = self.task.native_inline_io.borrow();
-                if let Some(io) = borrow.as_deref() {
-                    if let Some(err) = io.flush_fault {
-                        (false, false, Some(err))
-                    } else if io.out_cnt == 0 && !dst.is_empty() && io.try_read(src.addr, dst) {
-                        (true, false, None)
-                    } else {
-                        (false, io.out_cnt > 0, None)
-                    }
-                } else {
-                    (false, false, None)
-                }
-            };
-            if let Some(err) = flush_fault {
-                return Err(err);
-            }
-            if hit {
-                return Ok(());
-            }
-            if has_staged_out {
-                self.flush_native_inline_out()?;
-            }
+        if self.task.native_inline_active.get() && self.try_inline_read(src.addr, dst)? {
+            return Ok(());
         }
         let r = self.mm().read(src, dst);
         if r.is_err() && self.grow_for(src) {
@@ -1727,38 +1705,57 @@ impl<'a> Cx<'a> {
     /// Writes guest memory as the kernel does (`copy_to_user`, [`Mm::write`]), growing grows-down
     /// mappings like [`Cx::read_user`].
     pub fn write_user(&self, dst: UserSlice, data: &[u8]) -> Result<(), Errno> {
-        if self.task.native_inline_active.get() {
-            let (staged, flush_fault) = {
-                let mut borrow = self.task.native_inline_io.borrow_mut();
-                if let Some(io) = borrow.as_deref_mut() {
-                    if let Some(err) = io.flush_fault {
-                        (false, Some(err))
-                    } else if data.is_empty() {
-                        (false, None)
-                    } else if io.try_stage_write(dst.addr, data) {
-                        (true, None)
-                    } else {
-                        (false, None)
-                    }
-                } else {
-                    (false, None)
-                }
-            };
-            if let Some(err) = flush_fault {
-                return Err(err);
-            }
-            if staged {
-                return Ok(());
-            }
-            if !data.is_empty() {
-                self.flush_native_inline_out()?;
-            }
+        if self.task.native_inline_active.get() && self.try_inline_write(dst.addr, data)? {
+            return Ok(());
         }
         let r = self.mm().write(dst, data);
         if r.is_err() && self.grow_for(dst) {
             return self.mm().write(dst, data);
         }
         r
+    }
+
+    fn try_inline_read(&self, addr: u64, dst: &mut [u8]) -> Result<bool, Errno> {
+        let need_flush = {
+            let borrow = self.task.native_inline_io.borrow();
+            let Some(io) = borrow.as_deref() else {
+                return Ok(false);
+            };
+            if let Some(err) = io.flush_fault {
+                return Err(err);
+            }
+            if io.out_cnt == 0 && io.try_read(addr, dst) {
+                return Ok(true);
+            }
+            io.out_cnt > 0
+        };
+        if need_flush {
+            self.flush_native_inline_out()?;
+        }
+        Ok(false)
+    }
+
+    fn try_inline_write(&self, addr: u64, data: &[u8]) -> Result<bool, Errno> {
+        let need_flush = {
+            let mut borrow = self.task.native_inline_io.borrow_mut();
+            let Some(io) = borrow.as_deref_mut() else {
+                return Ok(false);
+            };
+            if let Some(err) = io.flush_fault {
+                return Err(err);
+            }
+            if data.is_empty() {
+                return Ok(false);
+            }
+            if io.try_stage_write(addr, data) {
+                return Ok(true);
+            }
+            io.out_cnt > 0
+        };
+        if need_flush {
+            self.flush_native_inline_out()?;
+        }
+        Ok(false)
     }
 
     /// Flushes any staged native inline output slices to guest memory in strict order and
@@ -1768,8 +1765,7 @@ impl<'a> Cx<'a> {
         if !self.task.native_inline_active.get() {
             return Ok(());
         }
-        let mut staged_buf = [0u8; crate::native::NATIVE_INLINE_OUT_MAX];
-        let (slices, cnt) = {
+        let has_staged = {
             let mut borrow = self.task.native_inline_io.borrow_mut();
             let Some(io) = borrow.as_deref_mut() else {
                 return Ok(());
@@ -1779,9 +1775,22 @@ impl<'a> Cx<'a> {
                 io.clear_staged();
                 return Err(err);
             }
-            if io.out_cnt == 0 {
+            io.out_cnt > 0
+        };
+        if has_staged {
+            self.flush_staged_out_slices()?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn flush_staged_out_slices(&self) -> Result<(), Errno> {
+        let mut staged_buf = [0u8; crate::native::NATIVE_INLINE_OUT_MAX];
+        let (slices, cnt) = {
+            let mut borrow = self.task.native_inline_io.borrow_mut();
+            let Some(io) = borrow.as_deref_mut() else {
                 return Ok(());
-            }
+            };
             let used = usize::from(io.out_used);
             staged_buf[..used].copy_from_slice(&io.out_buf[..used]);
             let out = (io.out_slices, io.out_cnt);
@@ -2193,17 +2202,19 @@ impl<'a> Cx<'a> {
         // inputs (recording any flush EFAULT on `NativeInlineIo::flush_fault` for propagation).
         // When other threads share the native helper, also invalidate output capabilities across
         // the BKL release so concurrent `mprotect`/`munmap` cannot race with later output staging.
-        let multi_threaded = self
-            .task
-            .native
-            .borrow()
-            .as_ref()
-            .is_some_and(|nt| nt.proc().is_multithreaded());
-        let _ = if multi_threaded {
-            self.invalidate_native_inline_io()
-        } else {
-            self.flush_native_inline_out()
-        };
+        if self.task.native_inline_active.get() {
+            let multi_threaded = self
+                .task
+                .native
+                .borrow()
+                .as_ref()
+                .is_some_and(|nt| nt.proc().is_multithreaded());
+            let _ = if multi_threaded {
+                self.invalidate_native_inline_io()
+            } else {
+                self.flush_native_inline_out()
+            };
+        }
         crate::cell::assert_none_held();
         self.task.sleeping.store(true, Ordering::SeqCst);
         drop(self.k.take());

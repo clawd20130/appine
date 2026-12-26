@@ -112,7 +112,13 @@
 #define IOCTL_SYNC_IOC_FILE_INFO_CMD    0xc0383e04u
 
 /* ---- Linux ABI constants ---- */
-#define THREAD_CTX_HEADER_SIZE 4096ULL
+#define THREAD_CTX_HEADER_SIZE   4096ULL
+#define ABI_STAT_SIZE            128u
+#define ABI_STATX_SIZE           256u
+#define ABI_STATFS_SIZE          120u
+#define ABI_POLLFD_SIZE          8u
+#define ABI_SYNC_FILE_INFO_SIZE  56u
+#define ABI_SYNC_FENCE_INFO_SIZE 80u
 
 #define PROT_NONE           0
 #define PROT_READ           1
@@ -1849,6 +1855,14 @@ static void install_helper_fds(int shm_fd, int ctrl_fd, int fail_code) {
     close_fds_from(5u);
 }
 
+static inline void clear_slot_inline_io(struct NativeSlot *slot) {
+    slot->inline_flags = 0;
+    slot->inline_path_len = 0;
+    slot->inline_in_cnt = 0;
+    slot->inline_out_cap_cnt = 0;
+    slot->inline_out_cnt = 0;
+}
+
 /* Reinitializes a freshly forked child helper: swaps fds 3/4 to child SHM/ctrl, unmaps parent SHM
  * and foreign thread altstacks, resets single-thread state, and returns child slot 0. */
 static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
@@ -1895,20 +1909,8 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
     slot->op = RPC_FORK_DONE;
     slot->aux0 = (uint64_t)(uint32_t)cpid;
     slot->aux1 = (uint64_t)(uint32_t)ctid;
-    slot->inline_flags = 0;
-    slot->inline_path_len = 0;
-    slot->inline_in_cnt = 0;
-    slot->inline_out_cap_cnt = 0;
-    slot->inline_out_cnt = 0;
+    clear_slot_inline_io(slot);
     return slot;
-}
-
-static inline void clear_slot_inline_io(struct NativeSlot *slot) {
-    slot->inline_flags = 0;
-    slot->inline_path_len = 0;
-    slot->inline_in_cnt = 0;
-    slot->inline_out_cap_cnt = 0;
-    slot->inline_out_cnt = 0;
 }
 
 /* Copies a short NUL-terminated path (`path_va`) into `slot->inline_path` for path-stat and
@@ -1995,6 +1997,129 @@ static void push_inline_out_cap(struct ThreadCtx *tctx, struct NativeSlot *slot,
     }
 }
 
+static void stage_inline_sendmsg(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                                 size_t *in_used, uint64_t fd, uint64_t msg_va) {
+    if ((int32_t)fd < 0) return;
+    int hdr_off = push_inline_in(tctx, slot, in_used, msg_va, sizeof(struct k_msghdr));
+    if (hdr_off < 0) return;
+
+    struct k_msghdr mh;
+    memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
+    if (mh.msg_iovlen >= 1 && mh.msg_iovlen <= 2 && mh.msg_iov != 0) {
+        int iv_off = push_inline_in(tctx, slot, in_used,
+                                    (uint64_t)(uintptr_t)mh.msg_iov,
+                                    mh.msg_iovlen * sizeof(struct k_iovec));
+        if (iv_off >= 0) {
+            for (size_t k = 0; k < mh.msg_iovlen; k++) {
+                struct k_iovec iv;
+                memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
+                push_inline_in(tctx, slot, in_used,
+                               (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len);
+            }
+        }
+    }
+    if (mh.msg_control != 0 && mh.msg_controllen <= 256) {
+        push_inline_in(tctx, slot, in_used,
+                       (uint64_t)(uintptr_t)mh.msg_control, mh.msg_controllen);
+    }
+}
+
+static void stage_inline_recvmsg(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                                 size_t *in_used, uint64_t fd, uint64_t msg_va,
+                                 int single_threaded) {
+    if ((int32_t)fd < 0) return;
+    int hdr_off = push_inline_in(tctx, slot, in_used, msg_va, sizeof(struct k_msghdr));
+    if (hdr_off < 0) return;
+
+    struct k_msghdr mh;
+    memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
+    if (single_threaded) {
+        push_inline_out_cap(tctx, slot, msg_va, sizeof(struct k_msghdr), single_threaded);
+        if (mh.msg_name != 0 && mh.msg_namelen > 0 && mh.msg_namelen <= 128) {
+            push_inline_out_cap(tctx, slot, (uint64_t)(uintptr_t)mh.msg_name,
+                                mh.msg_namelen, single_threaded);
+        }
+    }
+    if (mh.msg_iovlen >= 1 && mh.msg_iovlen <= 2 && mh.msg_iov != 0) {
+        int iv_off = push_inline_in(tctx, slot, in_used,
+                                    (uint64_t)(uintptr_t)mh.msg_iov,
+                                    mh.msg_iovlen * sizeof(struct k_iovec));
+        if (iv_off >= 0 && single_threaded) {
+            for (size_t k = 0; k < mh.msg_iovlen; k++) {
+                struct k_iovec iv;
+                memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
+                push_inline_out_cap(tctx, slot,
+                                    (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len,
+                                    single_threaded);
+            }
+        }
+    }
+}
+
+static void stage_inline_ioctl(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                               size_t *in_used, uint64_t fd, uint64_t cmd, uint64_t arg,
+                               int single_threaded) {
+    if ((int32_t)fd < 0) return;
+    uint32_t dir = (uint32_t)((cmd >> 30) & 3u);
+    size_t sz = (size_t)((cmd >> 16) & 0x3fffu);
+    uint32_t tn = (uint32_t)(cmd & 0xffffu);
+    int req_off = -1;
+    if ((dir & 1u) != 0) {
+        req_off = push_inline_in(tctx, slot, in_used, arg, sz);
+        if (req_off >= 0) {
+            if (tn == IOCTL_VIRTGPU_EXECBUFFER && sz >= 28) {
+                uint32_t clen = 0, handles = 0;
+                uint64_t cptr = 0, hptr = 0;
+                memcpy(&clen, slot->inline_in + req_off + 4, 4);
+                memcpy(&cptr, slot->inline_in + req_off + 8, 8);
+                memcpy(&hptr, slot->inline_in + req_off + 16, 8);
+                memcpy(&handles, slot->inline_in + req_off + 24, 4);
+                push_inline_in(tctx, slot, in_used, cptr, clen);
+                if (handles <= 64) {
+                    push_inline_in(tctx, slot, in_used, hptr, (size_t)handles * 4u);
+                }
+            } else if (tn == IOCTL_VIRTGPU_RESOURCE_CREATE && sz >= 40) {
+                uint32_t clen = 0;
+                uint64_t cptr = 0;
+                memcpy(&clen, slot->inline_in + req_off + 28, 4);
+                memcpy(&cptr, slot->inline_in + req_off + 32, 8);
+                push_inline_in(tctx, slot, in_used, cptr, clen);
+            }
+        }
+    }
+    /* Skip optimistic output staging for ioctls that install FDs or publish GEM handles so
+     * core/kernel writes synchronously before committing resources. In multi-threaded mode,
+     * only stage output for verified stateless query ioctls so stateful ioctls (e.g. ALSA
+     * PCM rewind/forward/hw_params) cannot commit state before a concurrent mprotect EFAULT. */
+    int publishes_resource = (tn == IOCTL_VIRTGPU_EXECBUFFER ||
+                              tn == IOCTL_VIRTGPU_RESOURCE_CREATE ||
+                              tn == IOCTL_DRM_PRIME_HANDLE_TO_FD ||
+                              tn == IOCTL_DRM_PRIME_FD_TO_HANDLE ||
+                              tn == IOCTL_DMABUF_EXPORT_SYNC_FILE ||
+                              tn == IOCTL_NS_MNT_GET_NEXT ||
+                              tn == IOCTL_NS_MNT_GET_PREV);
+    int stateless_ioctl = (cmd == IOCTL_SYNC_IOC_FILE_INFO_CMD ||
+                           (dir == 3u &&
+                            (tn == IOCTL_DRM_VERSION ||
+                             tn == IOCTL_DRM_GET_CAP ||
+                             tn == IOCTL_VIRTGPU_MAP ||
+                             tn == IOCTL_VIRTGPU_GETPARAM ||
+                             tn == IOCTL_VIRTGPU_RESOURCE_INFO ||
+                             tn == IOCTL_VIRTGPU_GET_CAPS)));
+    if ((dir & 2u) != 0 && !publishes_resource && (single_threaded || stateless_ioctl)) {
+        push_inline_out_cap(tctx, slot, arg, sz, single_threaded);
+        if (cmd == IOCTL_SYNC_IOC_FILE_INFO_CMD && req_off >= 0 && sz >= ABI_SYNC_FILE_INFO_SIZE) {
+            uint32_t nfences = 0;
+            uint64_t fptr = 0;
+            memcpy(&nfences, slot->inline_in + req_off + 40, 4);
+            memcpy(&fptr, slot->inline_in + req_off + 48, 8);
+            if (nfences > 0 && fptr != 0) {
+                push_inline_out_cap(tctx, slot, fptr, ABI_SYNC_FENCE_INFO_SIZE, single_threaded);
+            }
+        }
+    }
+}
+
 static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlot *slot,
                                         uint64_t nr, uint64_t a0, uint64_t a1,
                                         uint64_t a2, uint64_t a3, uint64_t a4) {
@@ -2026,17 +2151,17 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
      * `write_inline_resume` without consulting `out_caps`) never contend on `g_mem_lock`. */
     case SYS_fstat:
         if (single_threaded && (int32_t)a0 >= 0) {
-            push_inline_out_cap(tctx, slot, a1, 128, single_threaded);
+            push_inline_out_cap(tctx, slot, a1, ABI_STAT_SIZE, single_threaded);
         }
         break;
     case SYS_newfstatat:
         if (single_threaded) {
-            push_inline_out_cap(tctx, slot, a2, 128, single_threaded);
+            push_inline_out_cap(tctx, slot, a2, ABI_STAT_SIZE, single_threaded);
         }
         break;
     case SYS_statx:
         if (single_threaded) {
-            push_inline_out_cap(tctx, slot, a4, 256, single_threaded);
+            push_inline_out_cap(tctx, slot, a4, ABI_STATX_SIZE, single_threaded);
         }
         break;
     case SYS_readlinkat:
@@ -2048,139 +2173,29 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
         push_inline_out_cap(tctx, slot, a0, (size_t)a1, single_threaded);
         break;
     case SYS_statfs:
-        push_inline_out_cap(tctx, slot, a1, 120, single_threaded);
+        push_inline_out_cap(tctx, slot, a1, ABI_STATFS_SIZE, single_threaded);
         break;
     case SYS_fstatfs:
         if ((int32_t)a0 >= 0) {
-            push_inline_out_cap(tctx, slot, a1, 120, single_threaded);
+            push_inline_out_cap(tctx, slot, a1, ABI_STATFS_SIZE, single_threaded);
         }
         break;
     case SYS_ppoll:
-        if (a1 > 0 && a1 <= 512) {
-            size_t bytes = (size_t)a1 * 8u;
+        if (a1 > 0 && a1 <= NATIVE_INLINE_IN_MAX / ABI_POLLFD_SIZE) {
+            size_t bytes = (size_t)a1 * ABI_POLLFD_SIZE;
             push_inline_in(tctx, slot, &in_used, a0, bytes);
             push_inline_out_cap(tctx, slot, a0, bytes, single_threaded);
         }
         break;
-    case SYS_sendmsg: {
-        if ((int32_t)a0 < 0) break;
-        int hdr_off = push_inline_in(tctx, slot, &in_used, a1, sizeof(struct k_msghdr));
-        if (hdr_off >= 0) {
-            struct k_msghdr mh;
-            memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
-            if (mh.msg_iovlen >= 1 && mh.msg_iovlen <= 2 && mh.msg_iov != 0) {
-                int iv_off = push_inline_in(tctx, slot, &in_used,
-                                            (uint64_t)(uintptr_t)mh.msg_iov,
-                                            mh.msg_iovlen * sizeof(struct k_iovec));
-                if (iv_off >= 0) {
-                    for (size_t k = 0; k < mh.msg_iovlen; k++) {
-                        struct k_iovec iv;
-                        memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
-                        push_inline_in(tctx, slot, &in_used,
-                                       (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len);
-                    }
-                }
-            }
-            if (mh.msg_control != 0 && mh.msg_controllen <= 256) {
-                push_inline_in(tctx, slot, &in_used,
-                               (uint64_t)(uintptr_t)mh.msg_control,
-                               mh.msg_controllen);
-            }
-        }
+    case SYS_sendmsg:
+        stage_inline_sendmsg(tctx, slot, &in_used, a0, a1);
         break;
-    }
-    case SYS_recvmsg: {
-        if ((int32_t)a0 < 0) break;
-        int hdr_off = push_inline_in(tctx, slot, &in_used, a1, sizeof(struct k_msghdr));
-        if (hdr_off >= 0) {
-            struct k_msghdr mh;
-            memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
-            if (single_threaded) {
-                push_inline_out_cap(tctx, slot, a1, sizeof(struct k_msghdr), single_threaded);
-                if (mh.msg_name != 0 && mh.msg_namelen > 0 && mh.msg_namelen <= 128) {
-                    push_inline_out_cap(tctx, slot, (uint64_t)(uintptr_t)mh.msg_name,
-                                        mh.msg_namelen, single_threaded);
-                }
-            }
-            if (mh.msg_iovlen >= 1 && mh.msg_iovlen <= 2 && mh.msg_iov != 0) {
-                int iv_off = push_inline_in(tctx, slot, &in_used,
-                                            (uint64_t)(uintptr_t)mh.msg_iov,
-                                            mh.msg_iovlen * sizeof(struct k_iovec));
-                if (iv_off >= 0 && single_threaded) {
-                    for (size_t k = 0; k < mh.msg_iovlen; k++) {
-                        struct k_iovec iv;
-                        memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
-                        push_inline_out_cap(tctx, slot,
-                                            (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len,
-                                            single_threaded);
-                    }
-                }
-            }
-        }
+    case SYS_recvmsg:
+        stage_inline_recvmsg(tctx, slot, &in_used, a0, a1, single_threaded);
         break;
-    }
-    case SYS_ioctl: {
-        if ((int32_t)a0 < 0) break;
-        uint32_t dir = (uint32_t)((a1 >> 30) & 3u);
-        size_t sz = (size_t)((a1 >> 16) & 0x3fffu);
-        uint32_t tn = (uint32_t)(a1 & 0xffffu);
-        int req_off = -1;
-        if ((dir & 1u) != 0) {
-            req_off = push_inline_in(tctx, slot, &in_used, a2, sz);
-            if (req_off >= 0) {
-                if (tn == IOCTL_VIRTGPU_EXECBUFFER && sz >= 28) {
-                    uint32_t clen = 0, handles = 0;
-                    uint64_t cptr = 0, hptr = 0;
-                    memcpy(&clen, slot->inline_in + req_off + 4, 4);
-                    memcpy(&cptr, slot->inline_in + req_off + 8, 8);
-                    memcpy(&hptr, slot->inline_in + req_off + 16, 8);
-                    memcpy(&handles, slot->inline_in + req_off + 24, 4);
-                    push_inline_in(tctx, slot, &in_used, cptr, clen);
-                    if (handles <= 64) {
-                        push_inline_in(tctx, slot, &in_used, hptr, (size_t)handles * 4u);
-                    }
-                } else if (tn == IOCTL_VIRTGPU_RESOURCE_CREATE && sz >= 40) {
-                    uint32_t clen = 0;
-                    uint64_t cptr = 0;
-                    memcpy(&clen, slot->inline_in + req_off + 28, 4);
-                    memcpy(&cptr, slot->inline_in + req_off + 32, 8);
-                    push_inline_in(tctx, slot, &in_used, cptr, clen);
-                }
-            }
-        }
-        /* Skip optimistic output staging for ioctls that install FDs or publish GEM handles so
-         * core/kernel writes synchronously before committing resources. In multi-threaded mode,
-         * only stage output for verified stateless query ioctls so stateful ioctls (e.g. ALSA
-         * PCM rewind/forward/hw_params) cannot commit state before a concurrent mprotect EFAULT. */
-        int publishes_resource = (tn == IOCTL_VIRTGPU_EXECBUFFER ||
-                                  tn == IOCTL_VIRTGPU_RESOURCE_CREATE ||
-                                  tn == IOCTL_DRM_PRIME_HANDLE_TO_FD ||
-                                  tn == IOCTL_DRM_PRIME_FD_TO_HANDLE ||
-                                  tn == IOCTL_DMABUF_EXPORT_SYNC_FILE ||
-                                  tn == IOCTL_NS_MNT_GET_NEXT ||
-                                  tn == IOCTL_NS_MNT_GET_PREV);
-        int stateless_ioctl = (a1 == IOCTL_SYNC_IOC_FILE_INFO_CMD ||
-                               (dir == 3u &&
-                                (tn == IOCTL_DRM_VERSION ||
-                                 tn == IOCTL_DRM_GET_CAP ||
-                                 tn == IOCTL_VIRTGPU_MAP ||
-                                 tn == IOCTL_VIRTGPU_GETPARAM ||
-                                 tn == IOCTL_VIRTGPU_RESOURCE_INFO ||
-                                 tn == IOCTL_VIRTGPU_GET_CAPS)));
-        if ((dir & 2u) != 0 && !publishes_resource && (single_threaded || stateless_ioctl)) {
-            push_inline_out_cap(tctx, slot, a2, sz, single_threaded);
-            if (a1 == IOCTL_SYNC_IOC_FILE_INFO_CMD && req_off >= 0 && sz >= 56) {
-                uint32_t nfences = 0;
-                uint64_t fptr = 0;
-                memcpy(&nfences, slot->inline_in + req_off + 40, 4);
-                memcpy(&fptr, slot->inline_in + req_off + 48, 8);
-                if (nfences > 0 && fptr != 0) {
-                    push_inline_out_cap(tctx, slot, fptr, 80, single_threaded);
-                }
-            }
-        }
+    case SYS_ioctl:
+        stage_inline_ioctl(tctx, slot, &in_used, a0, a1, a2, single_threaded);
         break;
-    }
     default:
         break;
     }
