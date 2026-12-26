@@ -1066,76 +1066,22 @@ impl GlRenderer {
         }
     }
 
+    pub(super) fn has_current_context(&self) -> bool {
+        self.surface != EGL_NO_SURFACE
+    }
+
     fn update_window(&mut self, attach: PendingAttach) -> bool {
         self.viewport_w = attach.width_px as i32;
         self.viewport_h = attach.height_px as i32;
         self.last_presented = None;
         self.needs_present = true;
 
-        struct RealEglOps {
-            display: EGLDisplay,
-            config: EGLConfig,
-            context: EGLContext,
-        }
-
-        impl surface_reattach::EglWindowOps for RealEglOps {
-            type Surface = EGLSurface;
-            type Window = EGLNativeWindowType;
-
-            fn release_current(&mut self) {
-                unsafe {
-                    eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-                }
-            }
-
-            fn destroy_surface(&mut self, surface: EGLSurface) {
-                unsafe {
-                    eglDestroySurface(self.display, surface);
-                }
-            }
-
-            fn create_surface(&mut self, window: EGLNativeWindowType) -> Option<EGLSurface> {
-                let s = unsafe {
-                    eglCreateWindowSurface(self.display, self.config, window, ptr::null())
-                };
-                if s == EGL_NO_SURFACE {
-                    eprintln!(
-                        "appine-gles: eglCreateWindowSurface (reattach) failed: 0x{:x}",
-                        unsafe { eglGetError() }
-                    );
-                    None
-                } else {
-                    Some(s)
-                }
-            }
-
-            fn make_current(&mut self, surface: EGLSurface) -> bool {
-                if unsafe { eglMakeCurrent(self.display, surface, surface, self.context) }
-                    == EGL_FALSE
-                {
-                    eprintln!(
-                        "appine-gles: eglMakeCurrent (reattach) failed: 0x{:x}",
-                        unsafe { eglGetError() }
-                    );
-                    false
-                } else {
-                    true
-                }
-            }
-
-            fn set_swap_interval(&mut self, interval: i32) {
-                unsafe {
-                    eglSwapInterval(self.display, interval);
-                }
-            }
-        }
-
-        let mut ops = RealEglOps {
+        let mut ops = EglWindow {
             display: self.display,
             config: self.config,
             context: self.context,
         };
-        let mut current = (self.surface != EGL_NO_SURFACE).then_some(self.surface);
+        let mut current = self.has_current_context().then_some(self.surface);
         let ok = surface_reattach::reattach_window_surface(
             &mut ops,
             &mut current,
@@ -1617,7 +1563,7 @@ impl GlRenderer {
 
 impl Drop for GlRenderer {
     fn drop(&mut self) {
-        let has_current = self.surface != EGL_NO_SURFACE;
+        let has_current = self.has_current_context();
         unsafe {
             if let Some(mut import) = self.import.take() {
                 import.destroy(self.display, has_current);
@@ -1644,6 +1590,60 @@ impl Drop for GlRenderer {
         }
         // Release `ANativeWindow` only after `eglDestroySurface`.
         self.window = None;
+    }
+}
+
+struct EglWindow {
+    display: EGLDisplay,
+    config: EGLConfig,
+    context: EGLContext,
+}
+
+impl surface_reattach::EglWindowOps for EglWindow {
+    type Surface = EGLSurface;
+    type Window = EGLNativeWindowType;
+
+    fn release_current(&mut self) {
+        unsafe {
+            eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
+    }
+
+    fn destroy_surface(&mut self, surface: EGLSurface) {
+        unsafe {
+            eglDestroySurface(self.display, surface);
+        }
+    }
+
+    fn create_surface(&mut self, window: EGLNativeWindowType) -> Option<EGLSurface> {
+        let s = unsafe { eglCreateWindowSurface(self.display, self.config, window, ptr::null()) };
+        if s == EGL_NO_SURFACE {
+            eprintln!(
+                "appine-gles: eglCreateWindowSurface (reattach) failed: 0x{:x}",
+                unsafe { eglGetError() }
+            );
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    fn make_current(&mut self, surface: EGLSurface) -> bool {
+        if unsafe { eglMakeCurrent(self.display, surface, surface, self.context) } == EGL_FALSE {
+            eprintln!(
+                "appine-gles: eglMakeCurrent (reattach) failed: 0x{:x}",
+                unsafe { eglGetError() }
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn set_swap_interval(&mut self, interval: i32) {
+        unsafe {
+            eglSwapInterval(self.display, interval);
+        }
     }
 }
 

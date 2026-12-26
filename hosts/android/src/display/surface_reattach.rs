@@ -6,8 +6,8 @@
 /// Minimal EGL window-surface lifecycle operations needed to rebind a `GlRenderer` to an
 /// `ANativeWindow` on `surfaceChanged` / rotation.
 pub(crate) trait EglWindowOps {
-    type Surface: Copy + PartialEq;
-    type Window: Copy + PartialEq;
+    type Surface: Copy;
+    type Window;
 
     fn release_current(&mut self);
     fn destroy_surface(&mut self, surface: Self::Surface);

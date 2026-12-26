@@ -948,7 +948,7 @@ impl GlRenderer {
     /// guest dma-bufs are not released while GPU copies are still in flight.
     pub(super) fn finish_imports(&mut self, compositor: &Compositor) {
         let display = self.display;
-        let has_current = self.surface != EGL_NO_SURFACE;
+        let has_current = self.has_current_context();
         let Some(import) = self.import.as_mut() else {
             return;
         };
