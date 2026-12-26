@@ -1617,26 +1617,29 @@ impl GlRenderer {
 
 impl Drop for GlRenderer {
     fn drop(&mut self) {
+        let has_current = self.surface != EGL_NO_SURFACE;
         unsafe {
             if let Some(mut import) = self.import.take() {
-                import.destroy(self.display);
+                import.destroy(self.display, has_current);
             }
-            for tex in self.textures.values() {
-                tex.delete_all();
+            if has_current {
+                for tex in self.textures.values() {
+                    tex.delete_all();
+                }
+                if self.cursor_tex != 0 {
+                    glDeleteTextures(1, &self.cursor_tex);
+                }
+                if self.vbo != 0 {
+                    glDeleteBuffers(1, &self.vbo);
+                }
+                if self.vao != 0 {
+                    glDeleteVertexArrays(1, &self.vao);
+                }
+                if self.program != 0 {
+                    glDeleteProgram(self.program);
+                }
             }
             self.textures.clear();
-            if self.cursor_tex != 0 {
-                glDeleteTextures(1, &self.cursor_tex);
-            }
-            if self.vbo != 0 {
-                glDeleteBuffers(1, &self.vbo);
-            }
-            if self.vao != 0 {
-                glDeleteVertexArrays(1, &self.vao);
-            }
-            if self.program != 0 {
-                glDeleteProgram(self.program);
-            }
             destroy_egl(self.display, self.context, self.surface);
         }
         // Release `ANativeWindow` only after `eglDestroySurface`.

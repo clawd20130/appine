@@ -5295,21 +5295,6 @@ mod linux_dmabuf {
 
 #[test]
 fn output_rotation_updates_wl_output_mode_and_toplevel_configure() {
-    let decode_mode = |evs: &[Event], oid: u32| -> Vec<(u32, i32, i32, i32)> {
-        evs.iter()
-            .filter(|e| e.object_id == oid && e.opcode == wl_output::EVT_MODE)
-            .map(|e| {
-                let mut q = VecDeque::new();
-                let mut dec = WireDecoder::new(&e.payload, &mut q);
-                (
-                    dec.u32().unwrap(),
-                    dec.i32().unwrap(),
-                    dec.i32().unwrap(),
-                    dec.i32().unwrap(),
-                )
-            })
-            .collect()
-    };
     let decode_tl_configure = |evs: &[Event], tl_id: u32| -> Vec<(i32, i32)> {
         evs.iter()
             .filter(|e| e.object_id == tl_id && e.opcode == xdg_toplevel::EVT_CONFIGURE)
@@ -5342,7 +5327,7 @@ fn output_rotation_updates_wl_output_mode_and_toplevel_configure() {
     comp.set_output(OutputConfig::new(2650, 1264, 420));
     let land_evs = c.roundtrip();
     assert_eq!(
-        decode_mode(&land_evs, g.output),
+        decode_output_modes(&land_evs, g.output),
         vec![(
             wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
             2650,
@@ -5361,7 +5346,7 @@ fn output_rotation_updates_wl_output_mode_and_toplevel_configure() {
     comp.set_output(OutputConfig::new(1264, 2650, 420));
     let port_evs = c.roundtrip();
     assert_eq!(
-        decode_mode(&port_evs, g.output),
+        decode_output_modes(&port_evs, g.output),
         vec![(
             wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED,
             1264,

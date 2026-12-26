@@ -345,18 +345,18 @@ impl DmabufImport {
             if Arc::strong_count(&img.dmabuf) > 1 {
                 return true;
             }
-            unsafe { img.destroy(display, destroy) };
+            unsafe { img.destroy(display, destroy, true) };
             false
         });
     }
 
-    /// Frees everything; the context must be current. Pending acks are dropped: call
-    /// [`GlRenderer::finish_imports`] first.
-    pub(super) unsafe fn destroy(&mut self, display: EGLDisplay) {
+    /// Frees display-owned EGL resources and (when `has_current` is true) GL context objects.
+    /// Pending acks are dropped: call [`GlRenderer::finish_imports`] first.
+    pub(super) unsafe fn destroy(&mut self, display: EGLDisplay, has_current: bool) {
         unsafe {
             let destroy = self.egl.as_ref().map(|e| e.destroy_image);
             for img in self.images.values() {
-                img.destroy(display, destroy);
+                img.destroy(display, destroy, has_current);
             }
             self.images.clear();
             if let Some((_, destroy_sync, _)) = self.egl.as_ref().and_then(|e| e.sync) {
@@ -364,22 +364,29 @@ impl DmabufImport {
                     destroy_sync(display, f.sync);
                 }
             }
-            for prog in [self.copy_2d, self.copy_external] {
-                if prog != 0 {
-                    glDeleteProgram(prog);
+            if has_current {
+                for prog in [self.copy_2d, self.copy_external] {
+                    if prog != 0 {
+                        glDeleteProgram(prog);
+                    }
                 }
-            }
-            if self.fbo != 0 {
-                glDeleteFramebuffers(1, &self.fbo);
+                if self.fbo != 0 {
+                    glDeleteFramebuffers(1, &self.fbo);
+                }
             }
         }
     }
 }
 
 impl Imported {
-    unsafe fn destroy(&self, display: EGLDisplay, destroy_image: Option<DestroyImage>) {
+    unsafe fn destroy(
+        &self,
+        display: EGLDisplay,
+        destroy_image: Option<DestroyImage>,
+        has_current: bool,
+    ) {
         unsafe {
-            if self.tex != 0 {
+            if has_current && self.tex != 0 {
                 glDeleteTextures(1, &self.tex);
             }
             if let Some(destroy_image) = destroy_image
@@ -935,18 +942,30 @@ impl GlRenderer {
     }
 
     /// Waits for every pending copy and releases its buffer, before the context goes away.
+    ///
+    /// When the EGL context is no longer current (for example after a failed `update_window`
+    /// reattach), `glFinish` would be a no-op; wait on each display-owned `EGLSyncKHR` instead so
+    /// guest dma-bufs are not released while GPU copies are still in flight.
     pub(super) fn finish_imports(&mut self, compositor: &Compositor) {
         let display = self.display;
+        let has_current = self.surface != EGL_NO_SURFACE;
         let Some(import) = self.import.as_mut() else {
             return;
         };
         if import.inflight.is_empty() {
             return;
         }
-        unsafe { glFinish() };
+        if has_current {
+            unsafe { glFinish() };
+        }
         let mut acks = Vec::new();
-        if let Some((_, destroy, _)) = import.egl.as_ref().and_then(|e| e.sync) {
+        if let Some((_, destroy, wait)) = import.egl.as_ref().and_then(|e| e.sync) {
+            // Bounded wait so a wedged driver after a failed reattach cannot hang teardown forever.
+            const FINISH_TIMEOUT_NS: u64 = 1_000_000_000;
             for mut f in import.inflight.drain(..) {
+                if !has_current {
+                    unsafe { wait(display, f.sync, 0, FINISH_TIMEOUT_NS) };
+                }
                 unsafe { destroy(display, f.sync) };
                 acks.append(&mut f.acks);
             }

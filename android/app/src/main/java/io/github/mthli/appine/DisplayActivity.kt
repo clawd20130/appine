@@ -114,7 +114,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             if (display?.displayId != displayId) return
             val preferredMode = requestPreferredDisplayMode()
             val rotation = display?.rotation ?: -1
-            if (isHalfTurnRotation(lastDisplayRotation, rotation)) {
+            if (needsRotationReattach(lastDisplayRotation, rotation, surfaceWidth, surfaceHeight)) {
                 attachSurfaceIfReady(preferredMode)
             } else {
                 syncDisplayRefreshRate(preferredMode)
@@ -1075,6 +1075,27 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         internal fun isHalfTurnRotation(previousRotation: Int, currentRotation: Int): Boolean {
             if (previousRotation !in 0..3 || currentRotation !in 0..3) return false
             return (previousRotation xor currentRotation) == 2
+        }
+
+        /**
+         * Returns true when a display rotation change preserves the `SurfaceView`'s pixel
+         * dimensions so Android will not fire `surfaceChanged` even though `BLASTBufferQueue`'s
+         * transform hint changed: any 180-degree flip, or any rotation change on a square surface
+         * (`surfaceWidth == surfaceHeight`, such as a foldable or split-screen pane). Quarter turns
+         * on rectangular surfaces intentionally return false so `surfaceChanged` reattaches once
+         * with the new dimensions.
+         */
+        internal fun needsRotationReattach(
+            previousRotation: Int,
+            currentRotation: Int,
+            surfaceWidth: Int,
+            surfaceHeight: Int,
+        ): Boolean {
+            if (previousRotation !in 0..3 || currentRotation !in 0..3 || previousRotation == currentRotation) {
+                return false
+            }
+            return isHalfTurnRotation(previousRotation, currentRotation) ||
+                (surfaceWidth > 0 && surfaceWidth == surfaceHeight)
         }
 
         /** Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting code points. */

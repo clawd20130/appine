@@ -187,6 +187,16 @@ fn different_window_reattach_destroys_old_surface_and_binds_new_window() {
     assert_eq!(egl.connected_window, Some(2));
     assert_eq!(egl.surfaces.len(), 1);
     assert_eq!(egl.query_surface(new_surf), ((2650, 1264), 7));
+    assert_eq!(
+        egl.log,
+        vec![
+            "release_current",
+            "destroy_surface",
+            "create_surface",
+            "make_current",
+            "set_swap_interval",
+        ]
+    );
 }
 
 #[test]
@@ -198,6 +208,20 @@ fn failed_create_or_make_current_leaves_no_leaked_surface() {
     assert_eq!(current_surface, None);
     assert!(egl.surfaces.is_empty());
     assert_eq!(egl.connected_window, None);
+    assert_eq!(
+        egl.log,
+        vec!["release_current", "destroy_surface", "create_surface"]
+    );
+
+    // Subsequent attach from `None` skips release/destroy and binds cleanly.
+    egl.fail_create = false;
+    egl.log.clear();
+    assert!(reattach_window_surface(&mut egl, &mut current_surface, 1));
+    assert!(current_surface.is_some());
+    assert_eq!(
+        egl.log,
+        vec!["create_surface", "make_current", "set_swap_interval"]
+    );
 
     let (mut egl2, initial_surf2) = FakeAndroidEgl::new((1264, 2650), 0);
     let mut current_surface2 = Some(initial_surf2);
@@ -210,4 +234,14 @@ fn failed_create_or_make_current_leaves_no_leaked_surface() {
     assert_eq!(current_surface2, None);
     assert!(egl2.surfaces.is_empty());
     assert_eq!(egl2.connected_window, None);
+    assert_eq!(
+        egl2.log,
+        vec![
+            "release_current",
+            "destroy_surface",
+            "create_surface",
+            "make_current",
+            "destroy_surface",
+        ]
+    );
 }
