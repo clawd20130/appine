@@ -321,7 +321,8 @@ pub(crate) struct Task {
     /// Inline short-path hint copied by `guest.c` into `NativeSlot` for the current RPC syscall
     /// (`(guest_va, path_bytes, len)`), avoiding `process_vm_readv` on BKL path syscalls (`openat`,
     /// cache-miss `statx`/`readlinkat`/`faccessat`). Cleared immediately after `syscall::dispatch`.
-    pub(crate) native_inline_path: std::cell::RefCell<Option<(u64, [u8; 256], u16)>>,
+    pub(crate) native_inline_path:
+        std::cell::RefCell<Option<(u64, [u8; crate::native::NATIVE_INLINE_PATH_MAX], u16)>>,
     /// Exact encoded stat/statx/readlink bytes written by the last BKL `fs` syscall on a native
     /// thread, captured to populate `Shared::ovl_stat` without extra `process_vm_readv`.
     pub(crate) native_last_stat_out: std::cell::RefCell<Option<Vec<u8>>>,

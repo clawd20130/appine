@@ -8399,7 +8399,7 @@ pub(super) fn readlinkat(
     };
     let n = target.len().min(size);
     cx.write_user(UserSlice::new(buf, n), &target[..n])?;
-    if cx.task.native_exec.get() && target.len() < 512 {
+    if cx.task.native_exec.get() && target.len() < crate::native::NATIVE_INLINE_OUT_MAX {
         *cx.task.native_last_stat_out.borrow_mut() = Some(target);
     }
     Ok(n as u64)
@@ -11528,13 +11528,7 @@ fn lookup_at_or_fd(
     flags: u32,
     follow: bool,
 ) -> Result<Node, Errno> {
-    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        if dirfd == AT_FDCWD {
-            return Ok(cx.cwd());
-        }
-        return cx.fds().get(dirfd)?.borrow().node().ok_or(Errno::EBADF);
-    }
-    resolve_at(cx, cred, dirfd, path, follow)
+    lookup_at_or_fd_inner(cx, cred, dirfd, path, flags, follow, false).0
 }
 
 /// Like [`lookup_at_or_fd`], also returning the root `Node::Overlay` mount ID when the entire walk
@@ -11548,6 +11542,26 @@ fn lookup_at_or_fd_tracked(
     flags: u32,
     follow: bool,
 ) -> (Result<Node, Errno>, Option<u64>) {
+    lookup_at_or_fd_inner(
+        cx,
+        cred,
+        dirfd,
+        path,
+        flags,
+        follow,
+        cx.task.native_exec.get(),
+    )
+}
+
+fn lookup_at_or_fd_inner(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    flags: u32,
+    follow: bool,
+    track_ovl: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let res = if dirfd == AT_FDCWD {
             Ok(cx.cwd())
@@ -11558,7 +11572,7 @@ fn lookup_at_or_fd_tracked(
         };
         return (res, None);
     }
-    resolve_at_tracked(cx, cred, dirfd, path, follow)
+    resolve_at_inner(cx, cred, dirfd, path, follow, track_ovl)
 }
 
 /// Resolves the path argument of the `*at` family with credentials `cred`.
@@ -11569,9 +11583,7 @@ fn resolve_at(
     path: &[u8],
     follow: bool,
 ) -> Result<Node, Errno> {
-    let start = start_dir(cx, dirfd, path)?;
-    let vfs = cx.vfs()?;
-    vfs.resolve(&cx.view(&vfs), cred, &cx.root(), &start, path, follow)
+    resolve_at_inner(cx, cred, dirfd, path, follow, false).0
 }
 
 /// Like [`resolve_at`], also tracking whether the entire path walk stayed strictly inside the
@@ -11583,6 +11595,17 @@ fn resolve_at_tracked(
     path: &[u8],
     follow: bool,
 ) -> (Result<Node, Errno>, Option<u64>) {
+    resolve_at_inner(cx, cred, dirfd, path, follow, cx.task.native_exec.get())
+}
+
+fn resolve_at_inner(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    follow: bool,
+    track_ovl: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
     let start = match start_dir(cx, dirfd, path) {
         Ok(s) => s,
         Err(e) => return (Err(e), None),
@@ -11592,6 +11615,12 @@ fn resolve_at_tracked(
         Err(e) => return (Err(e), None),
     };
     let root = cx.root();
+    if !track_ovl {
+        return (
+            vfs.resolve(&cx.view(&vfs), cred, &root, &start, path, follow),
+            None,
+        );
+    }
     let mut pure_ovl = false;
     let res = vfs.resolve_tracking_overlay(
         &cx.view(&vfs),

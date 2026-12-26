@@ -238,14 +238,7 @@ fn write(
         cx.set_cred(root_fs);
         old
     });
-    struct OvlCoredumpGuard<'a>(&'a crate::kernel::Shared);
-    impl Drop for OvlCoredumpGuard<'_> {
-        fn drop(&mut self) {
-            self.0.leave_ovl_mutation();
-        }
-    }
-    cx.shared.enter_ovl_mutation();
-    let _ovl_guard = OvlCoredumpGuard(cx.shared);
+    let _ovl_guard = cx.shared.ovl_mutation_guard();
     let res = match create_core_file(cx, name, need_suid_safe) {
         Ok(file) => {
             let mut w = CoreWriter {

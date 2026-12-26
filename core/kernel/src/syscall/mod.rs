@@ -200,90 +200,8 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
     // Until the end of the syscall, other threads see that this one may hold overlay nodes it
     // looked up (mount::sweep_overlays)
     let in_syscall = InSyscall::enter(cx.task, nr);
-    struct OvlInvalidateGuard<'a>(&'a crate::kernel::Shared, bool);
-    impl Drop for OvlInvalidateGuard<'_> {
-        fn drop(&mut self) {
-            if self.1 {
-                self.0.leave_ovl_mutation();
-            }
-        }
-    }
-    let skip_ovl_invalidate = fast::is_non_fs_mutating_syscall(nr, &a)
-        || match nr {
-            29 | 46 | 47 | 52 | 55 | 64 | 66 | 68 | 70 => {
-                cx.fds().get(a[0] as i32).is_ok_and(|f| {
-                    let fb = f.borrow();
-                    if fb.ovl.is_some() || matches!(fb.node(), Some(crate::vfs::Node::Overlay(..)))
-                    {
-                        return false;
-                    }
-                    let is_unpinned_store_node =
-                        |n: &crate::vfs::Node, ino: crate::vfs::store::Ino| {
-                            fb.pseudo
-                                || cx.t.vfs.as_ref().is_some_and(|vfs| {
-                                    vfs.mapped_tmpfs_dev(n, ino).is_some_and(|dev| {
-                                        !vfs.overlay().pinned().any(|p| p == dev)
-                                    })
-                                })
-                        };
-                    if matches!(nr, 52 | 55) {
-                        // `fchmod` / `fchown` mutate Store inode metadata for any fd backed by a
-                        // `Node::Store` (named FIFOs, dev-node PTYs, Render/ALSA device nodes,
-                        // regular files). Skip only when there is no Store backing node or it
-                        // lives on a pseudo file or unpinned tmpfs.
-                        return match fb.node() {
-                            None | Some(crate::vfs::Node::Pseudo(..)) => true,
-                            Some(n @ crate::vfs::Node::Store(_, ino)) => {
-                                is_unpinned_store_node(&n, ino)
-                            }
-                            _ => false,
-                        };
-                    }
-                    match &fb.kind {
-                        crate::fd::FileKind::Pipe(_)
-                        | crate::fd::FileKind::Socket(_)
-                        | crate::fd::FileKind::EventFd(_)
-                        | crate::fd::FileKind::TimerFd(_)
-                        | crate::fd::FileKind::SignalFd(_)
-                        | crate::fd::FileKind::Epoll(_)
-                        | crate::fd::FileKind::Inotify(_)
-                        | crate::fd::FileKind::Pidfd(_)
-                        | crate::fd::FileKind::Render { .. }
-                        | crate::fd::FileKind::DmaBuf(_)
-                        | crate::fd::FileKind::GpuFence(_)
-                        | crate::fd::FileKind::AlsaControl { .. }
-                        | crate::fd::FileKind::AlsaPcm { .. }
-                        | crate::fd::FileKind::AlsaTimer { .. }
-                        | crate::fd::FileKind::Pty(_) => true,
-                        crate::fd::FileKind::Regular { ino, .. } => {
-                            fb.pseudo || fb.node().is_some_and(|n| is_unpinned_store_node(&n, *ino))
-                        }
-                        _ => false,
-                    }
-                })
-            }
-            215 => {
-                let start = a[0];
-                let page = appine_engine::PAGE_SIZE.max(crate::native::host_page_size());
-                match a[1]
-                    .checked_next_multiple_of(page)
-                    .and_then(|l| start.checked_add(l))
-                {
-                    Some(end) => {
-                        let sm = cx.mm().shared_maps();
-                        let guard = sm.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        !guard.iter().any(|&(s, e)| s < end && start < e)
-                            && !cx.mm().native_maps_overlap(start, end)
-                    }
-                    None => false,
-                }
-            }
-            _ => false,
-        };
-    if !skip_ovl_invalidate {
-        cx.shared.enter_ovl_mutation();
-    }
-    let _ovl_invalidate = OvlInvalidateGuard(cx.shared, !skip_ovl_invalidate);
+    let _ovl_invalidate =
+        (!should_skip_ovl_invalidate(cx, nr, &a)).then(|| cx.shared.ovl_mutation_guard());
     let mut retries = 0;
     let mut exec_opens = inotify::ExecOpens::default();
     let mut exec = None;
@@ -1160,6 +1078,78 @@ impl std::ops::Deref for PathBytes {
             Self::Inline { buf, len } => &buf[..*len as usize],
             Self::Heap(v) => v,
         }
+    }
+}
+
+/// Returns true when syscall `nr(a)` cannot mutate any overlay-visible path or metadata and can
+/// safely skip taking an [`OvlMutationGuard`](crate::kernel::OvlMutationGuard).
+fn should_skip_ovl_invalidate(cx: &Cx<'_>, nr: u64, a: &[u64; 6]) -> bool {
+    if fast::is_non_fs_mutating_syscall(nr, a) {
+        return true;
+    }
+    match nr {
+        29 | 46 | 47 | 52 | 55 | 64 | 66 | 68 | 70 => cx.fds().get(a[0] as i32).is_ok_and(|f| {
+            let fb = f.borrow();
+            if fb.ovl.is_some() || matches!(fb.node(), Some(crate::vfs::Node::Overlay(..))) {
+                return false;
+            }
+            let is_unpinned_store_node = |n: &crate::vfs::Node, ino: crate::vfs::store::Ino| {
+                fb.pseudo
+                    || cx.t.vfs.as_ref().is_some_and(|vfs| {
+                        vfs.mapped_tmpfs_dev(n, ino)
+                            .is_some_and(|dev| !vfs.overlay().pinned().any(|p| p == dev))
+                    })
+            };
+            if matches!(nr, 52 | 55) {
+                // `fchmod` / `fchown` mutate Store inode metadata for any fd backed by a
+                // `Node::Store` (named FIFOs, dev-node PTYs, Render/ALSA device nodes, regular
+                // files). Skip only when there is no Store backing node or it lives on a pseudo
+                // file or unpinned tmpfs.
+                return match fb.node() {
+                    None | Some(crate::vfs::Node::Pseudo(..)) => true,
+                    Some(n @ crate::vfs::Node::Store(_, ino)) => is_unpinned_store_node(&n, ino),
+                    _ => false,
+                };
+            }
+            match &fb.kind {
+                crate::fd::FileKind::Pipe(_)
+                | crate::fd::FileKind::Socket(_)
+                | crate::fd::FileKind::EventFd(_)
+                | crate::fd::FileKind::TimerFd(_)
+                | crate::fd::FileKind::SignalFd(_)
+                | crate::fd::FileKind::Epoll(_)
+                | crate::fd::FileKind::Inotify(_)
+                | crate::fd::FileKind::Pidfd(_)
+                | crate::fd::FileKind::Render { .. }
+                | crate::fd::FileKind::DmaBuf(_)
+                | crate::fd::FileKind::GpuFence(_)
+                | crate::fd::FileKind::AlsaControl { .. }
+                | crate::fd::FileKind::AlsaPcm { .. }
+                | crate::fd::FileKind::AlsaTimer { .. }
+                | crate::fd::FileKind::Pty(_) => true,
+                crate::fd::FileKind::Regular { ino, .. } => {
+                    fb.pseudo || fb.node().is_some_and(|n| is_unpinned_store_node(&n, *ino))
+                }
+                _ => false,
+            }
+        }),
+        215 => {
+            let start = a[0];
+            let page = appine_engine::PAGE_SIZE.max(crate::native::host_page_size());
+            match a[1]
+                .checked_next_multiple_of(page)
+                .and_then(|l| start.checked_add(l))
+            {
+                Some(end) => {
+                    let sm = cx.mm().shared_maps();
+                    let guard = sm.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    !guard.iter().any(|&(s, e)| s < end && start < e)
+                        && !cx.mm().native_maps_overlap(start, end)
+                }
+                None => false,
+            }
+        }
+        _ => false,
     }
 }
 

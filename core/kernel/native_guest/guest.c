@@ -1865,6 +1865,49 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
     return slot;
 }
 
+/* Copies a short NUL-terminated path (`path_va`) into `slot->inline_path` for path-stat and
+ * `openat` syscalls so the host avoids `process_vm_readv` and serves BKL-free cache hits inline. */
+static void maybe_fill_inline_path(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                                   uint32_t op, uint64_t nr, uint64_t path_va) {
+    slot->inline_flags = 0;
+    slot->inline_path_len = 0;
+    slot->inline_out_len = 0;
+    slot->inline_out_va = 0;
+    if (op != RPC_SYSCALL ||
+        (nr != SYS_faccessat && nr != SYS_openat && nr != SYS_readlinkat &&
+         nr != SYS_newfstatat && nr != SYS_statx && nr != SYS_faccessat2)) {
+        return;
+    }
+    if (path_va < NATIVE_GUEST_VA_MIN || path_va >= NATIVE_GUEST_VA_LIMIT) {
+        return;
+    }
+    uint64_t rem = NATIVE_GUEST_VA_LIMIT - path_va;
+    size_t avail = (rem < NATIVE_INLINE_PATH_MAX) ? (size_t)rem
+                                                  : (size_t)NATIVE_INLINE_PATH_MAX;
+    long plen = safe_copy_cstr_from_guest(tctx, slot->inline_path, path_va, avail);
+    if (plen >= 0 && plen < (long)NATIVE_INLINE_PATH_MAX) {
+        slot->inline_path_len = (uint16_t)plen;
+        slot->inline_flags = INLINE_FLAG_PATH_VALID;
+    }
+}
+
+/* Copies any inline output payload from `ACT_RESUME` into guest memory, returning `-EFAULT` on a
+ * bad/unmapped guest destination VA. */
+static uint64_t apply_inline_out(struct ThreadCtx *tctx, struct NativeSlot *slot, uint64_t ret) {
+    if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) == 0) {
+        return ret;
+    }
+    uint16_t olen = slot->inline_out_len;
+    uint64_t ova = slot->inline_out_va;
+    if (olen > 0 && olen <= NATIVE_INLINE_OUT_MAX) {
+        if (!in_guest_va(ova, olen) ||
+            safe_copy_to_guest(tctx, ova, slot->inline_out, olen) != 0) {
+            return (uint64_t)(-EFAULT);
+        }
+    }
+    return ret;
+}
+
 /* ---- Execute host action returned by core/kernel (shared by SIGSYS and Fast-SVC) ----
  * Returns 0 for normal return to next instruction (`regs->x[0]` updated),
  * or 1 if full register context was redirected (signal delivery, sigreturn, vfork parent). */
@@ -1886,24 +1929,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     slot->args[5] = a5;
     slot->aux0 = kick_restart;
     slot->aux1 = unmap_seq_tag;
-    slot->inline_flags = 0;
-    slot->inline_path_len = 0;
-    slot->inline_out_len = 0;
-    slot->inline_out_va = 0;
-    if (op == RPC_SYSCALL &&
-        (nr == SYS_faccessat || nr == SYS_openat || nr == SYS_readlinkat ||
-         nr == SYS_newfstatat || nr == SYS_statx || nr == SYS_faccessat2)) {
-        if (a1 >= NATIVE_GUEST_VA_MIN && a1 < NATIVE_GUEST_VA_LIMIT) {
-            uint64_t rem = NATIVE_GUEST_VA_LIMIT - a1;
-            size_t avail = (rem < NATIVE_INLINE_PATH_MAX) ? (size_t)rem
-                                                          : (size_t)NATIVE_INLINE_PATH_MAX;
-            long plen = safe_copy_cstr_from_guest(tctx, slot->inline_path, a1, avail);
-            if (plen >= 0 && plen < (long)NATIVE_INLINE_PATH_MAX) {
-                slot->inline_path_len = (uint16_t)plen;
-                slot->inline_flags = INLINE_FLAG_PATH_VALID;
-            }
-        }
-    }
+    maybe_fill_inline_path(tctx, slot, op, nr, a1);
     save_regs_to_slot(slot, regs);
 
     for (;;) {
@@ -1921,16 +1947,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 /* Fork child: refresh guest_tid from shared header */
                 tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
             }
-            if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) != 0) {
-                uint16_t olen = slot->inline_out_len;
-                uint64_t ova = slot->inline_out_va;
-                if (olen > 0 && olen <= NATIVE_INLINE_OUT_MAX) {
-                    if (!in_guest_va(ova, olen) ||
-                        safe_copy_to_guest(tctx, ova, slot->inline_out, olen) != 0) {
-                        ret = (uint64_t)(-EFAULT);
-                    }
-                }
-            }
+            ret = apply_inline_out(tctx, slot, ret);
             __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
             if (op == RPC_SYSCALL || op == RPC_FORK_DONE || op == RPC_VFORK_WAIT ||
                 op == RPC_MAP_DONE) {

@@ -168,7 +168,7 @@ pub(super) fn mmap(
     let mut fuse_fill = None;
     let mut mapping_object = None;
     let mut accessed = None;
-    let mut ovl_map_hold_kind: Option<Option<u64>> = None;
+    let mut ovl_map_hold_kind: Option<OvlMapHoldKind> = None;
     let mut file_source = None;
     let mut allow_exec_cache = false;
     let file = if flags & flags::MAP_ANONYMOUS != 0 {
@@ -250,7 +250,10 @@ pub(super) fn mmap(
                 let ino = *ino;
                 let tmpfs_dev = f.node().and_then(|n| vfs.mapped_tmpfs_dev(&n, ino));
                 if shared && may_write && !f.pseudo {
-                    ovl_map_hold_kind = Some(tmpfs_dev);
+                    ovl_map_hold_kind = Some(match tmpfs_dev {
+                        Some(dev) => OvlMapHoldKind::Tmpfs(dev),
+                        None => OvlMapHoldKind::Persistent,
+                    });
                 }
                 let clean_store_ro = !f.pseudo
                     && !f.writable()
@@ -452,19 +455,9 @@ pub(super) fn mmap(
                 let ovl_hold_id = (!deny_write)
                     .then_some(ovl_map_hold_kind)
                     .flatten()
-                    .map(|tmpfs_dev| {
-                        let host_writers = tmpfs_dev
-                            .is_none()
-                            .then(|| cx.vfs().ok().map(|v| v.store().host_writer_state().clone()))
-                            .flatten();
-                        let hold = std::sync::Arc::new(
-                            crate::syscall::fast::OvlWritableMapHold::for_regular(
-                                cx.shared.ovl_stat_arc(),
-                                host_writers,
-                                tmpfs_dev,
-                            ),
-                        );
-                        cx.mm_mut().native_alloc_ovl_hold(hold)
+                    .map(|kind| {
+                        cx.mm_mut()
+                            .native_alloc_ovl_hold(make_ovl_map_hold(cx, kind))
                     })
                     .unwrap_or(0);
                 let scan_fast_svc = (prot & prot::EXEC) != 0
@@ -564,16 +557,8 @@ pub(super) fn mmap(
     }
     if deny_write {
         cx.mm_mut().deny_write(start, len);
-    } else if let Some(tmpfs_dev) = ovl_map_hold_kind {
-        let host_writers = tmpfs_dev
-            .is_none()
-            .then(|| cx.vfs().ok().map(|v| v.store().host_writer_state().clone()))
-            .flatten();
-        let hold = std::sync::Arc::new(crate::syscall::fast::OvlWritableMapHold::for_regular(
-            cx.shared.ovl_stat_arc(),
-            host_writers,
-            tmpfs_dev,
-        ));
+    } else if let Some(kind) = ovl_map_hold_kind {
+        let hold = make_ovl_map_hold(cx, kind);
         cx.mm_mut().set_ovl_writable(start, len, hold);
     }
     if deny_exec {
@@ -593,6 +578,30 @@ pub(super) fn mmap(
         let _ = populate_range(cx, start, len, false);
     }
     Ok(start)
+}
+
+#[derive(Clone, Copy)]
+enum OvlMapHoldKind {
+    Persistent,
+    Tmpfs(u64),
+}
+
+fn make_ovl_map_hold(
+    cx: &Cx<'_>,
+    kind: OvlMapHoldKind,
+) -> std::sync::Arc<crate::syscall::fast::OvlWritableMapHold> {
+    let (host_writers, tmpfs_dev) = match kind {
+        OvlMapHoldKind::Persistent => (
+            cx.vfs().ok().map(|v| v.store().host_writer_state().clone()),
+            None,
+        ),
+        OvlMapHoldKind::Tmpfs(dev) => (None, Some(dev)),
+    };
+    std::sync::Arc::new(crate::syscall::fast::OvlWritableMapHold::for_regular(
+        cx.shared.ovl_stat_arc(),
+        host_writers,
+        tmpfs_dev,
+    ))
 }
 
 pub(super) fn mremap(

@@ -1104,6 +1104,16 @@ pub(crate) struct Shared {
     ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
 }
 
+/// RAII guard returned by [`Shared::ovl_mutation_guard`] pairing `enter_mutation` /
+/// `leave_mutation` on [`Shared::ovl_stat`].
+pub(crate) struct OvlMutationGuard<'a>(&'a Shared);
+
+impl Drop for OvlMutationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.ovl_stat.leave_mutation();
+    }
+}
+
 /// Borrowed handle to [`Shared::futexes`]. Implements `Drop` so callers written against the
 /// former `MutexGuard<'_, Futexes>` keep working unchanged.
 pub(crate) struct FutexesRef<'a>(&'a Futexes);
@@ -1262,12 +1272,11 @@ impl Shared {
         self.ovl_stat.invalidate();
     }
 
-    pub fn enter_ovl_mutation(&self) {
+    /// Marks an in-flight FS-mutating section (syscall or coredump write) for the lifetime of the
+    /// returned RAII guard so [`OverlayStatCache`] stays bypassed until mutation finishes.
+    pub(crate) fn ovl_mutation_guard(&self) -> OvlMutationGuard<'_> {
         self.ovl_stat.enter_mutation();
-    }
-
-    pub fn leave_ovl_mutation(&self) {
-        self.ovl_stat.leave_mutation();
+        OvlMutationGuard(self)
     }
 
     /// The number of [`Shared::fast_changed`] calls.

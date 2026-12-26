@@ -76,8 +76,8 @@ const MAP_FD_FLAG_ACK_VA: u32 = 1 << 9;
 const MAP_FD_FLAG_NO_REWRITE: u32 = 1 << 10;
 const MAP_FD_FLAG_EXEC_MEMFD: u32 = 1 << 11;
 
-const NATIVE_INLINE_PATH_MAX: usize = 256;
-const NATIVE_INLINE_OUT_MAX: usize = 512;
+pub(crate) const NATIVE_INLINE_PATH_MAX: usize = 256;
+pub(crate) const NATIVE_INLINE_OUT_MAX: usize = 512;
 const INLINE_FLAG_PATH_VALID: u32 = 1 << 0;
 const INLINE_FLAG_OUT_VALID: u32 = 1 << 1;
 
@@ -1818,23 +1818,14 @@ impl<'a> SlotRef<'a> {
 
     #[inline]
     fn write_inline_resume(self, ret: u64, va: u64, data: &[u8]) {
-        unsafe {
-            std::ptr::addr_of_mut!((*self.ptr).action).write(ACT_RESUME);
-            std::ptr::addr_of_mut!((*self.ptr).ret).write(ret);
-            std::ptr::addr_of_mut!((*self.ptr).aux_u32).write(0);
-            std::ptr::addr_of_mut!((*self.ptr).aux0).write(0);
-            std::ptr::addr_of_mut!((*self.ptr).aux1).write(0);
-            std::ptr::addr_of_mut!((*self.ptr).aux2).write(0);
-            std::ptr::addr_of_mut!((*self.ptr).aux3).write(0);
-            if !data.is_empty() && data.len() <= NATIVE_INLINE_OUT_MAX {
+        self.write_reply(ACT_RESUME, ret, 0, 0, 0, 0, 0);
+        if !data.is_empty() && data.len() <= NATIVE_INLINE_OUT_MAX {
+            unsafe {
                 let dst = std::ptr::addr_of_mut!((*self.ptr).inline_out) as *mut u8;
                 std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
                 std::ptr::addr_of_mut!((*self.ptr).inline_out_len).write(data.len() as u16);
                 std::ptr::addr_of_mut!((*self.ptr).inline_out_va).write(va);
                 std::ptr::addr_of_mut!((*self.ptr).inline_flags).write(INLINE_FLAG_OUT_VALID);
-            } else {
-                std::ptr::addr_of_mut!((*self.ptr).inline_out_len).write(0);
-                std::ptr::addr_of_mut!((*self.ptr).inline_flags).write(0);
             }
         }
     }
@@ -4404,6 +4395,112 @@ fn handle_pending_clone_thread(
     Ok(false)
 }
 
+/// Syscalls for which `guest.c` copies a short NUL-terminated path (`a1`) into `NativeSlot`.
+#[inline]
+fn is_inline_path_syscall(nr: u64) -> bool {
+    matches!(nr, 48 | 56 | 78 | 79 | 291 | 439)
+}
+
+/// Syscalls eligible for the BKL-free inline fast path (`faccessat`, `readlinkat`, `newfstatat`,
+/// `fstat`, `statx`, `faccessat2`).
+#[inline]
+fn is_fast_inline_syscall(nr: u64) -> bool {
+    matches!(nr, 48 | 78 | 79 | 80 | 291 | 439)
+}
+
+/// Handles a side-effect-only `RPC_RELEASE_HOLD` request from the native helper.
+fn handle_release_hold_rpc(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    proc: &NativeProc,
+    slot: SlotRef<'_>,
+) {
+    let hold_id = slot.read_aux0();
+    let unmap_seq = decode_unmap_seq_tag(slot.read_aux1());
+    if let Some(seq) = unmap_seq {
+        wait_unmap_fork_barrier(proc, seq);
+    }
+    {
+        let _k = shared.lock();
+        // Declared after `_k` so `UnmapCommitGuard::drop` runs under BKL after
+        // `native_release_ovl_hold`, ensuring `execute_fork` never clones a pre-fork
+        // released hold into a forked child.
+        let _unmap_commit = unmap_seq.map(|seq| UnmapCommitGuard::new(proc, seq));
+        if hold_id != 0 {
+            task.res
+                .borrow()
+                .mm
+                .borrow_mut()
+                .native_release_ovl_hold(hold_id);
+        }
+    }
+    slot.write_simple_reply(ACT_RESUME, 0, 0);
+    wake_guest_slot(slot);
+}
+
+enum FastNativeRpc {
+    Handled,
+    Fallback,
+    Exit(NativeExit),
+}
+
+/// Attempts the BKL-free inline fast path for path-stat and read-only `fstat` syscalls.
+/// Never reads non-atomic BKL-owned fields (such as `task.killed`).
+fn try_fast_native_rpc(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    fast: &crate::syscall::fast::Fast,
+    slot: SlotRef<'_>,
+    nr: u64,
+    args: &[u64; 6],
+    inline_path: Option<&[u8]>,
+) -> FastNativeRpc {
+    let mut out_buf = [0u8; NATIVE_INLINE_OUT_MAX];
+    match crate::bug::catch(|| {
+        fast.native_syscall(shared, task, nr, args, inline_path, &mut out_buf)
+    }) {
+        Some(Some((res, out))) => {
+            let ret = match res {
+                Ok(v) => v,
+                Err(e) => e.to_syscall_return(),
+            };
+            match out {
+                crate::syscall::fast::NativeFastOut::Inline { va, len }
+                    if res.is_ok() && len > 0 && len <= NATIVE_INLINE_OUT_MAX =>
+                {
+                    slot.write_inline_resume(ret, va, &out_buf[..len]);
+                }
+                _ => {
+                    slot.write_simple_reply(ACT_RESUME, ret, 0);
+                }
+            }
+            wake_guest_slot(slot);
+            FastNativeRpc::Handled
+        }
+        Some(None) => FastNativeRpc::Fallback,
+        None => {
+            let old_pc = slot.read_pc();
+            task.sleeping.store(false, Ordering::SeqCst);
+            let (exit_is_group, clear_tid_for_exit) = {
+                let k = shared.lock();
+                crate::bug::kill(
+                    &k,
+                    task,
+                    old_pc,
+                    format_args!("kernel panic in fast native syscall {nr}"),
+                );
+                let mut state = task.state.borrow_mut();
+                let mut cx = Cx::new(shared, k, task, &mut state);
+                prepare_exit(&mut cx)
+            };
+            if let Some(nt) = task.native.borrow_mut().as_mut() {
+                nt.in_rpc = true;
+            }
+            FastNativeRpc::Exit(reply_exit_for_task(task, exit_is_group, clear_tid_for_exit))
+        }
+    }
+}
+
 /// Runs a native guest thread until it exits or execs back into DBT.
 pub(crate) fn run_loop(
     shared: &Arc<Shared>,
@@ -4467,86 +4564,25 @@ pub(crate) fn run_loop(
 
         let op = slot.read_op();
         if op == RPC_RELEASE_HOLD {
-            let hold_id = slot.read_aux0();
-            let unmap_seq = decode_unmap_seq_tag(slot.read_aux1());
-            if let Some(seq) = unmap_seq {
-                wait_unmap_fork_barrier(&proc, seq);
-            }
-            {
-                let _k = shared.lock();
-                // Declared after `_k` so `UnmapCommitGuard::drop` runs under BKL after
-                // `native_release_ovl_hold`, ensuring `execute_fork` never clones a pre-fork
-                // released hold into a forked child.
-                let _unmap_commit = unmap_seq.map(|seq| UnmapCommitGuard::new(&proc, seq));
-                if hold_id != 0 {
-                    task.res
-                        .borrow()
-                        .mm
-                        .borrow_mut()
-                        .native_release_ovl_hold(hold_id);
-                }
-            }
-            slot.write_simple_reply(ACT_RESUME, 0, 0);
-            wake_guest_slot(slot);
+            handle_release_hold_rpc(shared, task, &proc, slot);
             continue;
         }
         let nr = slot.read_nr();
         let args = slot.read_args();
-        let inline_path_buf = if op == RPC_SYSCALL && matches!(nr, 48 | 56 | 78 | 79 | 291 | 439) {
+        let inline_path_buf = if op == RPC_SYSCALL && is_inline_path_syscall(nr) {
             slot.read_inline_path()
         } else {
             None
         };
 
-        // BKL-free fast path for native path-stat and read-only fstat syscalls using inline
-        // buffers. Never reads non-atomic BKL-owned fields (such as `task.killed`).
-        if op == RPC_SYSCALL && matches!(nr, 48 | 78 | 79 | 80 | 291 | 439) {
+        if op == RPC_SYSCALL && is_fast_inline_syscall(nr) {
             let inline_path = inline_path_buf
                 .as_ref()
                 .map(|(buf, len)| &buf[..*len as usize]);
-            let mut out_buf = [0u8; NATIVE_INLINE_OUT_MAX];
-            match crate::bug::catch(|| {
-                fast.native_syscall(shared, task, nr, &args, inline_path, &mut out_buf)
-            }) {
-                Some(Some((res, out))) => {
-                    let ret = match res {
-                        Ok(v) => v,
-                        Err(e) => e.to_syscall_return(),
-                    };
-                    match out {
-                        crate::syscall::fast::NativeFastOut::Inline { va, len }
-                            if res.is_ok() && len > 0 && len <= NATIVE_INLINE_OUT_MAX =>
-                        {
-                            slot.write_inline_resume(ret, va, &out_buf[..len]);
-                        }
-                        _ => {
-                            slot.write_simple_reply(ACT_RESUME, ret, 0);
-                        }
-                    }
-                    wake_guest_slot(slot);
-                    continue;
-                }
-                Some(None) => {}
-                None => {
-                    let old_pc = slot.read_pc();
-                    task.sleeping.store(false, Ordering::SeqCst);
-                    let (exit_is_group, clear_tid_for_exit) = {
-                        let k = shared.lock();
-                        crate::bug::kill(
-                            &k,
-                            task,
-                            old_pc,
-                            format_args!("kernel panic in fast native syscall {nr}"),
-                        );
-                        let mut state = task.state.borrow_mut();
-                        let mut cx = Cx::new(shared, k, task, &mut state);
-                        prepare_exit(&mut cx)
-                    };
-                    if let Some(nt) = task.native.borrow_mut().as_mut() {
-                        nt.in_rpc = true;
-                    }
-                    return reply_exit_for_task(task, exit_is_group, clear_tid_for_exit);
-                }
+            match try_fast_native_rpc(shared, task, fast, slot, nr, &args, inline_path) {
+                FastNativeRpc::Handled => continue,
+                FastNativeRpc::Fallback => {}
+                FastNativeRpc::Exit(exit) => return exit,
             }
         }
 
@@ -4675,7 +4711,9 @@ pub(crate) fn run_loop(
                 }
             };
             if let Flow::Continue = flow {
-                fast.refresh(shared, cx.task, cx.t);
+                if op != RPC_SYSCALL {
+                    fast.refresh(shared, cx.task, cx.t);
+                }
                 if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
                     pending_action = nt.pending_action.take();
                     // If killed before an mmap PendingAction is sent to the helper, drop the staged
