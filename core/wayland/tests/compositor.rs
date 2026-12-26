@@ -991,6 +991,8 @@ fn seat_keyboard_keymap_pointer_cursor_touch_and_multi_client_stack() {
     );
 
     // Attach client cursor surface (white 4x4, hotspot 1,1) and verify rendered at (19..23, 29..33).
+    // Touch above hid the cursor; pointer motion re-shows it before verifying cursor rendering.
+    comp.pointer_motion(20.0, 30.0, 107);
     let cur_surf = c1.alloc_id();
     let mut cs = WireEncoder::new(g1.compositor, wl_compositor::REQ_CREATE_SURFACE);
     cs.u32(cur_surf);
@@ -1644,6 +1646,119 @@ fn pointer_delta_cursor_visibility_and_axis_auto_enter() {
 
     comp.pointer_motion_delta(9999.0, -9999.0, 70);
     assert_eq!(comp.snapshot().cursor_pos, Some((199.0, 0.0)));
+
+    comp.stop();
+}
+
+#[test]
+fn touch_down_hides_cursor_and_requests_frame() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 100, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let ptr = c.alloc_id();
+    let mut gp = WireEncoder::new(g.seat, wl_seat::REQ_GET_POINTER);
+    gp.u32(ptr);
+    c.send(gp);
+
+    let (surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "Touch", "touch", None);
+    let (_p, buf, _) = c.create_shm_buffer(g.shm, 100, 80, wl_shm::FORMAT_XRGB8888, [0; 4], true);
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Pointer motion shows the fallback cursor at the moved position.
+    comp.pointer_motion(50.0, 50.0, 10);
+    assert_eq!(comp.snapshot().cursor_pos, Some((50.0, 50.0)));
+
+    // Non-finite touch coordinates are ignored without hiding the cursor or requesting a frame.
+    let frames_before_invalid = sink.frames();
+    comp.touch_down(0, f64::NAN, 40.0, 15);
+    comp.touch_down(0, 40.0, f64::INFINITY, 16);
+    assert_eq!(comp.snapshot().cursor_pos, Some((50.0, 50.0)));
+    assert_eq!(sink.frames(), frames_before_invalid);
+
+    // Direct touch inside the surface hides the cursor and requests a redraw.
+    let frames_before_inside = sink.frames();
+    comp.touch_down(0, 40.0, 40.0, 20);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert!(sink.frames() > frames_before_inside);
+
+    // Subsequent touch while already hidden keeps cursor hidden without a redundant frame request.
+    let frames_while_hidden = sink.frames();
+    comp.touch_down(1, 60.0, 60.0, 25);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert_eq!(sink.frames(), frames_while_hidden);
+
+    // Relative pointer delta restores cursor visibility; touching outside any surface hides it.
+    let frames_before_delta = sink.frames();
+    comp.pointer_motion_delta(10.0, 5.0, 30);
+    assert_eq!(comp.snapshot().cursor_pos, Some((60.0, 55.0)));
+    assert!(sink.frames() > frames_before_delta);
+    let frames_before_outside = sink.frames();
+    comp.touch_down(2, 180.0, 90.0, 40);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert!(sink.frames() > frames_before_outside);
+
+    // Client cursor layer is also hidden on touch_down and restored on pointer_motion without
+    // requiring a new wl_pointer.set_cursor.
+    comp.pointer_motion(60.0, 55.0, 45);
+    let cur_surf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(cur_surf);
+    c.send(cs);
+    let (_pc, cbuf, _) = c.create_shm_buffer(
+        g.shm,
+        4,
+        4,
+        wl_shm::FORMAT_ARGB8888,
+        [255, 255, 255, 255],
+        true,
+    );
+    c.attach_and_commit(cur_surf, cbuf, None);
+    let mut sc = WireEncoder::new(ptr, wl_pointer::REQ_SET_CURSOR);
+    sc.u32(1).u32(cur_surf).i32(1).i32(1);
+    c.send(sc);
+    let _ = c.roundtrip();
+
+    let snap_visible = comp.snapshot();
+    assert!(snap_visible.has_client_cursor);
+    assert!(
+        snap_visible
+            .layers
+            .iter()
+            .any(|l| l.kind == LayerKind::Cursor)
+    );
+
+    let frames_before_client_hide = sink.frames();
+    comp.touch_down(3, 20.0, 20.0, 50);
+    let snap_hidden = comp.snapshot();
+    assert_eq!(snap_hidden.cursor_pos, None);
+    assert!(!snap_hidden.has_client_cursor);
+    assert!(
+        !snap_hidden
+            .layers
+            .iter()
+            .any(|l| l.kind == LayerKind::Cursor)
+    );
+    assert!(sink.frames() > frames_before_client_hide);
+
+    // Same-position pointer_motion restores both cursor_pos and the client cursor layer.
+    let frames_before_restore = sink.frames();
+    comp.pointer_motion(60.0, 55.0, 55);
+    let snap_restored = comp.snapshot();
+    assert_eq!(snap_restored.cursor_pos, Some((60.0, 55.0)));
+    assert!(snap_restored.has_client_cursor);
+    assert!(
+        snap_restored
+            .layers
+            .iter()
+            .any(|l| l.kind == LayerKind::Cursor)
+    );
+    assert!(sink.frames() > frames_before_restore);
 
     comp.stop();
 }

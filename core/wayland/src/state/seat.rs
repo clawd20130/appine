@@ -600,6 +600,7 @@ impl CompositorState {
         if !x.is_finite() || !y.is_finite() {
             return effects;
         }
+        effects.merge(self.set_cursor_visible(false));
         let hit = self.hit_test(x, y);
         if !self.popup_grabs.is_empty() && !self.hit_inside_popup(hit) {
             self.dismiss_all_popups(&mut effects);
