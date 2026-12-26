@@ -312,7 +312,16 @@ class GpuTest {
             reclaimed()
             Log.i("appine-gpu-test", "toggleRestartsKernel passed (gpuAvailable when enabled = $enabledGpuAvailable)")
         } finally {
-            service?.let { s -> instrumentation.runOnMainSync { s.exitAll() } }
+            service?.let { s ->
+                instrumentation.runOnMainSync { s.exitAll() }
+                val deadline = SystemClock.uptimeMillis() + 35_000
+                while (SystemClock.uptimeMillis() < deadline) {
+                    var idle = false
+                    instrumentation.runOnMainSync { idle = s.isIdle }
+                    if (idle) break
+                    SystemClock.sleep(50)
+                }
+            }
             runCatching { app.unbindService(connection) }
             prefs.edit(commit = true) {
                 putBoolean("privacy_mode", previousPrivacy)

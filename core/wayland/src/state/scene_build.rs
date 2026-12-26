@@ -2,6 +2,8 @@
 //! `wp_presentation_feedback` resolution, buffer upload acknowledgement, scene snapshot assembly,
 //! and hit-testing.
 
+use std::ops::ControlFlow;
+
 use crate::protocol::{wl_callback, wl_keyboard, wl_shm, wp_fractional_scale_v1, xdg_toplevel};
 use crate::scene::{
     LayerKind, OutputConfig, PresentTime, Rect, SceneLayer, SceneSnapshot, WindowSummary,
@@ -11,7 +13,7 @@ use crate::wire::WireEncoder;
 
 use super::{
     ClientState, CompositorEffects, CompositorState, MAX_POPUP_DEPTH, MAX_SUBSURFACE_DEPTH,
-    SurfaceKey, SurfaceRole, WindowEntry,
+    SurfaceKey, SurfaceRole, SurfaceState, WindowEntry,
 };
 
 impl CompositorState {
@@ -196,66 +198,82 @@ impl CompositorState {
         }
     }
 
-    fn collect_surface_tree_keys(
+    fn visit_surface_tree<F>(
         client: &ClientState,
         surface_id: u32,
-        out: &mut Vec<SurfaceKey>,
         depth: usize,
-    ) {
+        visit: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(&ClientState, u32, &SurfaceState) -> ControlFlow<()>,
+    {
         if depth > MAX_SUBSURFACE_DEPTH {
-            return;
+            return ControlFlow::Continue(());
         }
         let Some(surf) = client.surfaces.get(&surface_id) else {
-            return;
+            return ControlFlow::Continue(());
         };
         for &child_id in &surf.subsurfaces_below {
-            Self::collect_surface_tree_keys(client, child_id, out, depth + 1);
+            Self::visit_surface_tree(client, child_id, depth + 1, visit)?;
         }
         if surf.is_mapped() {
-            out.push(SurfaceKey {
-                client_id: client.id,
-                surface_id,
-            });
+            visit(client, surface_id, surf)?;
         }
         for &child_id in &surf.subsurfaces_above {
-            Self::collect_surface_tree_keys(client, child_id, out, depth + 1);
+            Self::visit_surface_tree(client, child_id, depth + 1, visit)?;
         }
+        ControlFlow::Continue(())
     }
 
-    fn collect_popup_keys(
+    fn visit_popup_tree<const SORT_POPUPS: bool, F>(
         client: &ClientState,
         parent_xdg_id: u32,
-        out: &mut Vec<SurfaceKey>,
         depth: usize,
-    ) {
+        visit: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(&ClientState, u32, &SurfaceState) -> ControlFlow<()>,
+    {
         if depth > MAX_POPUP_DEPTH {
-            return;
+            return ControlFlow::Continue(());
         }
-        let mut child_popups: Vec<u32> = client
-            .popups
-            .iter()
-            .filter_map(|(&pid, p)| {
-                (p.mapped && p.parent_xdg_surface_id == parent_xdg_id).then_some(pid)
-            })
-            .collect();
-        child_popups.sort_unstable();
+        if SORT_POPUPS {
+            let mut child_popups: Vec<u32> = client
+                .popups
+                .iter()
+                .filter_map(|(&pid, p)| {
+                    (p.mapped && p.parent_xdg_surface_id == parent_xdg_id).then_some(pid)
+                })
+                .collect();
+            child_popups.sort_unstable();
 
-        for pid in child_popups {
-            let p = &client.popups[&pid];
-            Self::collect_surface_tree_keys(client, p.surface_id, out, 0);
-            Self::collect_popup_keys(client, p.xdg_surface_id, out, depth + 1);
+            for pid in child_popups {
+                let p = &client.popups[&pid];
+                Self::visit_surface_tree(client, p.surface_id, 0, visit)?;
+                Self::visit_popup_tree::<true, _>(client, p.xdg_surface_id, depth + 1, visit)?;
+            }
+        } else {
+            for p in client.popups.values() {
+                if p.mapped && p.parent_xdg_surface_id == parent_xdg_id {
+                    Self::visit_surface_tree(client, p.surface_id, 0, visit)?;
+                    Self::visit_popup_tree::<false, _>(client, p.xdg_surface_id, depth + 1, visit)?;
+                }
+            }
         }
+        ControlFlow::Continue(())
     }
 
-    fn visible_surface_keys(&self) -> Vec<SurfaceKey> {
-        let mut out = Vec::new();
+    fn visit_visible_surfaces<const SORT_POPUPS: bool, F>(&self, visit: &mut F) -> ControlFlow<()>
+    where
+        F: FnMut(&ClientState, u32, &SurfaceState) -> ControlFlow<()>,
+    {
         let Some(root) = self.active_root_window() else {
-            return out;
+            return ControlFlow::Continue(());
         };
 
         if let Some(client) = self.clients.get(&root.client_id) {
-            Self::collect_surface_tree_keys(client, root.surface_id, &mut out, 0);
-            Self::collect_popup_keys(client, root.xdg_surface_id, &mut out, 0);
+            Self::visit_surface_tree(client, root.surface_id, 0, visit)?;
+            Self::visit_popup_tree::<SORT_POPUPS, _>(client, root.xdg_surface_id, 0, visit)?;
         }
 
         for &w in &self.window_stack {
@@ -268,8 +286,8 @@ impl CompositorState {
             if !is_dialog_of(client, w.toplevel_id, root.toplevel_id) {
                 continue;
             }
-            Self::collect_surface_tree_keys(client, w.surface_id, &mut out, 0);
-            Self::collect_popup_keys(client, w.xdg_surface_id, &mut out, 0);
+            Self::visit_surface_tree(client, w.surface_id, 0, visit)?;
+            Self::visit_popup_tree::<SORT_POPUPS, _>(client, w.xdg_surface_id, 0, visit)?;
         }
 
         if self.cursor_visible
@@ -280,9 +298,21 @@ impl CompositorState {
                 .get(&cur.surface_id)
                 .is_some_and(|s| s.is_mapped())
         {
-            Self::collect_surface_tree_keys(client, cur.surface_id, &mut out, 0);
+            Self::visit_surface_tree(client, cur.surface_id, 0, visit)?;
         }
 
+        ControlFlow::Continue(())
+    }
+
+    fn visible_surface_keys(&self) -> Vec<SurfaceKey> {
+        let mut out = Vec::new();
+        let _ = self.visit_visible_surfaces::<true, _>(&mut |client, surface_id, _| {
+            out.push(SurfaceKey {
+                client_id: client.id,
+                surface_id,
+            });
+            ControlFlow::Continue(())
+        });
         out
     }
 
@@ -372,6 +402,17 @@ impl CompositorState {
                 .values()
                 .any(|s| !s.committed.presentation_feedbacks.is_empty())
         })
+    }
+
+    pub(crate) fn has_pending_frame_callbacks(&self) -> bool {
+        self.visit_visible_surfaces::<false, _>(&mut |_, _, surf| {
+            if !surf.committed.frame_callbacks.is_empty() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
     }
 
     pub(crate) fn report_shm_error(

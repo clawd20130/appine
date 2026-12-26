@@ -408,10 +408,10 @@ class DisplayTest {
                     s.exitAll()
                 }
                 runCatching {
-                    awaitCondition("TerminalService exited cleanly", 30_000) {
-                        var stopped = false
-                        instrumentation.runOnMainSync { stopped = s.machine == 0L }
-                        stopped
+                    awaitCondition("TerminalService exited cleanly", 35_000) {
+                        var idle = false
+                        instrumentation.runOnMainSync { idle = s.isIdle }
+                        idle
                     }
                 }
             }

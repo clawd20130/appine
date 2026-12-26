@@ -609,6 +609,7 @@ fn step_host_op(
                     Some(PresentTime {
                         sec: rng.next_u32() as u64 | ((rng.next_u32() as u64) << 32),
                         nsec: rng.next_u32(),
+                        seq: rng.next_u32() as u64,
                     }),
                 ),
             }

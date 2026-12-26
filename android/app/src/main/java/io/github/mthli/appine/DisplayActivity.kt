@@ -94,6 +94,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var lastSurfaceFrameRateHz = 0f
     private var lastDisplayRotation = UNKNOWN_ROTATION
     private var vsyncPosted = false
+    private var perfHintSession: DisplayPerfHintSession? = null
     private var toolbarExpanded = true
     private var appliedSecure = false
     private var directTouch = false
@@ -146,10 +147,26 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     }
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        onChoreographerVsync(frameTimeNanos)
+    }
+
+    private fun onChoreographerVsync(frameTimeNanos: Long) {
         vsyncPosted = false
         val m = attachedMachine
-        if (!resumed || m == 0L || Privacy.locked(this)) return@FrameCallback
-        Native.displayVsync(m, frameTimeNanos / 1_000_000L)
+        if (!resumed || m == 0L || Privacy.locked(this)) return
+        val hint = perfHintSession
+        if (hint != null) {
+            if (hint.shouldSyncThreads(frameTimeNanos)) {
+                hint.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
+            }
+            if (hint.isActive) {
+                hint.reportWorkDuration(Native.displayTakeWorkDurationNanos(m))
+            }
+        }
+        val keepArmed = Native.displayVsyncNanos(m, frameTimeNanos)
+        if (keepArmed) {
+            scheduleVsync()
+        }
     }
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
@@ -203,6 +220,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
         displayManager = getSystemService(DisplayManager::class.java)
         clipboardManager = getSystemService(ClipboardManager::class.java)
+        perfHintSession = DisplayPerfHintSession(this)
         requestPreferredDisplayMode()
         directTouch = Settings.displayDirectTouch(this)
         displayScale = Settings.displayScale(this)
@@ -394,6 +412,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         noticeToast = null
         Privacy.removeListener(privacyListener)
         detachSurface()
+        perfHintSession = null
         clearActiveSurface()
         super.onDestroy()
     }
@@ -638,6 +657,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         if (mhz <= 0 || mhz == lastRefreshMhz) return
         lastRefreshMhz = mhz
         Native.displaySetRefreshRate(machine, mhz)
+        perfHintSession?.updateRefreshRate(mhz)
     }
 
     private fun attachSurfaceIfReady(preferredMode: Display.Mode? = null) {
@@ -648,6 +668,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             return
         }
         if (attachedMachine != 0L && attachedMachine != m) {
+            perfHintSession?.close()
             Native.displayDetachSurface(attachedMachine)
             attachedMachine = 0L
         }
@@ -667,11 +688,13 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             displayScale,
             mhz,
         )
+        perfHintSession?.sync(Native.displayPerfThreadIds(m), mhz)
         scheduleVsync()
     }
 
     private fun detachSurface() {
         cancelVsync()
+        perfHintSession?.close()
         lastRefreshMhz = 0
         lastDisplayRotation = UNKNOWN_ROTATION
         val m = attachedMachine

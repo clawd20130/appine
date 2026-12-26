@@ -192,11 +192,31 @@ pub struct PresentTime {
     pub sec: u64,
     /// Nanoseconds within `sec`, `< 1_000_000_000`.
     pub nsec: u32,
+    /// Monotonic display refresh counter (VSync sequence number).
+    pub seq: u64,
 }
 
 impl PresentTime {
     /// `wp_presentation.clock_id` value (`CLOCK_MONOTONIC`).
     pub const CLOCK_ID: u32 = libc::CLOCK_MONOTONIC as u32;
+
+    /// Constructs a `PresentTime` from a `CLOCK_MONOTONIC` nanosecond timestamp and refresh counter.
+    pub fn from_nanos(nanos: i64, seq: u64) -> Self {
+        let n = nanos.max(0) as u64;
+        Self {
+            sec: n / 1_000_000_000,
+            nsec: (n % 1_000_000_000) as u32,
+            seq,
+        }
+    }
+
+    /// Converts `sec` and `nsec` to saturating `CLOCK_MONOTONIC` nanoseconds.
+    pub fn as_nanos(self) -> i64 {
+        i64::try_from(self.sec)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i64::from(self.nsec))
+    }
 
     /// Reads the host's `CLOCK_MONOTONIC`.
     pub fn now() -> Self {
@@ -204,6 +224,7 @@ impl PresentTime {
         Self {
             sec: sec.max(0) as u64,
             nsec: nsec.clamp(0, 999_999_999) as u32,
+            seq: 0,
         }
     }
 }
