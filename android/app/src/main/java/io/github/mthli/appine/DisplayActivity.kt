@@ -92,6 +92,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var lastRefreshMhz = 0
     private var lastFrameRateSurface: Surface? = null
     private var lastSurfaceFrameRateHz = 0f
+    private var lastDisplayRotation = UNKNOWN_ROTATION
     private var vsyncPosted = false
     private var toolbarExpanded = true
     private var appliedSecure = false
@@ -110,8 +111,14 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
             if (isFinishing || isDestroyed || !resumed || Privacy.locked(this@DisplayActivity)) return
-            if (display?.displayId != displayId) return
-            syncDisplayRefreshRate(requestPreferredDisplayMode())
+            val d = display ?: return
+            if (d.displayId != displayId) return
+            val preferredMode = requestPreferredDisplayMode()
+            if (needsRotationReattach(lastDisplayRotation, d.rotation, surfaceWidth, surfaceHeight)) {
+                attachSurfaceIfReady(preferredMode)
+            } else {
+                syncDisplayRefreshRate(preferredMode)
+            }
         }
     }
 
@@ -549,6 +556,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         surfaceHeight = 0
         lastFrameRateSurface = null
         lastSurfaceFrameRateHz = 0f
+        lastDisplayRotation = UNKNOWN_ROTATION
     }
 
     private fun recreateSurfaceView(secure: Boolean) {
@@ -645,8 +653,10 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         }
         attachedMachine = m
         applySurfaceFrameRate(surface, preferredMode ?: preferredDisplayMode())
-        val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
+        val d = display
+        val mhz = refreshRateToMhz(d?.refreshRate ?: 0f)
         lastRefreshMhz = mhz
+        lastDisplayRotation = d?.rotation ?: UNKNOWN_ROTATION
         Native.displaySetCursorVisible(m, !directTouch)
         Native.displayAttachSurface(
             m,
@@ -663,6 +673,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private fun detachSurface() {
         cancelVsync()
         lastRefreshMhz = 0
+        lastDisplayRotation = UNKNOWN_ROTATION
         val m = attachedMachine
         if (m != 0L) {
             attachedMachine = 0L
@@ -1020,6 +1031,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         private const val TOOLBAR_FADE_MS = 250L
         private const val MIN_REFRESH_MHZ = 1_000
         private const val MAX_REFRESH_MHZ = 1_000_000
+        private const val UNKNOWN_ROTATION = -1
 
         internal data class DisplayModeCandidate(
             val modeId: Int,
@@ -1055,6 +1067,30 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         internal fun refreshRateToMhz(refreshRateHz: Float): Int {
             if (!refreshRateHz.isFinite() || refreshRateHz <= 0f) return 0
             return (refreshRateHz * 1000f).roundToInt().coerceIn(MIN_REFRESH_MHZ, MAX_REFRESH_MHZ)
+        }
+
+        /**
+         * Returns true when a display rotation change preserves the `SurfaceView`'s pixel
+         * dimensions so Android will not fire `surfaceChanged` even though `BLASTBufferQueue`'s
+         * transform hint changed: any 180-degree flip (`0 <-> 180` or `90 <-> 270`), or any
+         * rotation change on a square surface (`surfaceWidth == surfaceHeight`, such as a foldable
+         * or split-screen pane). Quarter turns on rectangular surfaces intentionally return false
+         * so `surfaceChanged` reattaches once with the new dimensions.
+         */
+        internal fun needsRotationReattach(
+            previousRotation: Int,
+            currentRotation: Int,
+            surfaceWidth: Int,
+            surfaceHeight: Int,
+        ): Boolean {
+            if (surfaceWidth <= 0 || surfaceHeight <= 0) return false
+            if (previousRotation !in Surface.ROTATION_0..Surface.ROTATION_270 ||
+                currentRotation !in Surface.ROTATION_0..Surface.ROTATION_270 ||
+                previousRotation == currentRotation
+            ) {
+                return false
+            }
+            return (previousRotation xor currentRotation) == 2 || surfaceWidth == surfaceHeight
         }
 
         /** Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting code points. */

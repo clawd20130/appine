@@ -34,6 +34,7 @@ use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
 
 mod import;
+mod surface_reattach;
 
 // ---- NDK ANativeWindow, EGL 1.4, and GLES 3.0 FFI ----
 
@@ -1065,50 +1066,35 @@ impl GlRenderer {
         }
     }
 
+    pub(super) fn has_current_context(&self) -> bool {
+        self.surface != EGL_NO_SURFACE
+    }
+
     fn update_window(&mut self, attach: PendingAttach) -> bool {
         self.viewport_w = attach.width_px as i32;
         self.viewport_h = attach.height_px as i32;
         self.last_presented = None;
         self.needs_present = true;
-        let same_window = self
-            .window
-            .as_ref()
-            .is_some_and(|w| w.raw == attach.window.raw);
-        if same_window {
-            // `attach.window` drops here, releasing the extra ANativeWindow refcount.
-            return true;
+
+        let mut ops = EglWindow {
+            display: self.display,
+            config: self.config,
+            context: self.context,
+        };
+        let mut current = self.has_current_context().then_some(self.surface);
+        let ok = surface_reattach::reattach_window_surface(
+            &mut ops,
+            &mut current,
+            attach.window.raw as EGLNativeWindowType,
+        );
+        self.surface = current.unwrap_or(EGL_NO_SURFACE);
+        if !ok {
+            return false;
         }
-        unsafe {
-            let new_surface = eglCreateWindowSurface(
-                self.display,
-                self.config,
-                attach.window.raw as EGLNativeWindowType,
-                ptr::null(),
-            );
-            if new_surface == EGL_NO_SURFACE {
-                eprintln!(
-                    "appine-gles: eglCreateWindowSurface (reattach) failed: 0x{:x}",
-                    eglGetError()
-                );
-                return false;
-            }
-            if eglMakeCurrent(self.display, new_surface, new_surface, self.context) == EGL_FALSE {
-                eprintln!(
-                    "appine-gles: eglMakeCurrent (reattach) failed: 0x{:x}",
-                    eglGetError()
-                );
-                eglDestroySurface(self.display, new_surface);
-                return false;
-            }
-            if self.surface != EGL_NO_SURFACE {
-                eglDestroySurface(self.display, self.surface);
-            }
-            self.surface = new_surface;
-            self.window = Some(attach.window);
-            for tex in self.textures.values_mut() {
-                tex.last_drawn_slot = None;
-            }
-            eglSwapInterval(self.display, 0);
+        // Release the previous ANativeWindow only after its EGLSurface has been destroyed.
+        self.window = Some(attach.window);
+        for tex in self.textures.values_mut() {
+            tex.last_drawn_slot = None;
         }
         true
     }
@@ -1577,30 +1563,87 @@ impl GlRenderer {
 
 impl Drop for GlRenderer {
     fn drop(&mut self) {
+        let has_current = self.has_current_context();
         unsafe {
             if let Some(mut import) = self.import.take() {
-                import.destroy(self.display);
+                import.destroy(self.display, has_current);
             }
-            for tex in self.textures.values() {
-                tex.delete_all();
+            if has_current {
+                for tex in self.textures.values() {
+                    tex.delete_all();
+                }
+                if self.cursor_tex != 0 {
+                    glDeleteTextures(1, &self.cursor_tex);
+                }
+                if self.vbo != 0 {
+                    glDeleteBuffers(1, &self.vbo);
+                }
+                if self.vao != 0 {
+                    glDeleteVertexArrays(1, &self.vao);
+                }
+                if self.program != 0 {
+                    glDeleteProgram(self.program);
+                }
             }
             self.textures.clear();
-            if self.cursor_tex != 0 {
-                glDeleteTextures(1, &self.cursor_tex);
-            }
-            if self.vbo != 0 {
-                glDeleteBuffers(1, &self.vbo);
-            }
-            if self.vao != 0 {
-                glDeleteVertexArrays(1, &self.vao);
-            }
-            if self.program != 0 {
-                glDeleteProgram(self.program);
-            }
             destroy_egl(self.display, self.context, self.surface);
         }
         // Release `ANativeWindow` only after `eglDestroySurface`.
         self.window = None;
+    }
+}
+
+struct EglWindow {
+    display: EGLDisplay,
+    config: EGLConfig,
+    context: EGLContext,
+}
+
+impl surface_reattach::EglWindowOps for EglWindow {
+    type Surface = EGLSurface;
+    type Window = EGLNativeWindowType;
+
+    fn release_current(&mut self) {
+        unsafe {
+            eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
+    }
+
+    fn destroy_surface(&mut self, surface: EGLSurface) {
+        unsafe {
+            eglDestroySurface(self.display, surface);
+        }
+    }
+
+    fn create_surface(&mut self, window: EGLNativeWindowType) -> Option<EGLSurface> {
+        let s = unsafe { eglCreateWindowSurface(self.display, self.config, window, ptr::null()) };
+        if s == EGL_NO_SURFACE {
+            eprintln!(
+                "appine-gles: eglCreateWindowSurface (reattach) failed: 0x{:x}",
+                unsafe { eglGetError() }
+            );
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    fn make_current(&mut self, surface: EGLSurface) -> bool {
+        if unsafe { eglMakeCurrent(self.display, surface, surface, self.context) } == EGL_FALSE {
+            eprintln!(
+                "appine-gles: eglMakeCurrent (reattach) failed: 0x{:x}",
+                unsafe { eglGetError() }
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn set_swap_interval(&mut self, interval: i32) {
+        unsafe {
+            eglSwapInterval(self.display, interval);
+        }
     }
 }
 

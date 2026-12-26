@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-24 (full refresh: direct source inspection across core/wayland src and tests; 16/16 adversarial claims independently confirmed)
 >
-> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: OutputConfig::with_refresh_mhz, Compositor::set_output_refresh_mhz, refresh-only wl_output.mode updates, and compositor refresh tests)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: added output portrait/landscape rotation test in tests/compositor.rs)
 
 ## Responsibilities
 
@@ -93,7 +93,7 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` translation bel
 - `android/native`: `hosts/android/src/display.rs` wraps `Compositor` in `AndroidDisplay` (`Compositor::new_with_dmabuf` with `display/import.rs`'s `AhbPlatform` when dma-buf is enabled), implements `DisplaySink`, drives `snapshot`, `mark_layer_uploaded`, `finish_frame_upload`, `report_shm_error`, `on_vsync`, `set_presenting`, `frame_presented`, `presentation_pending`, `BufferReleaseToken::begin_gpu_read`, `DmaBufBuffer::fence_pending`, `FramePathStats`, and input/IME/clipboard forwarding.
 - `hosts/cli`: `hosts/cli/tests/{wayland,wayland_apps}.rs` run guest Wayland integration tests against `Compositor`.
 - `tests/wlcs/integration/`: `src/{lib,bridge}.rs` wrap `Compositor` in the `libappine_wlcs.so` `cdylib` adapter for WLCS conformance testing.
-- Internal tests (`61` `#[test]` functions in `core/wayland/`): `src/wire.rs` (`2`), `src/keymap.rs` (`1`), `src/frame_path.rs` (`1`), `tests/compositor.rs` (`52`, incl. `11` in `linux_dmabuf`), `tests/fuzz.rs` (`5` driving `tests/fuzz/`, incl. `fuzz_layer_b_stateful_dmabuf`); `tests/common/mod.rs` provides `fake_dmabuf` (`0` tests).
+- Internal tests (`62` `#[test]` functions in `core/wayland/`): `src/wire.rs` (`2`), `src/keymap.rs` (`1`), `src/frame_path.rs` (`1`), `tests/compositor.rs` (`53`, incl. `11` in `linux_dmabuf`), `tests/fuzz.rs` (`5` driving `tests/fuzz/`, incl. `fuzz_layer_b_stateful_dmabuf`); `tests/common/mod.rs` provides `fake_dmabuf` (`0` tests).
 
 ### Outbound
 

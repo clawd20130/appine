@@ -4066,6 +4066,55 @@ fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
     comp.stop();
 }
 
+#[test]
+fn output_rotation_updates_wl_output_mode_and_toplevel_configure() {
+    const MODE_FLAGS: u32 = wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED;
+    let decode_tl_configure = |evs: &[Event], tl_id: u32| -> Vec<(i32, i32)> {
+        evs.iter()
+            .filter(|e| e.object_id == tl_id && e.opcode == xdg_toplevel::EVT_CONFIGURE)
+            .map(|e| {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&e.payload, &mut q);
+                (dec.i32().unwrap(), dec.i32().unwrap())
+            })
+            .collect()
+    };
+
+    let sink = MockSink::new();
+    let comp = Compositor::new(OutputConfig::new(1264, 2650, 420), sink);
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, _xs, tl, ..) = c.create_configured_toplevel(&g, "kwin", "kwin", None);
+    let (_pool, buf, _) = c.create_shm_buffer(
+        g.shm,
+        64,
+        64,
+        wl_shm::FORMAT_XRGB8888,
+        [10, 20, 30, 0],
+        true,
+    );
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Rotate Portrait (1264x2650 @ 3.5x = 361x757) -> Landscape (2650x1264 @ 3.5x = 757x361)
+    // and back to Portrait.
+    for (phys_w, phys_h, logical_w, logical_h) in [(2650, 1264, 757, 361), (1264, 2650, 361, 757)] {
+        comp.set_output(OutputConfig::new(phys_w, phys_h, 420));
+        let evs = c.roundtrip();
+        assert_eq!(
+            decode_output_modes(&evs, g.output),
+            vec![(MODE_FLAGS, phys_w as i32, phys_h as i32, 60_000)]
+        );
+        assert!(
+            evs.iter()
+                .any(|e| e.object_id == g.output && e.opcode == wl_output::EVT_DONE)
+        );
+        assert_eq!(decode_tl_configure(&evs, tl), vec![(logical_w, logical_h)]);
+    }
+
+    comp.stop();
+}
+
 // ---- zwp_pointer_constraints_v1 / zwp_relative_pointer_manager_v1 ----
 
 impl TestClient {
