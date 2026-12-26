@@ -1979,7 +1979,8 @@ static void push_inline_out_cap(struct ThreadCtx *tctx, struct NativeSlot *slot,
     } else {
         lock_acquire(&g_mem_lock);
         if (!g_shared_va_overflow &&
-            !tracked_va_has_flag_locked(va, len, VA_FLAG_SHARED)) {
+            (g_shared_va_cnt == 0 ||
+             !tracked_va_has_flag_locked(va, len, VA_FLAG_SHARED))) {
             /* fault_handler never acquires g_mem_lock on fault_recover_pc recovery. */
             probe_rc = safe_probe_writable(tctx, (void *)(uintptr_t)va, len, g_page_mask);
         }
@@ -2020,19 +2021,26 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
             push_inline_in(tctx, slot, &in_used, a1, (size_t)a2);
         }
         break;
+    /* Only pre-probe output caps for fast-path stat/readlink syscalls when single-threaded so
+     * multi-threaded BKL-free hits (`try_fast_native_rpc`, which replies inline via
+     * `write_inline_resume` without consulting `out_caps`) never contend on `g_mem_lock`. */
     case SYS_fstat:
-        if ((int32_t)a0 >= 0) {
+        if (single_threaded && (int32_t)a0 >= 0) {
             push_inline_out_cap(tctx, slot, a1, 128, single_threaded);
         }
         break;
     case SYS_newfstatat:
-        push_inline_out_cap(tctx, slot, a2, 128, single_threaded);
+        if (single_threaded) {
+            push_inline_out_cap(tctx, slot, a2, 128, single_threaded);
+        }
         break;
     case SYS_statx:
-        push_inline_out_cap(tctx, slot, a4, 256, single_threaded);
+        if (single_threaded) {
+            push_inline_out_cap(tctx, slot, a4, 256, single_threaded);
+        }
         break;
     case SYS_readlinkat:
-        if ((int64_t)a3 > 0) {
+        if (single_threaded && (int64_t)a3 > 0) {
             push_inline_out_cap(tctx, slot, a2, (size_t)a3, single_threaded);
         }
         break;

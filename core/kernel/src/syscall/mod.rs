@@ -695,7 +695,6 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             }
         }
     }
-    debug::trace_syscall(started, cx.tid(), nr, &a, &result);
     let mut result = result;
     let flush_overrides = |res: &SysResult| {
         res.is_ok()
@@ -740,6 +739,7 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             }
         }
     }
+    debug::trace_syscall(started, cx.tid(), nr, &a, &result);
     cpu.state_mut().x[0] = match result {
         Ok(v) => v,
         Err(errno) => errno.to_syscall_return(),

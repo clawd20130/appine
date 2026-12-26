@@ -1733,7 +1733,9 @@ impl<'a> Cx<'a> {
                 if let Some(io) = borrow.as_deref_mut() {
                     if let Some(err) = io.flush_fault {
                         (false, Some(err))
-                    } else if !data.is_empty() && io.try_stage_write(dst.addr, data) {
+                    } else if data.is_empty() {
+                        (false, None)
+                    } else if io.try_stage_write(dst.addr, data) {
                         (true, None)
                     } else {
                         (false, None)
@@ -1748,7 +1750,9 @@ impl<'a> Cx<'a> {
             if staged {
                 return Ok(());
             }
-            self.flush_native_inline_out()?;
+            if !data.is_empty() {
+                self.flush_native_inline_out()?;
+            }
         }
         let r = self.mm().write(dst, data);
         if r.is_err() && self.grow_for(dst) {

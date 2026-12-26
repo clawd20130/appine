@@ -100,18 +100,24 @@ pub(crate) struct NativeInlineSlice {
 ///
 /// Keeping both slice metadata and byte buffers in host-private memory eliminates shared-memory
 /// TOCTOU and avoids creating `&[u8]` / `&mut [u8]` references over `MAP_SHARED` guest memory.
+/// `#[repr(C)]` keeps `in_buf` and `out_buf` 64-byte aligned so 64-bit volatile SHM copies always
+/// hit the word-wide fast path.
+#[repr(C)]
 pub(crate) struct NativeInlineIo {
-    pub(crate) in_cnt: u8,
-    pub(crate) out_cap_cnt: u8,
-    pub(crate) out_cnt: u8,
-    pub(crate) out_used: u16,
-    pub(crate) flush_fault: Option<Errno>,
     pub(crate) in_slices: [NativeInlineSlice; NATIVE_INLINE_MAX_SLICES],
     pub(crate) out_caps: [NativeInlineSlice; NATIVE_INLINE_MAX_SLICES],
     pub(crate) out_slices: [NativeInlineSlice; NATIVE_INLINE_MAX_SLICES],
     pub(crate) in_buf: [u8; NATIVE_INLINE_IN_MAX],
     pub(crate) out_buf: [u8; NATIVE_INLINE_OUT_MAX],
+    pub(crate) flush_fault: Option<Errno>,
+    pub(crate) out_used: u16,
+    pub(crate) in_cnt: u8,
+    pub(crate) out_cap_cnt: u8,
+    pub(crate) out_cnt: u8,
 }
+
+const _: () = assert!(std::mem::offset_of!(NativeInlineIo, in_buf).is_multiple_of(64));
+const _: () = assert!(std::mem::offset_of!(NativeInlineIo, out_buf).is_multiple_of(64));
 
 impl Default for NativeInlineIo {
     fn default() -> Self {
@@ -1802,10 +1808,10 @@ unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
     let mut i = 0usize;
     let len = dst.len();
     let dst_ptr = dst.as_mut_ptr();
-    if ((src as usize) | (dst_ptr as usize)) & 7 == 0 {
+    if (src as usize) & 7 == 0 {
         while i + 8 <= len {
             let w = unsafe { src.add(i).cast::<u64>().read_volatile() };
-            unsafe { dst_ptr.add(i).cast::<u64>().write(w) };
+            unsafe { dst_ptr.add(i).cast::<u64>().write_unaligned(w) };
             i += 8;
         }
     }
@@ -1820,9 +1826,9 @@ unsafe fn volatile_copy_to_shm(src: &[u8], dst: *mut u8) {
     let mut i = 0usize;
     let len = src.len();
     let src_ptr = src.as_ptr();
-    if ((src_ptr as usize) | (dst as usize)) & 7 == 0 {
+    if (dst as usize) & 7 == 0 {
         while i + 8 <= len {
-            let w = unsafe { src_ptr.add(i).cast::<u64>().read() };
+            let w = unsafe { src_ptr.add(i).cast::<u64>().read_unaligned() };
             unsafe { dst.add(i).cast::<u64>().write_volatile(w) };
             i += 8;
         }
@@ -7296,6 +7302,9 @@ mod tests {
         // Stage two overlapping writes; order must make slice 1 overwrite bytes [4..8].
         cx.write_user(UserSlice::new(rw_va, 8), b"12345678")
             .unwrap();
+        // A 0-byte write (e.g. `recvmsg` writing empty `msg_name`) must NOT flush staged writes.
+        cx.write_user(UserSlice::new(rw_va + 64, 0), &[]).unwrap();
+        assert!(cx.has_native_staged_out());
         cx.write_user(UserSlice::new(rw_va + 4, 8), b"WXYZ9999")
             .unwrap();
         assert!(cx.has_native_staged_out());
@@ -7346,7 +7355,11 @@ mod tests {
         let mut keep = [0u8; 4];
         cx.mm().read(UserSlice::new(rw_va, 4), &mut keep).unwrap();
         assert_eq!(&keep, b"KEEP");
-        // Sticky fault also prevents write_user_partial from writing subsequent data.
+        // Sticky fault also prevents write_user_partial and 0-byte write_user from succeeding.
+        assert_eq!(
+            cx.write_user(UserSlice::new(rw_va, 0), &[]),
+            Err(Errno::EFAULT)
+        );
         assert_eq!(cx.write_user_partial(rw_va, b"PART"), 0);
         assert_eq!(cx.take_native_flush_fault(), Some(Errno::EFAULT));
 
