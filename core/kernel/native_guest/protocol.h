@@ -44,6 +44,7 @@
 #define RPC_FORK_DONE           4u
 #define RPC_VFORK_WAIT          5u
 #define RPC_MAP_DONE            7u
+#define RPC_UNMAP_NOTIFY        8u
 
 /* Host -> Guest actions */
 #define ACT_RESUME              1u
@@ -60,14 +61,29 @@
 #define MAP_FD_FLAG_PINNED      (1u << 8)
 #define MAP_FD_FLAG_ACK_VA      (1u << 9)
 #define MAP_FD_FLAG_NO_REWRITE  (1u << 10)
+#define MAP_FD_FLAG_EXEC_MEMFD  (1u << 11)
 
-/* BOOT_CMD_GO flag bits encoded in BootMsg.prot */
+/* BOOT_CMD_GO / BOOT_CMD_MAP_SEG flag bits */
 #define BOOT_GO_FLAG_FAST_SVC   (1u << 0)
 
 /* Bootstrap commands over ctrl_sock (before seccomp is armed) */
 #define BOOT_CMD_MAP_SEG        1u
 #define BOOT_CMD_MAP_STACK      2u
 #define BOOT_CMD_GO             3u
+
+/* Pre-forked Zygote spawner protocol (`libappine_native_guest.so --zygote`) */
+#define ZYGOTE_MAGIC            0x41505A47u /* "APZG" */
+#define ZYGOTE_CMD_SPAWN        1u
+
+struct ZygoteReq {
+    uint32_t magic;
+    uint32_t cmd;
+};
+
+struct ZygoteResp {
+    int32_t  child_pid;
+    int32_t  err;
+};
 
 struct BootHello {
     uint32_t magic;
@@ -99,7 +115,12 @@ struct NativeShmHeader {
     uint32_t max_slots;
     uint32_t id_valid;       /* offset 12: 1 when ids[0..5] are valid */
     uint32_t ids[6];         /* offset 16..40: [pid, ppid, uid, euid, gid, egid] */
-    uint64_t reserved[3];    /* offset 40..64 */
+    uint32_t ctrl_rx_seq;    /* offset 40..44: incremented after each runtime recv_ctrl */
+    uint32_t ctrl_rx_wait;   /* offset 44..48: 1 while host waits on ctrl_rx_seq */
+    uint32_t memfd_exec_blocked; /* offset 48..52: 1 if host SELinux denied memfd PROT_EXEC */
+    uint32_t _pad_hdr;       /* offset 52..56 */
+    uint32_t unmap_tx_seq;   /* offset 56..60: incremented under g_mem_lock per tracked unmap RPC */
+    uint32_t _pad_hdr2;      /* offset 60..64 */
 };
 
 /* Exactly 1024 bytes, 64-byte aligned per thread slot. */
@@ -140,7 +161,11 @@ struct NativeSlot {
     uint32_t _pad1;          /* 452..456 */
     uint64_t _align_v;       /* 456..464 */
     uint64_t v[64];          /* 464..976 (32 x 128-bit NEON regs) */
-    uint64_t _pad2[6];       /* 976..1024 */
+    uint64_t last_map_seq;   /* 976..984: piggybacked VA ack seq (release) */
+    uint64_t last_map_va;    /* 984..992: piggybacked VA result */
+    uint64_t last_map_len;   /* 992..1000: piggybacked aligned len */
+    uint64_t last_map_commit_seq; /* 1000..1008: global helper commit order under g_mem_lock */
+    uint64_t _pad2[2];       /* 1008..1024 */
 };
 
 struct NativeShm {
@@ -152,5 +177,7 @@ _Static_assert(sizeof(struct NativeShmHeader) == 64, "NativeShmHeader must be 64
 _Static_assert(sizeof(struct NativeSlot) == 1024, "NativeSlot must be 1024B");
 _Static_assert(sizeof(struct BootHello) == 48, "BootHello must be 48B");
 _Static_assert(sizeof(struct BootMsg) == 56, "BootMsg must be 56B");
+_Static_assert(sizeof(struct ZygoteReq) == 8, "ZygoteReq must be 8B");
+_Static_assert(sizeof(struct ZygoteResp) == 8, "ZygoteResp must be 8B");
 
 #endif /* APPINE_NATIVE_GUEST_PROTOCOL_H */
