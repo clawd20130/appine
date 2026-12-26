@@ -154,17 +154,14 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         vsyncPosted = false
         val m = attachedMachine
         if (!resumed || m == 0L || Privacy.locked(this)) return
-        val hint = perfHintSession
-        if (hint != null) {
-            if (hint.shouldSyncThreads(frameTimeNanos)) {
-                hint.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
-            }
-            if (hint.isActive) {
-                hint.reportWorkDuration(Native.displayTakeWorkDurationNanos(m))
-            }
-        }
-        val keepArmed = Native.displayVsyncNanos(m, frameTimeNanos)
-        if (keepArmed) {
+        val packed = Native.displayVsyncNanos(m, frameTimeNanos)
+        perfHintSession?.applyVsyncOutcome(
+            packed = packed,
+            frameTimeNanos = frameTimeNanos,
+            refreshMhz = lastRefreshMhz,
+            fetchTids = { venusPid -> Native.displayPerfThreadIds(m, venusPid) },
+        )
+        if (DisplayPerfHintMath.isKeepArmed(packed)) {
             scheduleVsync()
         }
     }
@@ -256,6 +253,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
                 override fun consumeExtraMods() = extraKeysView.modifiersUsed()
                 override fun onUserTouchInteraction() {
                     lastUserTouchMs = SystemClock.uptimeMillis()
+                    perfHintSession?.onUserInteraction()
+                    scheduleVsync()
                 }
             },
         )
@@ -688,7 +687,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             displayScale,
             mhz,
         )
-        perfHintSession?.sync(Native.displayPerfThreadIds(m), mhz)
+        perfHintSession?.sync(refreshMhz = mhz) { venusPid ->
+            Native.displayPerfThreadIds(m, venusPid)
+        }
         scheduleVsync()
     }
 
@@ -714,6 +715,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         if (!vsyncPosted) return
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         vsyncPosted = false
+        perfHintSession?.resetFrameTiming()
     }
 
     // ---- Soft keyboard ----

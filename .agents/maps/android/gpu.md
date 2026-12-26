@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-24 (split & full refresh: direct source inspection across gpu.rs, hosts/android/gpu/, and GpuService.kt; 14 adversarial claims independently verified — 12 confirmed, 1 partial and 1 refuted patched)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: buffer-only dedicated Venus BLOB unlinking, per-type dma-buf fallback log-once, and 512 B GPU_SUBMIT IPC coalescing)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: GpuService GET_PID transaction, refcounted VenusPidRegistry, and URGENT_DISPLAY worker priority)
 
 ## Responsibilities
 
@@ -13,7 +13,7 @@ Private `:venus` Android Vulkan/Venus renderer service, host-side AHardwareBuffe
 
 ## Key types
 
-- `GpuService` / `GpuConnection` (`GpuService.kt`) — non-exported `:venus` `Service` whose `Binder.onTransact` handles `FIRST_CALL_TRANSACTION` (`"io.github.mthli.appine.GpuService"`), spawns `"appine-venus"`, loads `appine`, and calls `runWorker(fd)`. `GpuConnection` transfers the `ParcelFileDescriptor` once via `AtomicReference.getAndSet(null)` (`FLAG_ONEWAY`), tracks `ready` (`CountDownLatch`) and `closed` (`AtomicBoolean`), and unbinds on `close()`, `onNullBinding`, `onBindingDied`, or `onServiceDisconnected`.
+- `GpuService` / `GpuConnection` / `VenusPidRegistry` (`GpuService.kt`) — non-exported `:venus` `Service` whose `Binder.onTransact` handles `FIRST_CALL_TRANSACTION` (`CONNECT`, spawning `"appine-venus"` at `THREAD_PRIORITY_URGENT_DISPLAY`, loading `appine`, and calling `runWorker(fd)`) and `FIRST_CALL_TRANSACTION + 1` (`GET_PID`, returning `Process.myPid()`). `GpuConnection` transfers the `ParcelFileDescriptor` once via `AtomicReference.getAndSet(null)` (`FLAG_ONEWAY`), releases `ready` (`CountDownLatch`) immediately, then queries `GET_PID` best-effort and registers the `:venus` PID in the synchronized refcounted `VenusPidRegistry` (exposed via `GpuService.venusPid`) under `stateLock`, releasing and unbinding on `close()`, `onNullBinding`, `onBindingDied`, or `onServiceDisconnected`.
 - `Service` / `Channel` / `ProbeRoute` / `GpuRoute` (`gpu.rs`, `reverse.h`) — `Service` wraps `JavaVM` and a `GlobalRef` to `GpuService`; `Channel` owns the `SOCK_SEQPACKET | SOCK_CLOEXEC` `OwnedFd`, `GpuConnection` `GlobalRef`, and optional `ProbeRoute::{Forward, Reverse}(GpuRoute { uuid, cpu_type, gpu_type })` (shutting down the socket and closing `GpuConnection` on drop).
 - `Mapper` / `AndroidRenderer` (`gpu.rs`) — `Mapper(NonNull<c_void>)` (`Send + Sync`, calls `appine_mapper_destroy` on drop) owns the main-process Vulkan instance/device (`gpu_mapper` in `mapper.c`) with immutable UUID and `coherent_types`; `AndroidRenderer` implements `appine_kernel::gpu::Renderer` with `caps` (`vkr_get_capset`), `reverse: Option<GpuRoute>`, and `dmabuf = dmabuf && reverse.is_none()`.
 - `AndroidContext` / `CpuExports` / `Deferred` (`gpu.rs`) — `AndroidContext` implements `appine_kernel::gpu::Context` with command `fd`, context `Mutex<()>`, `mapper`, optional `CpuExports` (`pending: Arc<Mutex<HashMap<u64, Arc<Backing>>>>`, `"venus-allocate"` thread, `socket` shut down on drop), and an `mpsc::Sender<Deferred>` (`Fence`, `Release`, `Disconnect`) drained by `"venus-retire"`.
@@ -27,7 +27,7 @@ Private `:venus` Android Vulkan/Venus renderer service, host-side AHardwareBuffe
 - `gpu::renderer(env: &mut JNIEnv, dmabuf: bool) -> Option<Arc<dyn Renderer>>` — probes `:venus` once (`probe = true, dmabuf = false`), creates `Mapper`, caches capset bytes, and computes `AndroidRenderer.dmabuf`.
 - `gpu::ahb_of(buffer: &Arc<dyn SharedBuffer>) -> Option<NonNull<c_void>>` — downcasts `SharedBuffer` to `AhbBuffer` for `android/native` (`display/import.rs`).
 - `Java_io_github_mthli_appine_GpuService_runWorker` — JNI entry point on `"appine-venus"`, wrapped in `guarded!` (`lib.rs`, `android/native`), entering `appine_venus_worker(fd)`.
-- `GpuService.app` / `GpuService.connect(fd: Int): GpuConnection?` / `GpuConnection.close()` — main-process binding (`BIND_AUTO_CREATE | BIND_IMPORTANT`, 3 s `DELAYED_BIND_MS` fallback wait when `bindService` returns `false`) and cleanup.
+- `GpuService.app` / `GpuService.venusPid` / `GpuService.connect(fd: Int): GpuConnection?` / `GpuConnection.close()` — main-process binding (`BIND_AUTO_CREATE | BIND_IMPORTANT`, 3 s `DELAYED_BIND_MS` fallback wait when `bindService` returns `false`), refcounted active `:venus` PID tracking for ADPF, and cleanup.
 
 ### C worker, client, mapper, probe, and dma-buf library (`hosts/android/gpu/`)
 
@@ -76,6 +76,7 @@ Runs against `target/virglrenderer/virglrenderer-1.3.0`: builds `dmabuf_test` (`
 - `kernel/hostmem` (`Mm::mmap_gpu` retains `AndroidMapping` / `AhbBuffer` `Backing` mappings).
 - `android/build` (`hosts/android/gpu/CMakeLists.txt` patches `virglrenderer` and builds `appine_venus`; `AndroidManifest.xml` declares `GpuService` in `:venus`; `proguard-rules.pro` keeps `GpuService` and `GpuConnection.close`).
 - `harness` (`tests/survey/gpu/android/` builds `probe.{c,h}`; `.github/workflows/android.yml` runs `hosts/android/gpu/tests/run` normally and under ASan+UBSan).
+- `android/display` (`DisplayActivity` and `DisplayPerfHintSession` read `GpuService.venusPid` for ADPF `:venus` thread selection and GPU workload hints; `DisplayPerfHintTest` exercises `VenusPidRegistry`).
 - `android/tests` (`GpuTest`).
 
 ### Outbound
