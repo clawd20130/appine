@@ -24,7 +24,7 @@ use std::ffi::CString;
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use appine_kernel::errno::Errno;
 use appine_kernel::vfs::browse;
@@ -1282,32 +1282,34 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsync<'l>(
     })
 }
 
-/// Phase-aligned VSync tick carrying Choreographer `frame_time_ns`; returns true while
-/// Choreographer should stay self-armed.
+/// Phase-aligned VSync tick carrying Choreographer `frame_time_ns`; returns a packed
+/// `VsyncTickOutcome` bitfield encoding self-rearm, idle cooldown, and ADPF work duration.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsyncNanos<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     frame_time_ns: jlong,
-) -> jboolean {
+) -> jlong {
     guarded!("Native.displayVsyncNanos", 0, {
         display_of(handle)
-            .map(|d| jboolean::from(d.on_vsync_ns(frame_time_ns)))
+            .map(|d| d.on_vsync_ns(frame_time_ns))
             .unwrap_or(0)
     })
 }
 
-/// Returns active Linux thread IDs (`appine-gles`, `appine-wayland`) for ADPF hint sessions.
+/// Returns prioritized Linux thread IDs (`appine-gles`, `appine-wayland`, and active `:venus`
+/// rings when `venus_pid > 0`) for ADPF hint sessions.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_displayPerfThreadIds<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
+    venus_pid: jint,
 ) -> jintArray {
     guarded!("Native.displayPerfThreadIds", std::ptr::null_mut(), {
         let tids = display_of(handle)
-            .map(|d| d.perf_thread_ids())
+            .map(|d| d.perf_thread_ids(venus_pid))
             .unwrap_or_default();
         let Ok(arr) = env.new_int_array(tids.len() as jint) else {
             return std::ptr::null_mut();
@@ -1319,18 +1321,71 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayPerfThreadIds<'
     })
 }
 
-/// Drains and returns the latest completed display render work duration in nanoseconds (`0` when
-/// no frame completed since the last query), for Android ADPF reporting.
+type AdpfBorrowFn =
+    unsafe extern "C" fn(*mut jni::sys::JNIEnv, jni::sys::jobject) -> *mut std::ffi::c_void;
+type AdpfNotifyFn =
+    unsafe extern "C" fn(*mut std::ffi::c_void, bool, bool, *const libc::c_char) -> libc::c_int;
+
+struct AdpfWorkloadFns {
+    borrow: AdpfBorrowFn,
+    increase: Option<AdpfNotifyFn>,
+    reset: Option<AdpfNotifyFn>,
+}
+
+fn adpf_workload_fns() -> Option<&'static AdpfWorkloadFns> {
+    static FNS: OnceLock<Option<AdpfWorkloadFns>> = OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        let borrow = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"APerformanceHint_borrowSessionFromJava".as_ptr(),
+        );
+        if borrow.is_null() {
+            return None;
+        }
+        let lookup = |name: &std::ffi::CStr| -> Option<AdpfNotifyFn> {
+            let p = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+            (!p.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, AdpfNotifyFn>(p))
+        };
+        Some(AdpfWorkloadFns {
+            borrow: std::mem::transmute::<*mut libc::c_void, AdpfBorrowFn>(borrow),
+            increase: lookup(c"APerformanceHint_notifyWorkloadIncrease"),
+            reset: lookup(c"APerformanceHint_notifyWorkloadReset"),
+        })
+    })
+    .as_ref()
+}
+
+/// Sends an Android 16+ (API 36+) ADPF workload hint (`0` = increase, `1` = reset) on a Java
+/// `PerformanceHintManager.Session`; no-op on API < 36.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_displayTakeWorkDurationNanos<'l>(
-    _: JNIEnv<'l>,
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPerfNotifyWorkload<'l>(
+    env: JNIEnv<'l>,
     _: JClass<'l>,
-    handle: jlong,
-) -> jlong {
-    guarded!("Native.displayTakeWorkDurationNanos", 0, {
-        display_of(handle)
-            .map(|d| d.take_work_duration_ns())
-            .unwrap_or(0)
+    session: JObject<'l>,
+    kind: jint,
+    gpu: jboolean,
+) {
+    guarded!("Native.displayPerfNotifyWorkload", (), {
+        if session.is_null() {
+            return;
+        }
+        let Some(fns) = adpf_workload_fns() else {
+            return;
+        };
+        let (notify, tag) = match kind {
+            0 => (fns.increase, c"appine-input"),
+            1 => (fns.reset, c"appine-idle"),
+            _ => return,
+        };
+        let Some(notify) = notify else {
+            return;
+        };
+        unsafe {
+            let native_sess = (fns.borrow)(env.get_raw(), session.as_raw());
+            if !native_sess.is_null() {
+                let _ = notify(native_sess, true, gpu != 0, tag.as_ptr());
+            }
+        }
     })
 }
 
