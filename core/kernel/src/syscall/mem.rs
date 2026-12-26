@@ -428,20 +428,20 @@ pub(super) fn mmap(
             if let Some(mapping) = gpu_mapping {
                 let (host_fd, off) = mapping.backing_fd().ok_or(Errno::ENODEV)?;
                 let readonly_only = shared_map && deny_write;
-                nt.stage_map_fd(
+                nt.stage_map_fd(crate::native::MapFdArgs {
                     host_fd,
                     readonly_only,
                     addr,
                     len,
                     prot,
                     flags,
-                    off,
-                    label_owned,
-                    Some(mapping),
-                    false,
-                    true,
-                    false,
-                )?;
+                    offset: off,
+                    label: label_owned,
+                    pinned: Some(mapping),
+                    scan_fast_svc: false,
+                    fixed_overlaps_pinned: true,
+                    allow_exec_cache: false,
+                })?;
             } else if let Some((host_fd, off, may_write)) = file {
                 let readonly_only = shared_map && (!may_write || deny_write);
                 let scan_fast_svc = (prot & prot::EXEC) != 0
@@ -449,20 +449,20 @@ pub(super) fn mmap(
                     && crate::native::should_scan_fast_svc_lib(
                         label_owned.as_ref().and_then(|(n, _)| n.as_deref()),
                     );
-                nt.stage_map_fd(
+                nt.stage_map_fd(crate::native::MapFdArgs {
                     host_fd,
                     readonly_only,
                     addr,
                     len,
                     prot,
                     flags,
-                    off,
-                    label_owned,
-                    None,
+                    offset: off,
+                    label: label_owned,
+                    pinned: None,
                     scan_fast_svc,
                     fixed_overlaps_pinned,
                     allow_exec_cache,
-                )?;
+                })?;
             } else if shared_map && deny_write {
                 // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
                 // helper-local mprotect(PROT_WRITE) cannot escalate VM_MAYWRITE.
@@ -473,20 +473,20 @@ pub(super) fn mmap(
                 libc::off_t::try_from(aligned).map_err(|_| Errno::ENOMEM)?;
                 mfd.set_len(aligned)
                     .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::ENOMEM)))?;
-                nt.stage_map_fd(
-                    mfd.as_raw_fd(),
-                    true,
+                nt.stage_map_fd(crate::native::MapFdArgs {
+                    host_fd: mfd.as_raw_fd(),
+                    readonly_only: true,
                     addr,
                     len,
                     prot,
-                    flags & !flags::MAP_ANONYMOUS,
-                    0,
-                    label_owned,
-                    None,
-                    false,
+                    flags: flags & !flags::MAP_ANONYMOUS,
+                    offset: 0,
+                    label: label_owned,
+                    pinned: None,
+                    scan_fast_svc: false,
                     fixed_overlaps_pinned,
-                    false,
-                )?;
+                    allow_exec_cache: false,
+                })?;
             } else {
                 nt.stage_map_anon(addr, len, prot, flags);
             }

@@ -560,7 +560,7 @@ fn global_exec_cache() -> &'static Mutex<ExecMemfdCache> {
     })
 }
 
-pub(crate) fn exec_cache_epoch() -> u64 {
+fn exec_cache_epoch() -> u64 {
     EXEC_CACHE_EPOCH.load(Ordering::Acquire)
 }
 
@@ -664,7 +664,7 @@ fn sync_memfd_exec_blocked(proc: &NativeProc) {
 
 /// How `/proc/<pid>/maps` labels and pinned GPU/audio mappings are acknowledged on `ACT_MAP_FD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MapAckMode {
+enum MapAckMode {
     /// No label or pinned resource needs tracking (0 extra RPC).
     None,
     /// Non-pinned labeled mapping: helper writes VA into `NativeSlot` and resumes with 0 extra
@@ -675,11 +675,7 @@ pub(crate) enum MapAckMode {
     SyncRpc,
 }
 
-pub(crate) fn map_fd_ack_mode(
-    has_pinned: bool,
-    fixed_overlaps_pinned: bool,
-    has_label: bool,
-) -> MapAckMode {
+fn map_fd_ack_mode(has_pinned: bool, fixed_overlaps_pinned: bool, has_label: bool) -> MapAckMode {
     if has_pinned || fixed_overlaps_pinned {
         MapAckMode::SyncRpc
     } else if has_label {
@@ -2280,27 +2276,45 @@ pub(crate) fn abort_unstarted_clone_child(
     proc.abort_slot(child_slot);
 }
 
+/// Parameters for staging a file- or memfd-backed `ACT_MAP_FD` mapping from `syscall::mem::mmap`.
+pub(crate) struct MapFdArgs {
+    pub host_fd: RawFd,
+    pub readonly_only: bool,
+    pub addr: u64,
+    pub len: u64,
+    pub prot: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub label: Option<(Option<Vec<u8>>, u64)>,
+    pub pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+    pub scan_fast_svc: bool,
+    pub fixed_overlaps_pinned: bool,
+    pub allow_exec_cache: bool,
+}
+
 enum MapFdSource {
     CachedExec(Arc<OwnedFd>),
     DeferredExec { fd: OwnedFd, epoch: u64 },
     Direct(OwnedFd),
 }
 
+struct PendingMapFd {
+    source: MapFdSource,
+    addr: u64,
+    len: u64,
+    prot: u32,
+    flags: u32,
+    offset: u64,
+    label: Option<(Option<Vec<u8>>, u64)>,
+    pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+    scan_fast_svc: bool,
+    ack_mode: MapAckMode,
+}
+
 /// Pending specialized reply queued by a syscall handler (`mmap`, `clone`) to be delivered to the
 /// helper by `run_loop`.
 enum PendingAction {
-    MapFd {
-        source: MapFdSource,
-        addr: u64,
-        len: u64,
-        prot: u32,
-        flags: u32,
-        offset: u64,
-        label: Option<(Option<Vec<u8>>, u64)>,
-        pinned: Option<Arc<dyn crate::gpu::Mapping>>,
-        scan_fast_svc: bool,
-        ack_mode: MapAckMode,
-    },
+    MapFd(PendingMapFd),
     MapAnon {
         addr: u64,
         len: u64,
@@ -2395,22 +2409,21 @@ impl NativeThread {
         self.proc.alloc_slot()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stage_map_fd(
-        &mut self,
-        host_fd: RawFd,
-        readonly_only: bool,
-        addr: u64,
-        len: u64,
-        prot: u32,
-        flags: u32,
-        offset: u64,
-        label: Option<(Option<Vec<u8>>, u64)>,
-        pinned: Option<Arc<dyn crate::gpu::Mapping>>,
-        scan_fast_svc: bool,
-        fixed_overlaps_pinned: bool,
-        allow_exec_cache: bool,
-    ) -> Result<(), Errno> {
+    pub(crate) fn stage_map_fd(&mut self, args: MapFdArgs) -> Result<(), Errno> {
+        let MapFdArgs {
+            host_fd,
+            readonly_only,
+            addr,
+            len,
+            prot,
+            flags,
+            offset,
+            label,
+            pinned,
+            scan_fast_svc,
+            fixed_overlaps_pinned,
+            allow_exec_cache,
+        } = args;
         let ack_mode = map_fd_ack_mode(pinned.is_some(), fixed_overlaps_pinned, label.is_some());
         let page = host_page_size();
         let aligned = len.checked_next_multiple_of(page).unwrap_or(0);
@@ -2440,7 +2453,7 @@ impl NativeThread {
             MapFdSource::Direct(fd)
         };
 
-        self.pending_action = Some(PendingAction::MapFd {
+        self.pending_action = Some(PendingAction::MapFd(PendingMapFd {
             source,
             addr,
             len,
@@ -2451,7 +2464,7 @@ impl NativeThread {
             pinned,
             scan_fast_svc,
             ack_mode,
-        });
+        }));
         Ok(())
     }
 
@@ -2646,6 +2659,32 @@ impl Drop for ForkFlightGuard {
     }
 }
 
+/// Polls `ready` with spin -> yield -> 1 ms sleep backoff until it becomes true or the helper
+/// exits. Returns the final `ready()` value (always `true` when unblocked normally).
+#[inline]
+fn wait_until_or_helper_exited(proc: &NativeProc, mut ready: impl FnMut() -> bool) -> bool {
+    if ready() {
+        return true;
+    }
+    let mut attempt = 0u32;
+    loop {
+        if ready() {
+            return true;
+        }
+        if helper_exited(proc) {
+            return ready();
+        }
+        if attempt < 256 {
+            std::hint::spin_loop();
+        } else if attempt < 512 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
 /// Waits off-BKL before a tracked-unmap RPC (`RPC_UNMAP_NOTIFY` or `SYS_munmap`) acquires the BKL:
 /// - No fork in flight: single atomic load fast path.
 /// - `FORK_BARRIER_PENDING`: waits for `RPC_FORK_DONE` to report `fork_unmap_seq`.
@@ -2653,78 +2692,26 @@ impl Drop for ForkFlightGuard {
 /// - Post-fork unmap (`seq > fork_unmap_seq`): waits until `fork_native` completes and drops
 ///   `ForkFlightGuard` so the unmap mutates only the parent `Mm` and never strips the child's map.
 fn wait_unmap_fork_barrier(proc: &NativeProc, seq: u32) {
-    let mut attempt = 0u32;
-    loop {
+    wait_until_or_helper_exited(proc, || {
         let barrier = proc.fork_unmap_barrier.load(Ordering::Acquire);
-        if barrier == FORK_BARRIER_NONE {
-            return;
-        }
-        if (barrier & FORK_BARRIER_SET_BIT) != 0 && seq_le(seq, barrier as u32) {
-            return;
-        }
-        if helper_exited(proc) {
-            return;
-        }
-        if attempt < 256 {
-            std::hint::spin_loop();
-        } else if attempt < 512 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        attempt = attempt.saturating_add(1);
-    }
+        barrier == FORK_BARRIER_NONE
+            || ((barrier & FORK_BARRIER_SET_BIT) != 0 && seq_le(seq, barrier as u32))
+    });
 }
 
 /// Waits off-BKL until every pre-fork tracked unmap (`<= fork_unmap_seq`) has committed its
 /// `mm.native_unmap` under the BKL before `do_clone` snapshots `mm.fork_native`.
 fn wait_pre_fork_unmaps_committed(proc: &NativeProc, fork_unmap_seq: u32) -> bool {
-    if seq_ge(proc.unmap_done_seq.load(Ordering::Acquire), fork_unmap_seq) {
-        return true;
-    }
-    let mut attempt = 0u32;
-    loop {
-        if seq_ge(proc.unmap_done_seq.load(Ordering::Acquire), fork_unmap_seq) {
-            return true;
-        }
-        if helper_exited(proc) {
-            return seq_ge(proc.unmap_done_seq.load(Ordering::Acquire), fork_unmap_seq);
-        }
-        if attempt < 256 {
-            std::hint::spin_loop();
-        } else if attempt < 512 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        attempt = attempt.saturating_add(1);
-    }
+    wait_until_or_helper_exited(proc, || {
+        seq_ge(proc.unmap_done_seq.load(Ordering::Acquire), fork_unmap_seq)
+    })
 }
 
 /// Waits off-BKL (under `proc.ctrl_op`) until any completed `execute_fork` has drained pre-fork
 /// deferred maps and snapshotted `mm.fork_native` under the BKL, so no post-fork `ACT_MAP_FD` can
 /// leak into `child_mm.native_maps`.
 fn wait_fork_settled(proc: &NativeProc) -> bool {
-    if proc.fork_in_flight.load(Ordering::Acquire) == 0 {
-        return true;
-    }
-    let mut attempt = 0u32;
-    loop {
-        if proc.fork_in_flight.load(Ordering::Acquire) == 0 {
-            return true;
-        }
-        if helper_exited(proc) {
-            return proc.fork_in_flight.load(Ordering::Acquire) == 0;
-        }
-        if attempt < 256 {
-            std::hint::spin_loop();
-        } else if attempt < 512 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        attempt = attempt.saturating_add(1);
-    }
+    wait_until_or_helper_exited(proc, || proc.fork_in_flight.load(Ordering::Acquire) == 0)
 }
 
 /// Waits until every in-flight `DeferredPiggyback` `ACT_MAP_FD` on `proc` has published its
@@ -2744,32 +2731,13 @@ fn wait_all_deferred_maps_done(proc: &NativeProc) -> bool {
     } else {
         Vec::new()
     };
-    let mut attempt = 0u32;
-    loop {
-        let all_done = proc.sync_maps_in_flight.load(Ordering::Acquire) == 0
+    wait_until_or_helper_exited(proc, || {
+        proc.sync_maps_in_flight.load(Ordering::Acquire) == 0
             && proc.fork_in_flight.load(Ordering::Acquire) == 0
             && pending.iter().all(|&(sidx, seq)| {
                 proc.shm.slot(sidx).last_map_seq().load(Ordering::Acquire) == seq
-            });
-        if all_done {
-            return true;
-        }
-        if helper_exited(proc) {
-            return proc.sync_maps_in_flight.load(Ordering::Acquire) == 0
-                && proc.fork_in_flight.load(Ordering::Acquire) == 0
-                && pending.iter().all(|&(sidx, seq)| {
-                    proc.shm.slot(sidx).last_map_seq().load(Ordering::Acquire) == seq
-                });
-        }
-        if attempt < 256 {
-            std::hint::spin_loop();
-        } else if attempt < 512 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        attempt = attempt.saturating_add(1);
-    }
+            })
+    })
 }
 
 /// Performs the synchronous `fork()` handshake with the parent helper (called outside BKL).
@@ -3157,6 +3125,18 @@ fn build_helper_exec_args(
     }
 }
 
+/// Async-signal-safe helper used in the post-`fork()` child before `execve`: installs `src` onto
+/// `dst` with `FD_CLOEXEC` cleared, exiting with code 126 on `dup2` failure.
+unsafe fn dup_or_clear_cloexec(src: RawFd, dst: RawFd) {
+    if src != dst {
+        if unsafe { libc::dup2(src, dst) } < 0 {
+            unsafe { libc::_exit(126) };
+        }
+    } else {
+        unsafe { libc::fcntl(dst, libc::F_SETFD, 0) };
+    }
+}
+
 fn fork_and_exec_helper(
     helper: &HelperLaunch,
     shm_raw: Option<RawFd>,
@@ -3187,8 +3167,8 @@ fn fork_and_exec_helper(
                 libc::_exit(126);
             }
         }
+        let mut c_fd = gctrl_raw;
         if let Some(shm_fd) = shm_raw {
-            let mut c_fd = gctrl_raw;
             if c_fd == NATIVE_FD_SHM {
                 // Pick any unused FD >= 5 so we never collide with `shm_fd`.
                 c_fd = unsafe { libc::fcntl(gctrl_raw, libc::F_DUPFD, 5) };
@@ -3196,29 +3176,11 @@ fn fork_and_exec_helper(
                     unsafe { libc::_exit(126) };
                 }
             }
-            if shm_fd != NATIVE_FD_SHM {
-                if unsafe { libc::dup2(shm_fd, NATIVE_FD_SHM) } < 0 {
-                    unsafe { libc::_exit(126) };
-                }
-            } else {
-                unsafe { libc::fcntl(NATIVE_FD_SHM, libc::F_SETFD, 0) };
-            }
-            if c_fd != NATIVE_FD_CTRL {
-                if unsafe { libc::dup2(c_fd, NATIVE_FD_CTRL) } < 0 {
-                    unsafe { libc::_exit(126) };
-                }
-            } else {
-                unsafe { libc::fcntl(NATIVE_FD_CTRL, libc::F_SETFD, 0) };
-            }
-        } else {
+            unsafe { dup_or_clear_cloexec(shm_fd, NATIVE_FD_SHM) };
+        }
+        unsafe { dup_or_clear_cloexec(c_fd, NATIVE_FD_CTRL) };
+        if shm_raw.is_none() {
             // Zygote mode inherits only NATIVE_FD_CTRL (4) and keeps NATIVE_FD_SHM (3) closed.
-            if gctrl_raw != NATIVE_FD_CTRL {
-                if unsafe { libc::dup2(gctrl_raw, NATIVE_FD_CTRL) } < 0 {
-                    unsafe { libc::_exit(126) };
-                }
-            } else {
-                unsafe { libc::fcntl(NATIVE_FD_CTRL, libc::F_SETFD, 0) };
-            }
             unsafe { libc::close(NATIVE_FD_SHM) };
         }
         // Close all other inherited fds (>= 5) so the helper holds no Appine store/socket fds.
@@ -3418,7 +3380,7 @@ impl Drop for ZygoteClient {
             let mut st: libc::c_int = 0;
             loop {
                 let r = unsafe { libc::waitpid(self.pid, &mut st, 0) };
-                if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                if r < 0 && last_errno(0) == Errno::EINTR {
                     continue;
                 }
                 break;
@@ -3428,6 +3390,12 @@ impl Drop for ZygoteClient {
 }
 
 static ZYGOTE_SPAWNER: Mutex<Option<ZygoteClient>> = Mutex::new(None);
+
+fn alloc_helper_channels() -> Result<(ShmMapping, OwnedFd, OwnedFd), Errno> {
+    let shm = ShmMapping::create()?;
+    let (host_ctrl, guest_ctrl) = create_ctrl_socketpair()?;
+    Ok((shm, host_ctrl, guest_ctrl))
+}
 
 /// Spawns a fresh helper process via the pre-forked single-threaded `--zygote` spawner (falling
 /// back to direct `fork+execve` on the persistent `"native-spawner"` thread if disabled,
@@ -3440,67 +3408,54 @@ fn spawn_helper_process(
     helper: &HelperLaunch,
     use_zygote: bool,
 ) -> Result<(i32, bool, Option<OwnedFd>, ShmMapping, OwnedFd), Errno> {
-    let mut shm = ShmMapping::create()?;
-    let (mut host_ctrl, mut guest_ctrl) = create_ctrl_socketpair()?;
+    let (mut shm, mut host_ctrl, mut guest_ctrl) = alloc_helper_channels()?;
     let mut need_fresh_pair = false;
 
     if use_zygote {
         let mut guard = lock_unpoison(&ZYGOTE_SPAWNER);
-        if guard.as_ref().is_some_and(|c| c.helper != *helper) {
-            // Do not kill an active Zygote owned by another launch target; fall back directly.
-            drop(guard);
-            let pid = spawn_via_persistent_thread(
-                helper,
-                Some(shm.fd.as_raw_fd()),
-                guest_ctrl.as_raw_fd(),
-                false,
-            )?;
-            drop(guest_ctrl);
-            return Ok((pid, true, None, shm, host_ctrl));
-        }
-        for _attempt in 0..2 {
-            let mut started_fresh = false;
-            if guard.is_none() {
-                match ZygoteClient::start(helper) {
-                    Ok(client) => {
-                        *guard = Some(client);
-                        started_fresh = true;
+        // Do not kill an active Zygote owned by another launch target; fall back directly.
+        if guard.as_ref().is_none_or(|c| c.helper == *helper) {
+            for _attempt in 0..2 {
+                let mut started_fresh = false;
+                if guard.is_none() {
+                    match ZygoteClient::start(helper) {
+                        Ok(client) => {
+                            *guard = Some(client);
+                            started_fresh = true;
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
-            if let Some(client) = guard.as_ref() {
-                match client.spawn(shm.fd.as_raw_fd(), guest_ctrl.as_raw_fd(), started_fresh) {
-                    Ok((child_pid, pidfd)) => {
-                        drop(guest_ctrl);
-                        return Ok((child_pid, false, pidfd, shm, host_ctrl));
-                    }
-                    Err(ZygoteSpawnErr::ForkFailed(_)) => {
-                        // Healthy Zygote returned a transient fork/send error (or was already
-                        // latched `wedged` before sending): keep it alive so existing live
-                        // children do not receive PR_SET_PDEATHSIG(SIGKILL).
-                        break;
-                    }
-                    Err(ZygoteSpawnErr::TimedOutAfterSend) => {
-                        // Live Zygote timed out after `(shm, guest_ctrl)` were queued on its
-                        // socket: keep Zygote alive for existing children, but discard this pair
-                        // so any late unblock fails with EPIPE instead of sharing SHM/ctrl.
-                        need_fresh_pair = true;
-                        break;
-                    }
-                    Err(ZygoteSpawnErr::TransportDead(_)) => {
-                        // Zygote died or socket broke: kill/reap it cleanly and discard the old
-                        // `(shm, ctrl)` pair before retrying or falling back.
-                        *guard = None;
-                        need_fresh_pair = true;
-                        if started_fresh {
+                if let Some(client) = guard.as_ref() {
+                    match client.spawn(shm.fd.as_raw_fd(), guest_ctrl.as_raw_fd(), started_fresh) {
+                        Ok((child_pid, pidfd)) => {
+                            drop(guest_ctrl);
+                            return Ok((child_pid, false, pidfd, shm, host_ctrl));
+                        }
+                        Err(ZygoteSpawnErr::ForkFailed(_)) => {
+                            // Healthy Zygote returned a transient fork/send error (or was already
+                            // latched `wedged` before sending): keep it alive so existing live
+                            // children do not receive PR_SET_PDEATHSIG(SIGKILL).
                             break;
                         }
-                        shm = ShmMapping::create()?;
-                        let pair = create_ctrl_socketpair()?;
-                        host_ctrl = pair.0;
-                        guest_ctrl = pair.1;
-                        need_fresh_pair = false;
+                        Err(ZygoteSpawnErr::TimedOutAfterSend) => {
+                            // Live Zygote timed out after `(shm, guest_ctrl)` were queued on its
+                            // socket: keep Zygote alive for existing children, but discard this
+                            // pair so any late unblock fails with EPIPE instead of sharing SHM/ctrl.
+                            need_fresh_pair = true;
+                            break;
+                        }
+                        Err(ZygoteSpawnErr::TransportDead(_)) => {
+                            // Zygote died or socket broke: kill/reap it cleanly and discard the old
+                            // `(shm, ctrl)` pair before retrying or falling back.
+                            *guard = None;
+                            need_fresh_pair = true;
+                            if started_fresh {
+                                break;
+                            }
+                            (shm, host_ctrl, guest_ctrl) = alloc_helper_channels()?;
+                            need_fresh_pair = false;
+                        }
                     }
                 }
             }
@@ -3509,13 +3464,8 @@ fn spawn_helper_process(
     if need_fresh_pair {
         // Drop old `(shm, host_ctrl, guest_ctrl)` before allocating fresh ones so `host_ctrl`
         // closes immediately and any late Zygote child exits cleanly on EPIPE.
-        drop(guest_ctrl);
-        drop(host_ctrl);
-        drop(shm);
-        shm = ShmMapping::create()?;
-        let pair = create_ctrl_socketpair()?;
-        host_ctrl = pair.0;
-        guest_ctrl = pair.1;
+        drop((guest_ctrl, host_ctrl, shm));
+        (shm, host_ctrl, guest_ctrl) = alloc_helper_channels()?;
     }
     let pid = spawn_via_persistent_thread(
         helper,
@@ -4011,6 +3961,43 @@ fn complete_fork_child_handshake(
     Ok(())
 }
 
+enum MapFdLease {
+    Cached(Arc<OwnedFd>),
+    Direct(OwnedFd),
+}
+
+impl MapFdLease {
+    fn resolve(source: MapFdSource, offset: u64, len: u64) -> Self {
+        match source {
+            MapFdSource::CachedExec(cached) => Self::Cached(cached),
+            MapFdSource::DeferredExec { fd: src_fd, epoch } => {
+                // Re-check MEMFD_EXEC_BLOCKED in case another helper latched it since stage_map_fd,
+                // then populate sealed memfd strictly outside the kernel BKL.
+                if !MEMFD_EXEC_BLOCKED.load(Ordering::Acquire)
+                    && let Ok(cached) =
+                        exec_memfd_get_or_create(src_fd.as_raw_fd(), offset, len, epoch)
+                {
+                    Self::Cached(cached)
+                } else {
+                    Self::Direct(src_fd)
+                }
+            }
+            MapFdSource::Direct(src_fd) => Self::Direct(src_fd),
+        }
+    }
+
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Cached(fd) => fd.as_raw_fd(),
+            Self::Direct(fd) => fd.as_raw_fd(),
+        }
+    }
+
+    fn is_exec_memfd(&self) -> bool {
+        matches!(self, Self::Cached(_))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_pending_map_fd(
     shared: &Arc<Shared>,
@@ -4021,43 +4008,24 @@ fn handle_pending_map_fd(
     old_pc: u64,
     old_sp: u64,
     kick_after_pending: bool,
-    source: MapFdSource,
-    addr: u64,
-    len: u64,
-    prot: u32,
-    flags: u32,
-    offset: u64,
-    label: Option<(Option<Vec<u8>>, u64)>,
-    pinned: Option<Arc<dyn crate::gpu::Mapping>>,
-    scan_fast_svc: bool,
-    ack_mode: MapAckMode,
+    req: PendingMapFd,
 ) -> Result<(), NativeExit> {
-    let mut label = label;
-    let (cached_keep, direct_keep, fd_to_send, exec_memfd) = match source {
-        MapFdSource::CachedExec(cached) => {
-            let raw = cached.as_raw_fd();
-            (Some(cached), None, raw, true)
-        }
-        MapFdSource::DeferredExec { fd: src_fd, epoch } => {
-            // Re-check MEMFD_EXEC_BLOCKED in case another helper latched it since stage_map_fd,
-            // then populate sealed memfd strictly outside the kernel BKL.
-            if !MEMFD_EXEC_BLOCKED.load(Ordering::Acquire)
-                && let Ok(cached) = exec_memfd_get_or_create(src_fd.as_raw_fd(), offset, len, epoch)
-            {
-                let raw = cached.as_raw_fd();
-                (Some(cached), None, raw, true)
-            } else {
-                let raw = src_fd.as_raw_fd();
-                (None, Some(src_fd), raw, false)
-            }
-        }
-        MapFdSource::Direct(src_fd) => {
-            let raw = src_fd.as_raw_fd();
-            (None, Some(src_fd), raw, false)
-        }
-    };
-
+    let PendingMapFd {
+        source,
+        addr,
+        len,
+        prot,
+        flags,
+        offset,
+        mut label,
+        pinned,
+        scan_fast_svc,
+        ack_mode,
+    } = req;
+    let fd_lease = MapFdLease::resolve(source, offset, len);
+    let exec_memfd = fd_lease.is_exec_memfd();
     let helper_offset = if exec_memfd { 0 } else { offset };
+
     let mut aux_flags = prot & 7;
     if pinned.is_some() {
         aux_flags |= MAP_FD_FLAG_PINNED | MAP_FD_FLAG_NO_REWRITE;
@@ -4104,21 +4072,14 @@ fn handle_pending_map_fd(
         if !wait_ctrl_drained(proc, ctrl.tx_seq)
             || !wait_fork_settled(proc)
             || (need_drain_before && !wait_all_deferred_maps_done(proc))
+            || send_ctrl_fds(ctrl.sock.as_raw_fd(), &[0u8], &[fd_lease.as_raw_fd()]).is_err()
         {
             drop(ctrl);
-            drop(cached_keep);
-            drop(direct_keep);
-            return Err(handle_helper_death(shared, task, proc, slot_idx));
-        }
-        if send_ctrl_fds(ctrl.sock.as_raw_fd(), &[0u8], &[fd_to_send]).is_err() {
-            drop(ctrl);
-            drop(cached_keep);
-            drop(direct_keep);
+            drop(fd_lease);
             return Err(handle_helper_death(shared, task, proc, slot_idx));
         }
         ctrl.tx_seq = ctrl.tx_seq.wrapping_add(1);
-        drop(cached_keep);
-        drop(direct_keep);
+        drop(fd_lease);
         if let Some(rec) = deferred_record {
             proc.push_deferred_map(rec);
         }
@@ -4540,18 +4501,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                     nt.in_rpc = false;
                 }
                 match pending_action {
-                    Some(PendingAction::MapFd {
-                        source,
-                        addr,
-                        len,
-                        prot,
-                        flags,
-                        offset,
-                        label,
-                        pinned,
-                        scan_fast_svc,
-                        ack_mode,
-                    }) => {
+                    Some(PendingAction::MapFd(req)) => {
                         if let Err(exit) = handle_pending_map_fd(
                             shared,
                             task,
@@ -4561,16 +4511,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                             old_pc,
                             old_sp,
                             kick_after_pending,
-                            source,
-                            addr,
-                            len,
-                            prot,
-                            flags,
-                            offset,
-                            label,
-                            pinned,
-                            scan_fast_svc,
-                            ack_mode,
+                            req,
                         ) {
                             return exit;
                         }
@@ -5362,21 +5303,66 @@ mod tests {
         drop(auto_reserved);
     }
 
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Creates a synthetic `NativeProc` backed by a fresh SHM and control socketpair.
+    /// Callers must hold `ACTIVE_PROCS_TEST_LOCK` so `ProcReservation` does not race with
+    /// `proc_reservation_enforces_max_procs_and_releases_on_drop`.
+    fn make_test_proc(host_pid: i32) -> (Arc<NativeProc>, OwnedFd) {
+        let shm = ShmMapping::create().unwrap();
+        let (hctrl, gctrl) = create_ctrl_socketpair().unwrap();
+        let res = ProcReservation::try_acquire(0).unwrap();
+        let proc = NativeProc::new_with_reservation(host_pid, false, None, shm, hctrl, res);
+        (proc, gctrl)
+    }
+
+    fn assert_exec_seals(fd: RawFd) {
+        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+        let expected =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        assert_eq!(seals & expected, expected);
+    }
+
+    fn pread_exact(fd: RawFd, len: usize) -> Vec<u8> {
+        let mut buf = vec![0xffu8; len];
+        assert_eq!(
+            unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), len, 0) },
+            len as isize
+        );
+        buf
+    }
+
     #[test]
     fn exec_memfd_cache_seals_invalidates_handles_4k_and_16k_and_evicts_lru() {
         use std::io::{Seek, SeekFrom, Write};
 
         let mut cache = ExecMemfdCache::new(2, 64 * 1024);
-
-        let dir = std::env::temp_dir().join(format!(
-            "appine-exec-cache-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("appine-exec-cache-test");
 
         let p1 = dir.join("lib1.so");
         let mut f1 = std::fs::OpenOptions::new()
@@ -5395,18 +5381,8 @@ mod tests {
             .get_or_create_with_page_size(f1.as_raw_fd(), 0, 4096, 4096)
             .unwrap();
         assert_eq!(cache.stats(), (0, 1, 1, 4096));
-
-        let seals = unsafe { libc::fcntl(m1.as_raw_fd(), libc::F_GET_SEALS) };
-        let expected_seals =
-            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        assert_eq!(seals & expected_seals, expected_seals);
-
-        let mut got = vec![0u8; 4096];
-        assert_eq!(
-            unsafe { libc::pread(m1.as_raw_fd(), got.as_mut_ptr().cast(), 4096, 0) },
-            4096
-        );
-        assert_eq!(got, payload1);
+        assert_exec_seals(m1.as_raw_fd());
+        assert_eq!(pread_exact(m1.as_raw_fd(), 4096), payload1);
 
         // 2. Hit returns exact same Arc<OwnedFd>.
         let m1_hit = cache
@@ -5424,11 +5400,7 @@ mod tests {
             .get_or_create_with_page_size(f1.as_raw_fd(), 0, 4096, 4096)
             .unwrap();
         assert!(!Arc::ptr_eq(&m1, &m1_v2));
-        assert_eq!(
-            unsafe { libc::pread(m1_v2.as_raw_fd(), got.as_mut_ptr().cast(), 4096, 0) },
-            4096
-        );
-        assert_eq!(got, &payload1_v2[..4096]);
+        assert_eq!(pread_exact(m1_v2.as_raw_fd(), 4096), &payload1_v2[..4096]);
 
         // 4. Unaligned mapping of a 4096-byte file still populates the full page (Linux mmap
         //    semantics) so a subsequent 4096-byte hit never executes zeroed tail bytes.
@@ -5443,11 +5415,7 @@ mod tests {
             .get_or_create_with_page_size(f_short.as_raw_fd(), 0, 4096, 4096)
             .unwrap();
         assert!(Arc::ptr_eq(&m_unaligned, &m_full));
-        assert_eq!(
-            unsafe { libc::pread(m_full.as_raw_fd(), got.as_mut_ptr().cast(), 4096, 0) },
-            4096
-        );
-        assert_eq!(got, payload_short);
+        assert_eq!(pread_exact(m_full.as_raw_fd(), 4096), payload_short);
 
         // 5. Past-EOF extra pages are rejected so direct mapping preserves Linux SIGBUS.
         assert_eq!(
@@ -5476,11 +5444,7 @@ mod tests {
         let mut st16: libc::stat = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::fstat(m16.as_raw_fd(), &mut st16) }, 0);
         assert_eq!(st16.st_size, 16384);
-        let mut got16 = vec![0xffu8; 16384];
-        assert_eq!(
-            unsafe { libc::pread(m16.as_raw_fd(), got16.as_mut_ptr().cast(), 16384, 0) },
-            16384
-        );
+        let got16 = pread_exact(m16.as_raw_fd(), 16384);
         assert!(got16[..10000].iter().all(|&b| b == 0x55));
         assert!(got16[10000..].iter().all(|&b| b == 0x00));
 
@@ -5493,21 +5457,11 @@ mod tests {
             .unwrap();
         assert!(cache.stats().2 <= 2);
         assert!(cache.stats().3 <= 64 * 1024);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn exec_memfd_cache_concurrent_get_or_create_returns_valid_sealed_fd() {
-        let dir = std::env::temp_dir().join(format!(
-            "appine-exec-cache-conc-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("appine-exec-cache-conc");
         let path = dir.join("shared.so");
         let page = host_page_size() as usize;
         let payload = vec![0xABu8; page];
@@ -5533,17 +5487,9 @@ mod tests {
             .collect();
 
         let fds: Vec<Arc<OwnedFd>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let expected_seals =
-            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
         for fd in &fds {
-            let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
-            assert_eq!(seals & expected_seals, expected_seals);
-            let mut got = vec![0u8; page];
-            assert_eq!(
-                unsafe { libc::pread(fd.as_raw_fd(), got.as_mut_ptr().cast(), page, 0) },
-                page as isize
-            );
-            assert_eq!(got, payload);
+            assert_exec_seals(fd.as_raw_fd());
+            assert_eq!(pread_exact(fd.as_raw_fd(), page), payload);
         }
         // All threads must converge on the cached entry after insert_locked deduplication.
         let cached =
@@ -5566,8 +5512,6 @@ mod tests {
             .unwrap_err(),
             Errno::EAGAIN
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5585,10 +5529,7 @@ mod tests {
         assert_eq!(map_fd_ack_mode(false, false, false), MapAckMode::None);
 
         let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
-        let shm = ShmMapping::create().unwrap();
-        let pair = create_ctrl_socketpair().unwrap();
-        let res = ProcReservation::try_acquire(0).unwrap();
-        let proc = NativeProc::new_with_reservation(0, false, None, shm, pair.0, res);
+        let (proc, _gctrl) = make_test_proc(0);
 
         let mut mm = crate::mm::Mm::new();
         mm.set_native(12345);
@@ -5682,26 +5623,13 @@ mod tests {
             Some(b"/usr/lib/libnew.so".as_slice())
         );
         proc.free_slot(s1, true);
-
-        drop(proc);
-        drop(pair.1);
     }
 
     #[test]
     fn ctrl_op_wait_ctrl_drained_serializes_concurrent_sends_and_exits_on_helper_death() {
         let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
-        let shm = ShmMapping::create().unwrap();
-        let pair = create_ctrl_socketpair().unwrap();
-        let res = ProcReservation::try_acquire(0).unwrap();
         // Use own PID so helper_exited() reports alive until we mark reaped.
-        let proc = NativeProc::new_with_reservation(
-            std::process::id() as i32,
-            false,
-            None,
-            shm,
-            pair.0,
-            res,
-        );
+        let (proc, _gctrl) = make_test_proc(std::process::id() as i32);
 
         // Uncontended fast path returns immediately when ctrl_rx_seq == tx_seq.
         assert!(wait_ctrl_drained(&proc, 0));
@@ -5723,9 +5651,6 @@ mod tests {
         // If the helper exits before draining, wait_ctrl_drained returns false without hanging.
         proc.reaped.store(true, Ordering::Release);
         assert!(!wait_ctrl_drained(&proc, 2));
-
-        drop(proc);
-        drop(pair.1);
     }
 
     #[test]
@@ -5964,16 +5889,7 @@ mod tests {
 
         let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
         *lock_unpoison(&ZYGOTE_SPAWNER) = None;
-
-        let dir = std::env::temp_dir().join(format!(
-            "appine_zygote_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("appine_zygote_test");
 
         // 1. Verify PR_SET_PDEATHSIG survives exit of the transient thread that called start().
         let script = dir.join("fake_zygote.sh");
@@ -6031,23 +5947,13 @@ mod tests {
             libc::waitpid(pid, &mut st, 0);
         }
         drop(hctrl);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sync_maps_in_flight_blocks_wait_all_deferred_maps_done_until_committed() {
-        let shm = ShmMapping::create().unwrap();
-        let (hctrl, _gctrl) = create_ctrl_socketpair().unwrap();
-        let res = ProcReservation::try_acquire(0).unwrap();
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
         // Use our own PID as a live placeholder helper so `helper_exited` stays false.
-        let proc = NativeProc::new_with_reservation(
-            unsafe { libc::getpid() },
-            false,
-            None,
-            shm,
-            hctrl,
-            res,
-        );
+        let (proc, _gctrl) = make_test_proc(std::process::id() as i32);
         proc.mark_clean_exit();
 
         let guard = SyncMapFlightGuard::new(&proc);
@@ -6091,17 +5997,7 @@ mod tests {
     #[test]
     fn fork_unmap_barrier_orders_pre_fork_and_post_fork_unmaps_exactly() {
         let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
-        let shm = ShmMapping::create().unwrap();
-        let (hctrl, _gctrl) = create_ctrl_socketpair().unwrap();
-        let res = ProcReservation::try_acquire(0).unwrap();
-        let proc = NativeProc::new_with_reservation(
-            unsafe { libc::getpid() },
-            false,
-            None,
-            shm,
-            hctrl,
-            res,
-        );
+        let (proc, _gctrl) = make_test_proc(std::process::id() as i32);
         proc.mark_clean_exit();
 
         assert_eq!(decode_unmap_seq_tag(0), None);
@@ -6176,15 +6072,7 @@ mod tests {
 
     #[test]
     fn trim_memory_clears_exec_memfd_cache() {
-        let dir = std::env::temp_dir().join(format!(
-            "appine-exec-cache-trim-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("appine-exec-cache-trim");
         let path = dir.join("trim.so");
         let page = host_page_size();
         std::fs::write(&path, vec![0x5Au8; page as usize]).unwrap();
@@ -6219,9 +6107,6 @@ mod tests {
             exec_memfd_try_get(file.as_raw_fd(), 0, page).is_none(),
             "Machine::trim_memory must clear cached exec memfds"
         );
-
-        drop(machine);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

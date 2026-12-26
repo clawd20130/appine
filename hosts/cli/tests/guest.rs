@@ -76,17 +76,92 @@ fn options_without_a_value_refuse_one() {
     }
 }
 
-#[test]
-fn tier3_native_exec_runs_below_256gib_with_getpid_and_fork() {
-    struct TempFiles(Vec<PathBuf>);
-    impl Drop for TempFiles {
-        fn drop(&mut self) {
-            for p in &self.0 {
+struct TempPaths(Vec<PathBuf>);
+
+impl Drop for TempPaths {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
                 let _ = std::fs::remove_file(p);
             }
         }
     }
+}
 
+const FREESTANDING_PIE_FLAGS: &[&str] = &[
+    "-O2",
+    "-nostdlib",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-fno-stack-protector",
+    "-fvisibility=hidden",
+    "-fPIE",
+    "-pie",
+    "-Wl,--no-dynamic-linker",
+    "-Wl,-Bsymbolic",
+    "-Wl,-z,max-page-size=16384",
+    "-Wl,--build-id=none",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+];
+
+fn compile_freestanding_pie(
+    cc: &str,
+    extra_flags: &[&str],
+    inputs: &[&Path],
+    out_path: &Path,
+    label: &str,
+) {
+    let status = Command::new(cc)
+        .args(FREESTANDING_PIE_FLAGS)
+        .args(extra_flags)
+        .args(inputs)
+        .arg("-o")
+        .arg(out_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {cc} for {label}: {e}"));
+    assert!(
+        status.status.success(),
+        "compiling {label} failed:\n{}{}",
+        stdout(&status),
+        stderr(&status)
+    );
+}
+
+fn build_native_guest_helper(cc: &str, out_path: &Path) {
+    let native_guest_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
+    let guest_c = native_guest_dir.join("guest.c");
+    let guest_s = native_guest_dir.join("guest_asm.S");
+    compile_freestanding_pie(
+        cc,
+        &["-mno-outline-atomics", "-fno-jump-tables"],
+        &[&guest_c, &guest_s],
+        out_path,
+        "native guest helper",
+    );
+}
+
+fn create_empty_rootfs_tar(empty_dir: &Path, tar_path: &Path) {
+    let _ = std::fs::remove_dir_all(empty_dir);
+    let _ = std::fs::remove_file(tar_path);
+    std::fs::create_dir_all(empty_dir).unwrap();
+    let tar = Command::new("tar")
+        .args(["-czf"])
+        .arg(tar_path)
+        .args(["-C"])
+        .arg(empty_dir)
+        .arg(".")
+        .status()
+        .expect("tar failed");
+    assert!(tar.success());
+}
+
+#[test]
+fn tier3_native_exec_runs_below_256gib_with_getpid_and_fork() {
     let Some(cc) = find_c_compiler() else {
         eprintln!(
             "skipping tier3_native_exec_runs_below_256gib_with_getpid_and_fork: no C compiler found"
@@ -94,60 +169,17 @@ fn tier3_native_exec_runs_below_256gib_with_getpid_and_fork() {
         return;
     };
 
-    let native_guest_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
     let (_, helper_path) = output("libappine_native_guest.so");
     let (_, guest_src_base) = output("tier3_native_probe");
     let guest_src_path = guest_src_base.with_extension("c");
     let (_, guest_bin_path) = output("tier3_native_probe_bin");
-    let _cleanup = TempFiles(vec![
+    let _cleanup = TempPaths(vec![
         helper_path.clone(),
         guest_src_path.clone(),
         guest_bin_path.clone(),
     ]);
 
-    const FREESTANDING_PIE_FLAGS: &[&str] = &[
-        "-O2",
-        "-nostdlib",
-        "-ffreestanding",
-        "-fno-builtin",
-        "-fno-stack-protector",
-        "-fvisibility=hidden",
-        "-fPIE",
-        "-pie",
-        "-Wl,--no-dynamic-linker",
-        "-Wl,-Bsymbolic",
-        "-Wl,-z,max-page-size=16384",
-        "-Wl,--build-id=none",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-    ];
-    let compile_pie = |extra_flags: &[&str], inputs: &[&Path], out_path: &Path, label: &str| {
-        let status = Command::new(&cc)
-            .args(FREESTANDING_PIE_FLAGS)
-            .args(extra_flags)
-            .args(inputs)
-            .arg("-o")
-            .arg(out_path)
-            .output()
-            .unwrap_or_else(|e| panic!("failed to run {cc}: {e}"));
-        assert!(
-            status.status.success(),
-            "compiling {label} failed:\n{}{}",
-            stdout(&status),
-            stderr(&status)
-        );
-    };
-
-    let guest_c = native_guest_dir.join("guest.c");
-    let guest_s = native_guest_dir.join("guest_asm.S");
-    compile_pie(
-        &["-mno-outline-atomics", "-fno-jump-tables"],
-        &[&guest_c, &guest_s],
-        &helper_path,
-        "native guest helper",
-    );
+    build_native_guest_helper(&cc, &helper_path);
 
     const GUEST_SRC: &str = r#"
 typedef unsigned long u64;
@@ -259,7 +291,8 @@ __attribute__((noreturn)) void _start(void) {
 }
 "#;
     std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
-    compile_pie(
+    compile_freestanding_pie(
+        &cc,
         &[],
         &[&guest_src_path],
         &guest_bin_path,
@@ -374,19 +407,6 @@ __attribute__((noreturn)) void _start(void) {
 
 #[test]
 fn tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps() {
-    struct TempPaths(Vec<PathBuf>);
-    impl Drop for TempPaths {
-        fn drop(&mut self) {
-            for p in &self.0 {
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(p);
-                } else {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-    }
-
     let Some(cc) = find_c_compiler() else {
         eprintln!(
             "skipping tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps: no C compiler found"
@@ -394,8 +414,6 @@ fn tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps() {
         return;
     };
 
-    let native_guest_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
     let (_, helper_path) = output("libappine_native_guest_fork_race.so");
     let (_, guest_src_base) = output("tier3_fork_race_guest");
     let guest_src_path = guest_src_base.with_extension("c");
@@ -412,43 +430,7 @@ fn tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps() {
         store_dir.clone(),
     ]);
 
-    let compile_pie = |extra: &[&str], srcs: &[&Path], out: &Path, label: &str| {
-        let mut cmd = Command::new(&cc);
-        cmd.args([
-            "-O2",
-            "-fPIE",
-            "-nostdlib",
-            "-static-pie",
-            "-ffreestanding",
-            "-fno-stack-protector",
-            "-Wl,-z,max-page-size=16384",
-            "-Wl,-z,common-page-size=16384",
-            "-Wl,--build-id=none",
-            "-Wl,-e,_start",
-        ])
-        .args(extra)
-        .args(srcs)
-        .arg("-o")
-        .arg(out);
-        let status = cmd
-            .output()
-            .unwrap_or_else(|e| panic!("failed to invoke {cc} for {label}: {e}"));
-        assert!(
-            status.status.success(),
-            "failed to build {label}: stdout={} stderr={}",
-            stdout(&status),
-            stderr(&status)
-        );
-    };
-
-    let guest_c = native_guest_dir.join("guest.c");
-    let guest_s = native_guest_dir.join("guest_asm.S");
-    compile_pie(
-        &["-mno-outline-atomics", "-fno-jump-tables"],
-        &[&guest_c, &guest_s],
-        &helper_path,
-        "native guest helper",
-    );
+    build_native_guest_helper(&cc, &helper_path);
 
     const GUEST_SRC: &str = r#"
 typedef unsigned long u64;
@@ -644,26 +626,16 @@ __asm__(
 );
 "#;
     std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
-    compile_pie(
+    compile_freestanding_pie(
+        &cc,
         &["-mno-outline-atomics"],
         &[&guest_src_path],
         &guest_bin_path,
         "tier 3 fork/unmap race guest",
     );
 
-    let _ = std::fs::remove_dir_all(&empty_dir);
-    let _ = std::fs::remove_file(&tar_path);
     let _ = std::fs::remove_dir_all(&store_dir);
-    std::fs::create_dir_all(&empty_dir).unwrap();
-    let tar = Command::new("tar")
-        .args(["-czf"])
-        .arg(&tar_path)
-        .args(["-C"])
-        .arg(&empty_dir)
-        .arg(".")
-        .status()
-        .expect("tar failed");
-    assert!(tar.success());
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
     appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
     let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
     appine_kernel::write_file(
@@ -1681,18 +1653,8 @@ fn run_guest_in_empty_rootfs(name: &str) {
     let bytes = std::fs::read(&program).unwrap();
     let (_, empty_dir) = output(&format!("{name}-empty"));
     let (_, tar_path) = output(&format!("{name}-empty.tar.gz"));
-    let _ = std::fs::remove_dir_all(&empty_dir);
-    let _ = std::fs::remove_file(&tar_path);
-    std::fs::create_dir_all(&empty_dir).unwrap();
-    let tar = Command::new("tar")
-        .args(["-czf"])
-        .arg(&tar_path)
-        .args(["-C"])
-        .arg(&empty_dir)
-        .arg(".")
-        .status()
-        .expect("tar failed");
-    assert!(tar.success());
+    let _cleanup = TempPaths(vec![empty_dir.clone(), tar_path.clone()]);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
     let guest_path = format!("/{name}");
     for tier in TIERS {
         let (_, store) = output(&format!("{name}-store-t{tier}"));
@@ -1725,8 +1687,6 @@ fn run_guest_in_empty_rootfs(name: &str) {
             stderr(&out)
         );
     }
-    let _ = std::fs::remove_dir_all(&empty_dir);
-    let _ = std::fs::remove_file(&tar_path);
 }
 
 #[test]
