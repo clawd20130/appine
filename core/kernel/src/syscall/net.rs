@@ -2922,7 +2922,7 @@ pub(super) fn sendto(
         return Ok(n as u64);
     }
     let mut data = NetScratch::take(len);
-    cx.mm().read(UserSlice::new(buf, len), &mut data)?;
+    cx.read_user(UserSlice::new(buf, len), &mut data)?;
     let addr = if addr != 0 {
         read_addr(cx, addr, addrlen)?
     } else {
@@ -3088,7 +3088,7 @@ pub(super) fn sendmsg(cx: &mut Cx<'_>, fd: i32, msg: u64, flags: u32) -> SysResu
         return Ok(n as u64);
     }
     let mut data = NetScratch::take(total);
-    let (off, fault) = gather_iovecs(&cx.mm(), &iovecs, 0, &mut data);
+    let (off, fault) = gather_iovecs(cx, &iovecs, 0, &mut data);
     if let Some(e) = fault {
         return Err(e);
     }
@@ -3099,7 +3099,7 @@ pub(super) fn sendmsg(cx: &mut Cx<'_>, fd: i32, msg: u64, flags: u32) -> SysResu
     };
     let cmsg = if controllen > 0 {
         let mut b = vec![0u8; controllen.min(4096)];
-        cx.mm().read(UserSlice::new(control, b.len()), &mut b)?;
+        cx.read_user(UserSlice::new(control, b.len()), &mut b)?;
         b
     } else {
         Vec::new()
@@ -3182,7 +3182,7 @@ fn recv_one(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, msg: u64, flags: 
     if name != 0 {
         let n = (namelen as usize).min(m.addr.len());
         super::copy_result(cx, |cx| {
-            cx.mm().write(UserSlice::new(name, n), &m.addr[..n])
+            cx.write_user(UserSlice::new(name, n), &m.addr[..n])
         })?;
         super::copy_result(cx, |cx| {
             put(cx, msg + 8, (m.addr.len() as u32).to_le_bytes())
@@ -3191,15 +3191,21 @@ fn recv_one(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, msg: u64, flags: 
     let mut n = controllen.min(m.control.len());
     // A control buffer that cannot be written loses its messages, not the data: the passed
     // files are not installed (receive_fd_user) and MSG_CTRUNC is set
-    if n > 0
-        && super::copy_result(cx, |cx| {
+    if n > 0 {
+        super::copy_result(cx, |cx| cx.flush_native_inline_out())?;
+        if super::copy_result(cx, |cx| {
             cx.mm().write(UserSlice::new(control, n), &m.control[..n])
         })
         .is_err()
-    {
-        m.rights = None;
-        m.flags |= MSG_CTRUNC;
-        n = 0;
+        {
+            m.rights = None;
+            m.flags |= MSG_CTRUNC;
+            n = 0;
+        }
+    }
+    if m.rights.is_some() {
+        // Ensure all user copies land synchronously before installing received FDs.
+        super::copy_result(cx, |cx| cx.invalidate_native_inline_io())?;
     }
     super::copy_result(cx, |cx| put(cx, msg + 40, (n as u64).to_le_bytes()))?;
     // As on Linux, msg_flags echoes the MSG_CMSG_CLOEXEC the caller gave
@@ -3250,7 +3256,7 @@ fn scatter_received(
     data: &[u8],
 ) -> Result<(), Errno> {
     scatter(iovecs, off, data, |dst, bytes| {
-        super::copy_result(cx, |cx| cx.mm().write(dst, bytes))
+        super::copy_result(cx, |cx| cx.write_user(dst, bytes))
     })
 }
 
@@ -3276,6 +3282,9 @@ pub(super) fn scatter_partial(
         let dst = base.wrapping_add(*off as u64);
         let slice = &data[done..done + n];
         if cx.write_user(UserSlice::new(dst, n), slice).is_err() {
+            if let Some(err) = cx.native_flush_fault() {
+                return Err(err);
+            }
             let mut part = 0;
             while part < n {
                 let at = dst.wrapping_add(part as u64);
@@ -3311,7 +3320,7 @@ fn iovec_total(iovecs: &[(u64, usize)]) -> usize {
 /// Returns `(filled, fault)`: on a guest read fault, `filled` is the prefix already copied and
 /// `fault` holds the error.
 fn gather_iovecs(
-    mm: &crate::mm::Mm,
+    cx: &Cx<'_>,
     iovecs: &[(u64, usize)],
     mut skip: usize,
     dst: &mut [u8],
@@ -3326,7 +3335,7 @@ fn gather_iovecs(
             continue;
         }
         let n = (len - skip).min(dst.len() - filled);
-        if let Err(e) = mm.read(
+        if let Err(e) = cx.read_user(
             UserSlice::new(base.wrapping_add(skip as u64), n),
             &mut dst[filled..filled + n],
         ) {
@@ -3383,7 +3392,7 @@ pub(super) fn rw(
     loop {
         let want = (total - done).min(MSG_MAX);
         let mut data = NetScratch::take(want);
-        let (filled, fault) = gather_iovecs(&cx.mm(), iovecs, done, &mut data);
+        let (filled, fault) = gather_iovecs(cx, iovecs, done, &mut data);
         if let Some(e) = fault.filter(|_| filled == 0 || !stream) {
             return if done > 0 { Ok(done as u64) } else { Err(e) };
         }
@@ -4676,7 +4685,7 @@ fn try_direct_send_inet(
             while done < max_total {
                 let want = (max_total - done).min(MSG_MAX);
                 let mut data = NetScratch::take(want);
-                let (filled, fault) = gather_iovecs(&cx.mm(), iovecs, done, &mut data);
+                let (filled, fault) = gather_iovecs(cx, iovecs, done, &mut data);
                 if filled == 0 {
                     break;
                 }
@@ -5863,7 +5872,7 @@ fn netns_ioctl(
             all.len()
         } else {
             let n = (len / 40 * 40).min(all.len());
-            cx.mm().write(UserSlice::new(buf, n), &all[..n])?;
+            cx.write_user(UserSlice::new(buf, n), &all[..n])?;
             n
         };
         return put(cx, arg, (n as i32).to_le_bytes()).map(|()| 0);
@@ -6536,7 +6545,7 @@ fn write_addr_to(cx: &mut Cx<'_>, addr: u64, addrlen: u64, value: &[u8]) -> Resu
     let len = super::copy_result(cx, |cx| get(cx, addrlen))?;
     let room = usize::try_from(i32::from_le_bytes(len)).map_err(|_| Errno::EINVAL)?;
     let n = room.min(value.len());
-    super::copy_result(cx, |cx| cx.mm().write(UserSlice::new(addr, n), &value[..n]))?;
+    super::copy_result(cx, |cx| cx.write_user(UserSlice::new(addr, n), &value[..n]))?;
     super::copy_result(cx, |cx| {
         put(cx, addrlen, (value.len() as u32).to_le_bytes())
     })

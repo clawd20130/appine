@@ -157,6 +157,90 @@ safe_copy_from_guest:
     ret
 .size safe_copy_from_guest, . - safe_copy_from_guest
 
+/* safe_copy_to_guest(struct ThreadCtx *tctx, void *dst, const void *src, size_t len):
+ * Copies `len` bytes from `src` into guest `dst` with per-thread fault recovery registered at
+ * tctx->fault_recover_pc (offset 24). Returns 0 on success or -EFAULT (-14) on SIGSEGV/SIGBUS. */
+.global safe_copy_to_guest
+.hidden safe_copy_to_guest
+.type safe_copy_to_guest, %function
+safe_copy_to_guest:
+    adr  x4, .Lsafe_copy_to_fault
+    str  x4, [x0, #24]
+    cbz  x3, .Lsafe_copy_to_done
+1:
+    cmp  x3, #8
+    b.lo 2f
+    ldr  x5, [x2], #8
+    str  x5, [x1], #8
+    sub  x3, x3, #8
+    cbnz x3, 1b
+    b    .Lsafe_copy_to_done
+2:
+    ldrb w5, [x2], #1
+    strb w5, [x1], #1
+    subs x3, x3, #1
+    b.ne 2b
+.Lsafe_copy_to_done:
+    str  xzr, [x0, #24]
+    mov  x0, #0
+    ret
+.Lsafe_copy_to_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-14 /* -EFAULT */
+    ret
+.size safe_copy_to_guest, . - safe_copy_to_guest
+
+/* safe_probe_writable(struct ThreadCtx *tctx, void *addr, size_t len, uint64_t page_mask):
+ * Probes that [addr, addr + len) (1 <= len <= 4096) is writable using non-destructive LL/SC byte
+ * probes on the first byte and (only when crossing a host page boundary per `page_mask`) the last
+ * byte, protected by tctx->fault_recover_pc (offset 24). Since host page size is >= 4 KiB, any
+ * range <= 4096 B spans at most two host pages. Caller excludes MAP_SHARED ranges so this never
+ * dirties shared file mappings. Returns 0 if writable, -EFAULT (-14) on fault, or -1 if rejected. */
+.global safe_probe_writable
+.hidden safe_probe_writable
+.type safe_probe_writable, %function
+safe_probe_writable:
+    cbz  x2, .Lsafe_probe_reject
+    cmp  x2, #4096
+    b.hi .Lsafe_probe_reject
+    adr  x4, .Lsafe_probe_fault
+    str  x4, [x0, #24]
+    add  x4, x1, x2
+    sub  x4, x4, #1
+    mov  x7, #4
+.Lsafe_probe_first:
+    ldxrb w5, [x1]
+    stxrb w6, w5, [x1]
+    cbz  w6, .Lsafe_probe_second_check
+    subs x7, x7, #1
+    b.ne .Lsafe_probe_first
+    b    .Lsafe_probe_fail
+.Lsafe_probe_second_check:
+    eor  x5, x1, x4
+    and  x5, x5, x3
+    cbz  x5, .Lsafe_probe_ok
+    mov  x7, #4
+.Lsafe_probe_second:
+    ldxrb w5, [x4]
+    stxrb w6, w5, [x4]
+    cbz  w6, .Lsafe_probe_ok
+    subs x7, x7, #1
+    b.ne .Lsafe_probe_second
+.Lsafe_probe_fail:
+    str  xzr, [x0, #24]
+.Lsafe_probe_reject:
+    mov  x0, #-1
+    ret
+.Lsafe_probe_ok:
+    str  xzr, [x0, #24]
+    mov  x0, #0
+    ret
+.Lsafe_probe_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-14 /* -EFAULT */
+    ret
+.size safe_probe_writable, . - safe_probe_writable
+
 /* safe_store_u32_guest(struct ThreadCtx *tctx, uint32_t *addr, uint32_t val):
  * Atomically stores `val` (release) to guest `addr` with per-thread fault recovery at
  * tctx->fault_recover_pc (offset 24). Returns 0 on success or -EFAULT (-14) on SIGSEGV/SIGBUS. */
@@ -205,39 +289,6 @@ safe_copy_cstr_from_guest:
     mov  x0, #-1
     ret
 .size safe_copy_cstr_from_guest, . - safe_copy_cstr_from_guest
-
-/* safe_copy_to_guest(struct ThreadCtx *tctx, uint64_t dst_va, const uint8_t *src, size_t len):
- * Copies `len` bytes from `src` into guest `dst_va` with per-thread fault recovery registered at
- * tctx->fault_recover_pc (offset 24). Returns 0 on success or -EFAULT (-14) on SIGSEGV/SIGBUS. */
-.global safe_copy_to_guest
-.hidden safe_copy_to_guest
-.type safe_copy_to_guest, %function
-safe_copy_to_guest:
-    adr  x4, .Lsafe_copy_to_fault
-    str  x4, [x0, #24]
-    cbz  x3, .Lsafe_copy_to_done
-1:
-    cmp  x3, #8
-    b.lo 2f
-    ldr  x5, [x2], #8
-    str  x5, [x1], #8
-    sub  x3, x3, #8
-    cbnz x3, 1b
-    b    .Lsafe_copy_to_done
-2:
-    ldrb w5, [x2], #1
-    strb w5, [x1], #1
-    subs x3, x3, #1
-    b.ne 2b
-.Lsafe_copy_to_done:
-    str  xzr, [x0, #24]
-    mov  x0, #0
-    ret
-.Lsafe_copy_to_fault:
-    str  xzr, [x0, #24]
-    mov  x0, #-14 /* -EFAULT */
-    ret
-.size safe_copy_to_guest, . - safe_copy_to_guest
 
 /* ============================================================================
  * Phase 2 Fast-SVC Userspace Trampoline (Zero-SIGSYS syscall path)

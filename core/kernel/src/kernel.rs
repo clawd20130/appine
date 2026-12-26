@@ -1692,6 +1692,31 @@ impl<'a> Cx<'a> {
     /// below a grows-down mapping grows it first, as Linux's fault handler does for kernel accesses
     /// ([`Mm::grow_for`]).
     pub fn read_user(&self, src: UserSlice, dst: &mut [u8]) -> Result<(), Errno> {
+        if self.task.native_inline_active.get() {
+            let (hit, has_staged_out, flush_fault) = {
+                let borrow = self.task.native_inline_io.borrow();
+                if let Some(io) = borrow.as_deref() {
+                    if let Some(err) = io.flush_fault {
+                        (false, false, Some(err))
+                    } else if io.out_cnt == 0 && !dst.is_empty() && io.try_read(src.addr, dst) {
+                        (true, false, None)
+                    } else {
+                        (false, io.out_cnt > 0, None)
+                    }
+                } else {
+                    (false, false, None)
+                }
+            };
+            if let Some(err) = flush_fault {
+                return Err(err);
+            }
+            if hit {
+                return Ok(());
+            }
+            if has_staged_out {
+                self.flush_native_inline_out()?;
+            }
+        }
         let r = self.mm().read(src, dst);
         if r.is_err() && self.grow_for(src) {
             return self.mm().read(src, dst);
@@ -1702,11 +1727,137 @@ impl<'a> Cx<'a> {
     /// Writes guest memory as the kernel does (`copy_to_user`, [`Mm::write`]), growing grows-down
     /// mappings like [`Cx::read_user`].
     pub fn write_user(&self, dst: UserSlice, data: &[u8]) -> Result<(), Errno> {
+        if self.task.native_inline_active.get() {
+            let (staged, flush_fault) = {
+                let mut borrow = self.task.native_inline_io.borrow_mut();
+                if let Some(io) = borrow.as_deref_mut() {
+                    if let Some(err) = io.flush_fault {
+                        (false, Some(err))
+                    } else if !data.is_empty() && io.try_stage_write(dst.addr, data) {
+                        (true, None)
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                }
+            };
+            if let Some(err) = flush_fault {
+                return Err(err);
+            }
+            if staged {
+                return Ok(());
+            }
+            self.flush_native_inline_out()?;
+        }
         let r = self.mm().write(dst, data);
         if r.is_err() && self.grow_for(dst) {
             return self.mm().write(dst, data);
         }
         r
+    }
+
+    /// Flushes any staged native inline output slices to guest memory in strict order and
+    /// invalidates cached inline input slices. Records any flush `Errno` as a sticky fault so
+    /// callers without a `Result` return (such as [`Cx::unlocked`]) still propagate `EFAULT`.
+    pub(crate) fn flush_native_inline_out(&self) -> Result<(), Errno> {
+        if !self.task.native_inline_active.get() {
+            return Ok(());
+        }
+        let mut staged_buf = [0u8; crate::native::NATIVE_INLINE_OUT_MAX];
+        let (slices, cnt) = {
+            let mut borrow = self.task.native_inline_io.borrow_mut();
+            let Some(io) = borrow.as_deref_mut() else {
+                return Ok(());
+            };
+            io.in_cnt = 0;
+            if let Some(err) = io.flush_fault {
+                io.clear_staged();
+                return Err(err);
+            }
+            if io.out_cnt == 0 {
+                return Ok(());
+            }
+            let used = usize::from(io.out_used);
+            staged_buf[..used].copy_from_slice(&io.out_buf[..used]);
+            let out = (io.out_slices, io.out_cnt);
+            io.clear_staged();
+            out
+        };
+        let mm = self.mm();
+        for s in &slices[..usize::from(cnt)] {
+            let start = usize::from(s.off);
+            let end = start + usize::from(s.len);
+            if let Err(err) = mm.write(
+                UserSlice::new(s.va, usize::from(s.len)),
+                &staged_buf[start..end],
+            ) {
+                drop(mm);
+                if let Some(io) = self.task.native_inline_io.borrow_mut().as_deref_mut()
+                    && io.flush_fault.is_none()
+                {
+                    io.flush_fault = Some(err);
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes staged output and invalidates both inline input slices and output capabilities
+    /// (used before blocking waits or FUSE syscall retries).
+    pub(crate) fn invalidate_native_inline_io(&self) -> Result<(), Errno> {
+        if !self.task.native_inline_active.get() {
+            return Ok(());
+        }
+        let res = self.flush_native_inline_out();
+        if let Some(io) = self.task.native_inline_io.borrow_mut().as_deref_mut() {
+            io.in_cnt = 0;
+            io.out_cap_cnt = 0;
+        }
+        res
+    }
+
+    pub(crate) fn has_native_staged_out(&self) -> bool {
+        self.task.native_inline_active.get()
+            && self
+                .task
+                .native_inline_io
+                .borrow()
+                .as_deref()
+                .is_some_and(|io| io.out_cnt > 0)
+    }
+
+    pub(crate) fn native_flush_fault(&self) -> Option<Errno> {
+        if !self.task.native_inline_active.get() {
+            return None;
+        }
+        self.task
+            .native_inline_io
+            .borrow()
+            .as_deref()
+            .and_then(|io| io.flush_fault)
+    }
+
+    pub(crate) fn has_native_flush_fault(&self) -> bool {
+        self.native_flush_fault().is_some()
+    }
+
+    pub(crate) fn take_native_flush_fault(&self) -> Option<Errno> {
+        if !self.task.native_inline_active.get() {
+            return None;
+        }
+        self.task
+            .native_inline_io
+            .borrow_mut()
+            .as_deref_mut()
+            .and_then(|io| {
+                let err = io.flush_fault.take();
+                if err.is_some() {
+                    io.clear_staged();
+                }
+                err
+            })
     }
 
     /// Writes `data` to guest memory at `addr` and returns how much was written: like Linux's
@@ -1718,6 +1869,9 @@ impl<'a> Cx<'a> {
             .is_ok()
         {
             return data.len();
+        }
+        if self.has_native_flush_fault() {
+            return 0;
         }
         let mm = self.mm();
         let mut done = 0;
@@ -2013,6 +2167,7 @@ impl<'a> Cx<'a> {
         interest: u32,
         objects: Option<&[wake::Object]>,
     ) -> Result<(), Errno> {
+        self.invalidate_native_inline_io()?;
         let k = self.k.take().expect("BKL is held");
         self.task.sleeping.store(true, Ordering::SeqCst);
         let relock = Relock(self);
@@ -2025,7 +2180,26 @@ impl<'a> Cx<'a> {
 
     /// Runs `f` (host I/O that may block) with the BKL released. `f` must not access any kernel
     /// object: it is `Send`, so it cannot capture `Rc`, `RefCell` or references to them.
+    ///
+    /// Flushes any staged native inline writes beforehand (recording a sticky `flush_fault` if
+    /// flushing fails). Callers that must abort before running `f` when a prior user write cannot
+    /// be committed should call [`Cx::invalidate_native_inline_io`] first.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R + Send) -> R {
+        // Flush any already-staged inline writes before releasing the BKL and invalidate cached
+        // inputs (recording any flush EFAULT on `NativeInlineIo::flush_fault` for propagation).
+        // When other threads share the native helper, also invalidate output capabilities across
+        // the BKL release so concurrent `mprotect`/`munmap` cannot race with later output staging.
+        let multi_threaded = self
+            .task
+            .native
+            .borrow()
+            .as_ref()
+            .is_some_and(|nt| nt.proc().is_multithreaded());
+        let _ = if multi_threaded {
+            self.invalidate_native_inline_io()
+        } else {
+            self.flush_native_inline_out()
+        };
         crate::cell::assert_none_held();
         self.task.sleeping.store(true, Ordering::SeqCst);
         drop(self.k.take());

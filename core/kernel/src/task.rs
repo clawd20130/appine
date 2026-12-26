@@ -331,6 +331,11 @@ pub(crate) struct Task {
     /// symlinks, magic links, bind mounts, or submounts escaping OverlayFS from populating
     /// `Shared::ovl_stat`.
     pub(crate) native_last_stat_ovl_mnt: Cell<Option<u64>>,
+    /// True while a native `RPC_SYSCALL` has active inline I/O staging buffers.
+    pub(crate) native_inline_active: Cell<bool>,
+    /// Host-owned inline I/O staging buffers for native syscalls (lazily allocated per native
+    /// thread; `None` for DBT tasks).
+    pub(crate) native_inline_io: std::cell::RefCell<Option<Box<crate::native::NativeInlineIo>>>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -459,6 +464,8 @@ impl Task {
             native_inline_path: std::cell::RefCell::new(None),
             native_last_stat_out: std::cell::RefCell::new(None),
             native_last_stat_ovl_mnt: Cell::new(None),
+            native_inline_active: Cell::new(false),
+            native_inline_io: std::cell::RefCell::new(None),
             state: std::cell::RefCell::new(state),
         }))
     }

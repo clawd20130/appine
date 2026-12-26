@@ -596,6 +596,8 @@ fn mount_ns_ioctl(cx: &mut Cx<'_>, mnt: MountId, ns: &NsRef, request: u32, arg: 
         .vfs()?
         .adjacent_ns(ns.unique_ns_id, command == MNT_NEXT)
         .ok_or(Errno::ENOENT)?;
+    // Ensure `put_mnt_ns_info` writes synchronously before filling the FD table.
+    cx.invalidate_native_inline_io()?;
     let fd = cx.reserve_fd()?;
     if arg != 0
         && let Err(e) = put_mnt_ns_info(cx, &neighbor, arg)

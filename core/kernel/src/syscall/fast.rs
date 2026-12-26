@@ -76,7 +76,7 @@ use crate::fd::{FastInetFd, FastPipeFd, FastRoReg, FastTtyFd};
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
-use crate::native::{NATIVE_INLINE_OUT_MAX, NATIVE_INLINE_PATH_MAX};
+use crate::native::{NATIVE_FAST_OUT_MAX, NATIVE_INLINE_PATH_MAX};
 use crate::pipe::PipeUserPage;
 use crate::process::RLIMIT_NOFILE;
 use crate::task::{Task, TaskState};
@@ -993,7 +993,7 @@ impl Fast {
         nr: u64,
         args: &[u64; 6],
         inline_path: Option<&[u8]>,
-        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+        out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
     ) -> Option<(SysResult, NativeFastOut)> {
         if self.traced
             || task.syscall_traced.load(Ordering::Relaxed)
@@ -1017,7 +1017,7 @@ impl Fast {
         &self,
         shared: &Shared,
         args: &[u64; 6],
-        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+        out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
     ) -> Option<(SysResult, NativeFastOut)> {
         if self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen {
             return None;
@@ -1051,7 +1051,7 @@ impl Fast {
         nr: u64,
         args: &[u64; 6],
         inline_path: Option<&[u8]>,
-        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+        out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
     ) -> Option<(SysResult, NativeFastOut)> {
         let ovl_paths = self.ovl.as_ref()?;
         let key = self.ovl_cache_key(nr, args, inline_path)?;
@@ -1103,7 +1103,7 @@ impl Fast {
         nr: u64,
         args: &[u64; 6],
         path: &[u8],
-        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+        out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
     ) -> Option<(SysResult, NativeFastOut)> {
         if path.is_empty() {
             return None;

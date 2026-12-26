@@ -1218,7 +1218,7 @@ fn recv_packet(
             let n = head.data.len().min(max);
             let buffered = if let Some(vecs) = iovecs {
                 if let Err(e) = super::net::scatter(vecs, 0, &head.data[..n], |dst, bytes| {
-                    cx.mm().write(dst, bytes)
+                    cx.write_user(dst, bytes)
                 }) {
                     if !peek && e != Errno::FUSE_RETRY {
                         let dropped = c.read_packet(0, false).unwrap();

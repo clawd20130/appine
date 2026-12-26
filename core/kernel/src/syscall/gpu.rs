@@ -157,6 +157,8 @@ fn install_fd(
     cloexec: bool,
     mut write_fd: impl FnMut(&Cx<'_>, i32) -> Result<(), Errno>,
 ) -> Result<(), Errno> {
+    // Ensure the user FD write lands synchronously before filling the FD table.
+    cx.invalidate_native_inline_io()?;
     let fd = cx.reserve_fd()?;
     if let Err(e) = super::copy_result(cx, |cx| write_fd(cx, fd)) {
         cx.fds_mut().unreserve(fd);
@@ -339,6 +341,7 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     };
     req[8..12].copy_from_slice(&id.to_le_bytes());
     req[12..16].copy_from_slice(&id.to_le_bytes());
+    cx.invalidate_native_inline_io()?;
     super::copy_result(cx, |cx| arg.put(cx, 0, req))?;
     if let Some(d) = &dmabuf {
         file.handles.borrow_mut().insert(d.ino(), id);
@@ -435,6 +438,7 @@ fn export(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
 fn import(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     let mut req: [u8; 12] = arg.get(cx)?;
     let write_handle = |cx: &mut Cx<'_>, req: &mut [u8; 12], handle: u32| {
+        cx.invalidate_native_inline_io()?;
         req[..4].copy_from_slice(&handle.to_le_bytes());
         super::copy_result(cx, |cx| arg.put(cx, 0, *req))
     };
@@ -659,7 +663,7 @@ fn signaled() -> Result<OwnedFd, Errno> {
 
 /// SYNC_IOC_FILE_INFO on a GPU fence, which holds one fence: `struct sync_file_info`, and
 /// `struct sync_fence_info` too when the caller has room for it.
-pub(super) fn fence_info(cx: &mut Cx<'_>, fence: i32, arg: u64) -> SysResult {
+pub(crate) fn fence_info(cx: &mut Cx<'_>, fence: i32, arg: u64) -> SysResult {
     let mut info: [u8; 56] = get(cx, arg)?;
     if u32_at(&info, 36) != 0 || u32_at(&info, 44) != 0 {
         return Err(Errno::EINVAL);

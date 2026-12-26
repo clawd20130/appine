@@ -18,15 +18,22 @@
 
 /* ---- AArch64 Linux syscall numbers ---- */
 #define SYS_io_getevents    4
+#define SYS_getcwd          17
 #define SYS_epoll_pwait     22
 #define SYS_dup3            24
 #define SYS_fcntl           25
+#define SYS_ioctl           29
 #define SYS_flock           32
+#define SYS_statfs          43
+#define SYS_fstatfs         44
 #define SYS_faccessat       48
 #define SYS_openat          56
 #define SYS_close           57
+#define SYS_getdents64      61
+#define SYS_read            63
 #define SYS_write           64
 #define SYS_pread64         67
+#define SYS_pwrite64        68
 #define SYS_pselect6        72
 #define SYS_ppoll           73
 #define SYS_readlinkat      78
@@ -62,6 +69,8 @@
 #define SYS_semtimedop      192
 #define SYS_semop           193
 #define SYS_accept          202
+#define SYS_sendto          206
+#define SYS_recvfrom        207
 #define SYS_sendmsg         211
 #define SYS_recvmsg         212
 #define SYS_brk             214
@@ -84,9 +93,23 @@
 #define SYS_faccessat2      439
 #define SYS_epoll_pwait2    441
 
-#define WNOHANG             1ULL
-#define F_SETLKW            7ULL
-#define F_OFD_SETLKW        38ULL
+#define WNOHANG                         1ULL
+#define F_SETLKW                        7ULL
+#define F_OFD_SETLKW                    38ULL
+#define IOCTL_DMABUF_EXPORT_SYNC_FILE   0x6202u
+#define IOCTL_DRM_VERSION               0x6400u
+#define IOCTL_DRM_GET_CAP               0x640cu
+#define IOCTL_DRM_PRIME_HANDLE_TO_FD    0x642du
+#define IOCTL_DRM_PRIME_FD_TO_HANDLE    0x642eu
+#define IOCTL_VIRTGPU_MAP               0x6441u
+#define IOCTL_VIRTGPU_EXECBUFFER        0x6442u
+#define IOCTL_VIRTGPU_GETPARAM          0x6443u
+#define IOCTL_VIRTGPU_RESOURCE_INFO     0x6445u
+#define IOCTL_VIRTGPU_GET_CAPS          0x6449u
+#define IOCTL_VIRTGPU_RESOURCE_CREATE   0x644au
+#define IOCTL_NS_MNT_GET_NEXT           0xb70bu
+#define IOCTL_NS_MNT_GET_PREV           0xb70cu
+#define IOCTL_SYNC_IOC_FILE_INFO_CMD    0xc0383e04u
 
 /* ---- Linux ABI constants ---- */
 #define THREAD_CTX_HEADER_SIZE 4096ULL
@@ -366,12 +389,15 @@ extern void host_sigreturn_frame(const void *rt_sigframe, uint64_t tpidr)
     __attribute__((noreturn, visibility("hidden")));
 extern long safe_copy_from_guest(struct ThreadCtx *tctx, void *dst, const void *src, size_t len)
     __attribute__((visibility("hidden")));
+extern long safe_copy_to_guest(struct ThreadCtx *tctx, void *dst, const void *src, size_t len)
+    __attribute__((visibility("hidden")));
+extern long safe_probe_writable(struct ThreadCtx *tctx, void *addr, size_t len,
+                                uint64_t page_mask)
+    __attribute__((visibility("hidden")));
 extern long safe_store_u32_guest(struct ThreadCtx *tctx, uint32_t *addr, uint32_t val)
     __attribute__((visibility("hidden")));
 extern long safe_copy_cstr_from_guest(struct ThreadCtx *tctx, uint8_t *dst, uint64_t src_va,
                                       size_t max_len) __attribute__((visibility("hidden")));
-extern long safe_copy_to_guest(struct ThreadCtx *tctx, uint64_t dst_va, const uint8_t *src,
-                               size_t len) __attribute__((visibility("hidden")));
 extern const uint8_t guest_sigret_stub_start[] __attribute__((visibility("hidden")));
 extern const uint8_t guest_sigret_stub_end[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_svc_island_dispatch_start[] __attribute__((visibility("hidden")));
@@ -587,6 +613,7 @@ struct TrackedVa {
 };
 static struct TrackedVa g_tracked_vas[TRACKED_VA_CAP];
 static uint32_t g_tracked_va_cnt;
+static uint32_t g_shared_va_cnt;
 static uint32_t g_shared_va_overflow;
 static uint32_t g_hold_va_overflow;
 static uint64_t g_released_holds[RELEASED_HOLD_CAP];
@@ -694,9 +721,12 @@ static void tracked_va_append_locked(uint64_t start, uint64_t end,
         g_tracked_vas[g_tracked_va_cnt].flags = flags;
         g_tracked_vas[g_tracked_va_cnt]._pad = 0;
         g_tracked_va_cnt++;
+        if ((flags & VA_FLAG_SHARED) != 0) {
+            __atomic_store_n(&g_shared_va_cnt, g_shared_va_cnt + 1u, __ATOMIC_RELEASE);
+        }
     } else {
         if ((flags & (VA_FLAG_SHARED | VA_FLAG_PINNED)) != 0) {
-            g_shared_va_overflow = 1u;
+            __atomic_store_n(&g_shared_va_overflow, 1u, __ATOMIC_RELEASE);
         }
         if (hold_id != 0) {
             /* Fail-safe: if tracked VA table overflows, never release holds until process exit. */
@@ -753,6 +783,9 @@ static uint32_t tracked_va_remove_range_locked(uint64_t start, uint64_t len) {
             /* Fully covered: remove entry and release hold_id once no other range references it. */
             g_tracked_vas[i] = g_tracked_vas[g_tracked_va_cnt - 1];
             g_tracked_va_cnt--;
+            if ((ef & VA_FLAG_SHARED) != 0 && g_shared_va_cnt > 0) {
+                __atomic_store_n(&g_shared_va_cnt, g_shared_va_cnt - 1u, __ATOMIC_RELEASE);
+            }
             tracked_va_maybe_release_hold_locked(eh);
             continue;
         }
@@ -1862,20 +1895,28 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
     slot->op = RPC_FORK_DONE;
     slot->aux0 = (uint64_t)(uint32_t)cpid;
     slot->aux1 = (uint64_t)(uint32_t)ctid;
+    slot->inline_flags = 0;
+    slot->inline_path_len = 0;
+    slot->inline_in_cnt = 0;
+    slot->inline_out_cap_cnt = 0;
+    slot->inline_out_cnt = 0;
     return slot;
+}
+
+static inline void clear_slot_inline_io(struct NativeSlot *slot) {
+    slot->inline_flags = 0;
+    slot->inline_path_len = 0;
+    slot->inline_in_cnt = 0;
+    slot->inline_out_cap_cnt = 0;
+    slot->inline_out_cnt = 0;
 }
 
 /* Copies a short NUL-terminated path (`path_va`) into `slot->inline_path` for path-stat and
  * `openat` syscalls so the host avoids `process_vm_readv` and serves BKL-free cache hits inline. */
 static void maybe_fill_inline_path(struct ThreadCtx *tctx, struct NativeSlot *slot,
-                                   uint32_t op, uint64_t nr, uint64_t path_va) {
-    slot->inline_flags = 0;
-    slot->inline_path_len = 0;
-    slot->inline_out_len = 0;
-    slot->inline_out_va = 0;
-    if (op != RPC_SYSCALL ||
-        (nr != SYS_faccessat && nr != SYS_openat && nr != SYS_readlinkat &&
-         nr != SYS_newfstatat && nr != SYS_statx && nr != SYS_faccessat2)) {
+                                   uint64_t nr, uint64_t path_va) {
+    if (nr != SYS_faccessat && nr != SYS_openat && nr != SYS_readlinkat &&
+        nr != SYS_newfstatat && nr != SYS_statx && nr != SYS_faccessat2) {
         return;
     }
     if (path_va < NATIVE_GUEST_VA_MIN || path_va >= NATIVE_GUEST_VA_LIMIT) {
@@ -1887,25 +1928,272 @@ static void maybe_fill_inline_path(struct ThreadCtx *tctx, struct NativeSlot *sl
     long plen = safe_copy_cstr_from_guest(tctx, slot->inline_path, path_va, avail);
     if (plen >= 0 && plen < (long)NATIVE_INLINE_PATH_MAX) {
         slot->inline_path_len = (uint16_t)plen;
-        slot->inline_flags = INLINE_FLAG_PATH_VALID;
+        slot->inline_flags |= INLINE_FLAG_PATH_VALID;
     }
 }
 
-/* Copies any inline output payload from `ACT_RESUME` into guest memory, returning `-EFAULT` on a
- * bad/unmapped guest destination VA. */
-static uint64_t apply_inline_out(struct ThreadCtx *tctx, struct NativeSlot *slot, uint64_t ret) {
-    if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) == 0) {
-        return ret;
+/* Copies a small guest input buffer into slot->inline_in under tctx->fault_recover_pc.
+ * On fault or overflow, leaves inline_in_cnt unchanged so core/kernel runs the normal path. */
+static int push_inline_in(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                          size_t *in_used, uint64_t va, size_t len) {
+    uint8_t idx = slot->inline_in_cnt;
+    if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 ||
+        len > NATIVE_INLINE_IN_MAX - *in_used) {
+        return -1;
     }
-    uint16_t olen = slot->inline_out_len;
-    uint64_t ova = slot->inline_out_va;
-    if (olen > 0 && olen <= NATIVE_INLINE_OUT_MAX) {
-        if (!in_guest_va(ova, olen) ||
-            safe_copy_to_guest(tctx, ova, slot->inline_out, olen) != 0) {
-            return (uint64_t)(-EFAULT);
+    if (!in_guest_va(va, len)) return -1;
+    size_t off = *in_used;
+    if (safe_copy_from_guest(tctx, slot->inline_in + off,
+                             (const void *)(uintptr_t)va, len) != 0) {
+        return -1;
+    }
+    slot->inline_in_slices[idx].va = va;
+    slot->inline_in_slices[idx].off = (uint16_t)off;
+    slot->inline_in_slices[idx].len = (uint16_t)len;
+    slot->inline_in_slices[idx]._pad = 0;
+    slot->inline_in_cnt = (uint8_t)(idx + 1u);
+    *in_used = off + len;
+    return (int)off;
+}
+
+/* Probes writability of [va, va + len) under tctx->fault_recover_pc and registers an output
+ * capability slice so core/kernel can stage output inline instead of calling process_vm_writev.
+ * Never probes MAP_SHARED ranges (avoids dirtying shared file pages or external SIGBUS). When
+ * multi-threaded, holds g_mem_lock across the shared-VMA check and probe to prevent concurrent
+ * mmap(MAP_SHARED) from racing into the probe window. */
+static void push_inline_out_cap(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                                uint64_t va, size_t len, int single_threaded) {
+    uint8_t idx = slot->inline_out_cap_cnt;
+    if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 || len > NATIVE_INLINE_OUT_MAX) {
+        return;
+    }
+    if (!in_guest_va(va, len)) return;
+    long probe_rc = -1;
+    if (single_threaded) {
+        if (g_shared_va_overflow != 0) return;
+        if (g_shared_va_cnt != 0 &&
+            tracked_va_has_flag_locked(va, len, VA_FLAG_SHARED)) {
+            return;
+        }
+        probe_rc = safe_probe_writable(tctx, (void *)(uintptr_t)va, len, g_page_mask);
+    } else {
+        lock_acquire(&g_mem_lock);
+        if (!g_shared_va_overflow &&
+            !tracked_va_has_flag_locked(va, len, VA_FLAG_SHARED)) {
+            /* fault_handler never acquires g_mem_lock on fault_recover_pc recovery. */
+            probe_rc = safe_probe_writable(tctx, (void *)(uintptr_t)va, len, g_page_mask);
+        }
+        lock_release(&g_mem_lock);
+    }
+    if (probe_rc == 0) {
+        slot->inline_out_caps[idx].va = va;
+        slot->inline_out_caps[idx].off = 0;
+        slot->inline_out_caps[idx].len = (uint16_t)len;
+        slot->inline_out_caps[idx]._pad = 0;
+        slot->inline_out_cap_cnt = (uint8_t)(idx + 1u);
+    }
+}
+
+static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                                        uint64_t nr, uint64_t a0, uint64_t a1,
+                                        uint64_t a2, uint64_t a3, uint64_t a4) {
+    size_t in_used = 0;
+    /* In multi-threaded processes, another thread may mprotect/munmap an output buffer between
+     * safe_probe_writable and apply_inline_out_slices. Only register inline output capabilities
+     * for rollback/consume/state-mutating syscalls when single-threaded (where no concurrent VA
+     * mutation is possible and MAP_SHARED is excluded). Inline input staging and verified
+     * stateless output syscalls stay active in both single-threaded and multi-threaded processes. */
+    int single_threaded = (__atomic_load_n(&g_ever_multithreaded, __ATOMIC_ACQUIRE) == 0);
+    switch (nr) {
+    case SYS_read:
+    case SYS_pread64:
+    case SYS_getdents64:
+    case SYS_recvfrom:
+        if (single_threaded && (int32_t)a0 >= 0) {
+            push_inline_out_cap(tctx, slot, a1, (size_t)a2, single_threaded);
+        }
+        break;
+    case SYS_write:
+    case SYS_pwrite64:
+    case SYS_sendto:
+        if ((int32_t)a0 >= 0) {
+            push_inline_in(tctx, slot, &in_used, a1, (size_t)a2);
+        }
+        break;
+    case SYS_fstat:
+        if ((int32_t)a0 >= 0) {
+            push_inline_out_cap(tctx, slot, a1, 128, single_threaded);
+        }
+        break;
+    case SYS_newfstatat:
+        push_inline_out_cap(tctx, slot, a2, 128, single_threaded);
+        break;
+    case SYS_statx:
+        push_inline_out_cap(tctx, slot, a4, 256, single_threaded);
+        break;
+    case SYS_readlinkat:
+        if ((int64_t)a3 > 0) {
+            push_inline_out_cap(tctx, slot, a2, (size_t)a3, single_threaded);
+        }
+        break;
+    case SYS_getcwd:
+        push_inline_out_cap(tctx, slot, a0, (size_t)a1, single_threaded);
+        break;
+    case SYS_statfs:
+        push_inline_out_cap(tctx, slot, a1, 120, single_threaded);
+        break;
+    case SYS_fstatfs:
+        if ((int32_t)a0 >= 0) {
+            push_inline_out_cap(tctx, slot, a1, 120, single_threaded);
+        }
+        break;
+    case SYS_ppoll:
+        if (a1 > 0 && a1 <= 512) {
+            size_t bytes = (size_t)a1 * 8u;
+            push_inline_in(tctx, slot, &in_used, a0, bytes);
+            push_inline_out_cap(tctx, slot, a0, bytes, single_threaded);
+        }
+        break;
+    case SYS_sendmsg: {
+        if ((int32_t)a0 < 0) break;
+        int hdr_off = push_inline_in(tctx, slot, &in_used, a1, sizeof(struct k_msghdr));
+        if (hdr_off >= 0) {
+            struct k_msghdr mh;
+            memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
+            if (mh.msg_iovlen >= 1 && mh.msg_iovlen <= 2 && mh.msg_iov != 0) {
+                int iv_off = push_inline_in(tctx, slot, &in_used,
+                                            (uint64_t)(uintptr_t)mh.msg_iov,
+                                            mh.msg_iovlen * sizeof(struct k_iovec));
+                if (iv_off >= 0) {
+                    for (size_t k = 0; k < mh.msg_iovlen; k++) {
+                        struct k_iovec iv;
+                        memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
+                        push_inline_in(tctx, slot, &in_used,
+                                       (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len);
+                    }
+                }
+            }
+            if (mh.msg_control != 0 && mh.msg_controllen <= 256) {
+                push_inline_in(tctx, slot, &in_used,
+                               (uint64_t)(uintptr_t)mh.msg_control,
+                               mh.msg_controllen);
+            }
+        }
+        break;
+    }
+    case SYS_recvmsg: {
+        if ((int32_t)a0 < 0) break;
+        int hdr_off = push_inline_in(tctx, slot, &in_used, a1, sizeof(struct k_msghdr));
+        if (hdr_off >= 0) {
+            struct k_msghdr mh;
+            memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
+            if (single_threaded) {
+                push_inline_out_cap(tctx, slot, a1, sizeof(struct k_msghdr), single_threaded);
+                if (mh.msg_name != 0 && mh.msg_namelen > 0 && mh.msg_namelen <= 128) {
+                    push_inline_out_cap(tctx, slot, (uint64_t)(uintptr_t)mh.msg_name,
+                                        mh.msg_namelen, single_threaded);
+                }
+            }
+            if (mh.msg_iovlen >= 1 && mh.msg_iovlen <= 2 && mh.msg_iov != 0) {
+                int iv_off = push_inline_in(tctx, slot, &in_used,
+                                            (uint64_t)(uintptr_t)mh.msg_iov,
+                                            mh.msg_iovlen * sizeof(struct k_iovec));
+                if (iv_off >= 0 && single_threaded) {
+                    for (size_t k = 0; k < mh.msg_iovlen; k++) {
+                        struct k_iovec iv;
+                        memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
+                        push_inline_out_cap(tctx, slot,
+                                            (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len,
+                                            single_threaded);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case SYS_ioctl: {
+        if ((int32_t)a0 < 0) break;
+        uint32_t dir = (uint32_t)((a1 >> 30) & 3u);
+        size_t sz = (size_t)((a1 >> 16) & 0x3fffu);
+        uint32_t tn = (uint32_t)(a1 & 0xffffu);
+        int req_off = -1;
+        if ((dir & 1u) != 0) {
+            req_off = push_inline_in(tctx, slot, &in_used, a2, sz);
+            if (req_off >= 0) {
+                if (tn == IOCTL_VIRTGPU_EXECBUFFER && sz >= 28) {
+                    uint32_t clen = 0, handles = 0;
+                    uint64_t cptr = 0, hptr = 0;
+                    memcpy(&clen, slot->inline_in + req_off + 4, 4);
+                    memcpy(&cptr, slot->inline_in + req_off + 8, 8);
+                    memcpy(&hptr, slot->inline_in + req_off + 16, 8);
+                    memcpy(&handles, slot->inline_in + req_off + 24, 4);
+                    push_inline_in(tctx, slot, &in_used, cptr, clen);
+                    if (handles <= 64) {
+                        push_inline_in(tctx, slot, &in_used, hptr, (size_t)handles * 4u);
+                    }
+                } else if (tn == IOCTL_VIRTGPU_RESOURCE_CREATE && sz >= 40) {
+                    uint32_t clen = 0;
+                    uint64_t cptr = 0;
+                    memcpy(&clen, slot->inline_in + req_off + 28, 4);
+                    memcpy(&cptr, slot->inline_in + req_off + 32, 8);
+                    push_inline_in(tctx, slot, &in_used, cptr, clen);
+                }
+            }
+        }
+        /* Skip optimistic output staging for ioctls that install FDs or publish GEM handles so
+         * core/kernel writes synchronously before committing resources. In multi-threaded mode,
+         * only stage output for verified stateless query ioctls so stateful ioctls (e.g. ALSA
+         * PCM rewind/forward/hw_params) cannot commit state before a concurrent mprotect EFAULT. */
+        int publishes_resource = (tn == IOCTL_VIRTGPU_EXECBUFFER ||
+                                  tn == IOCTL_VIRTGPU_RESOURCE_CREATE ||
+                                  tn == IOCTL_DRM_PRIME_HANDLE_TO_FD ||
+                                  tn == IOCTL_DRM_PRIME_FD_TO_HANDLE ||
+                                  tn == IOCTL_DMABUF_EXPORT_SYNC_FILE ||
+                                  tn == IOCTL_NS_MNT_GET_NEXT ||
+                                  tn == IOCTL_NS_MNT_GET_PREV);
+        int stateless_ioctl = (a1 == IOCTL_SYNC_IOC_FILE_INFO_CMD ||
+                               (dir == 3u &&
+                                (tn == IOCTL_DRM_VERSION ||
+                                 tn == IOCTL_DRM_GET_CAP ||
+                                 tn == IOCTL_VIRTGPU_MAP ||
+                                 tn == IOCTL_VIRTGPU_GETPARAM ||
+                                 tn == IOCTL_VIRTGPU_RESOURCE_INFO ||
+                                 tn == IOCTL_VIRTGPU_GET_CAPS)));
+        if ((dir & 2u) != 0 && !publishes_resource && (single_threaded || stateless_ioctl)) {
+            push_inline_out_cap(tctx, slot, a2, sz, single_threaded);
+            if (a1 == IOCTL_SYNC_IOC_FILE_INFO_CMD && req_off >= 0 && sz >= 56) {
+                uint32_t nfences = 0;
+                uint64_t fptr = 0;
+                memcpy(&nfences, slot->inline_in + req_off + 40, 4);
+                memcpy(&fptr, slot->inline_in + req_off + 48, 8);
+                if (nfences > 0 && fptr != 0) {
+                    push_inline_out_cap(tctx, slot, fptr, 80, single_threaded);
+                }
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static int apply_inline_out_slices(struct ThreadCtx *tctx, const struct NativeSlot *slot) {
+    uint8_t ocnt = slot->inline_out_cnt;
+    if (ocnt > NATIVE_INLINE_MAX_SLICES) return -EFAULT;
+    for (uint8_t i = 0; i < ocnt; i++) {
+        uint64_t ova = slot->inline_out_slices[i].va;
+        uint16_t ooff = slot->inline_out_slices[i].off;
+        uint16_t olen = slot->inline_out_slices[i].len;
+        if (olen == 0) continue;
+        if ((uint32_t)ooff + (uint32_t)olen > NATIVE_INLINE_OUT_MAX ||
+            !in_guest_va(ova, olen) ||
+            safe_copy_to_guest(tctx, (void *)(uintptr_t)ova,
+                               slot->inline_out + ooff, olen) != 0) {
+            return -EFAULT;
         }
     }
-    return ret;
+    return 0;
 }
 
 /* ---- Execute host action returned by core/kernel (shared by SIGSYS and Fast-SVC) ----
@@ -1929,7 +2217,11 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     slot->args[5] = a5;
     slot->aux0 = kick_restart;
     slot->aux1 = unmap_seq_tag;
-    maybe_fill_inline_path(tctx, slot, op, nr, a1);
+    clear_slot_inline_io(slot);
+    if (op == RPC_SYSCALL) {
+        maybe_fill_inline_path(tctx, slot, nr, a1);
+        stage_inline_io_for_syscall(tctx, slot, nr, a0, a1, a2, a3, a4);
+    }
     save_regs_to_slot(slot, regs);
 
     for (;;) {
@@ -1947,7 +2239,11 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 /* Fork child: refresh guest_tid from shared header */
                 tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
             }
-            ret = apply_inline_out(tctx, slot, ret);
+            if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) != 0) {
+                if (apply_inline_out_slices(tctx, slot) != 0) {
+                    ret = (uint64_t)(-EFAULT);
+                }
+            }
             __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
             if (op == RPC_SYSCALL || op == RPC_FORK_DONE || op == RPC_VFORK_WAIT ||
                 op == RPC_MAP_DONE) {
@@ -1994,11 +2290,11 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             if ((aux_u32 & MAP_FD_FLAG_ACK_VA) != 0) {
                 op = RPC_MAP_DONE;
                 slot->op = RPC_MAP_DONE;
-                slot->inline_flags = 0;
                 slot->aux0 = (uint64_t)map_res;
                 slot->aux1 = mlen;
                 slot->aux2 = commit_seq;
                 slot->aux3 = (overwritten_tracked & VA_FLAG_TRACKED) ? 1ULL : 0ULL;
+                clear_slot_inline_io(slot);
                 continue;
             }
             if ((overwritten_tracked & VA_FLAG_TRACKED) != 0 &&
@@ -2070,6 +2366,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 op = RPC_VFORK_WAIT;
                 slot->op = RPC_VFORK_WAIT;
                 slot->aux0 = (uint64_t)clone_rc;
+                clear_slot_inline_io(slot);
                 continue;
             }
             __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
@@ -2093,6 +2390,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 op = RPC_FORK_DONE;
                 slot->op = RPC_FORK_DONE;
                 slot->aux0 = (uint64_t)(-EAGAIN);
+                clear_slot_inline_io(slot);
                 continue;
             }
             int child_shm_fd = rfds[0];
@@ -2119,6 +2417,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             slot->op = RPC_FORK_DONE;
             slot->aux0 = (uint64_t)fpid;
             slot->aux1 = (uint64_t)fork_unmap_seq;
+            clear_slot_inline_io(slot);
             continue;
         }
 
@@ -2275,12 +2574,14 @@ static long handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_siz
     uint64_t new_len = page_up_guest_len(new_size);
     if (new_len == 0) return -ENOMEM;
 
+    /* mremap(old_addr, 0, new_size, MREMAP_MAYMOVE|MREMAP_FIXED) duplicates a MAP_SHARED VMA
+     * at old_addr; probe at least one host page so protected/shared/pinned checks still apply. */
+    uint64_t check_len = (old_len == 0) ? g_page_size : old_len;
     lock_acquire(&g_mem_lock);
-    if (overlaps_protected_va_locked(old_addr, old_len)) {
+    if (overlaps_protected_va_locked(old_addr, check_len)) {
         lock_release(&g_mem_lock);
         return -EINVAL;
     }
-    uint64_t check_len = (old_len > 0) ? old_len : g_page_size;
     int old_shared = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_SHARED);
     int old_pinned = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_PINNED);
     int old_tracked = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_TRACKED);
@@ -2616,7 +2917,7 @@ static void drain_released_holds(struct ThreadCtx *tctx) {
         }
         slot->op = RPC_RELEASE_HOLD;
         slot->nr = 0;
-        slot->inline_flags = 0;
+        clear_slot_inline_io(slot);
         slot->regs_valid = 0;
         slot->aux0 = hid;
         slot->aux1 = seq_tag;
