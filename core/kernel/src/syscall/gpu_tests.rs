@@ -1782,10 +1782,12 @@ fn create_blob_rejects_bad_commands() {
     });
 }
 
-/// `read_user_small` uses stack buffers for commands up to 512 bytes and handle lists up to 16
-/// handles (64 bytes), falling back to heap allocations past either boundary.
+/// `read_user_small` uses stack buffers up to `STACK_CMD_LEN` bytes for commands and
+/// `STACK_HANDLES` entries for handle lists, falling back to heap allocations past either boundary.
 #[test]
 fn submit_and_create_handle_stack_and_heap_sized_payloads() {
+    use super::gpu::{STACK_CMD_LEN, STACK_HANDLES};
+
     let pattern = |len: usize, seed: u8| -> Vec<u8> {
         (0..len)
             .map(|i| seed.wrapping_add((i * 13) as u8))
@@ -1794,9 +1796,9 @@ fn submit_and_create_handle_stack_and_heap_sized_payloads() {
     with_guest(false, |cx, io, guests| {
         let render = open_render(cx, io);
 
-        // RESOURCE_CREATE_BLOB embedded commands at the 512B stack boundary and 516B heap fallback.
-        let cmd_stack = pattern(512, 0x11);
-        let cmd_heap = pattern(516, 0x55);
+        // RESOURCE_CREATE_BLOB embedded commands at the stack boundary and heap fallback.
+        let cmd_stack = pattern(STACK_CMD_LEN, 0x11);
+        let cmd_heap = pattern(STACK_CMD_LEN + 4, 0x55);
         write(cx, io + 256, &cmd_stack);
         assert_eq!(
             BlobReq {
@@ -1820,16 +1822,17 @@ fn submit_and_create_handle_stack_and_heap_sized_payloads() {
             Ok(0)
         );
 
-        // Create 17 GEM handles so we can test both the 16-handle stack boundary and 17-handle heap fallback.
-        let mut handles = Vec::with_capacity(17);
-        for _ in 0..17 {
+        // Create STACK_HANDLES + 1 GEM handles to test both stack boundary and heap fallback.
+        let heap_handles = STACK_HANDLES + 1;
+        let mut handles = Vec::with_capacity(heap_handles);
+        for _ in 0..heap_handles {
             handles.push(create(cx, io, render, BLOB_MAPPABLE, PAGE).unwrap());
         }
         guests.log().calls.lock().unwrap().clear();
 
         let submit_cmd = |cx: &mut Cx<'_>, cmd: &[u8], bo_handles: &[u32]| {
             let cmd_addr = io + 256;
-            let ids_addr = io + 1024;
+            let ids_addr = cmd_addr + (STACK_CMD_LEN + 4 + 64) as u64;
             if !cmd.is_empty() {
                 write(cx, cmd_addr, cmd);
             }
@@ -1847,23 +1850,26 @@ fn submit_and_create_handle_stack_and_heap_sized_payloads() {
         };
 
         submit_cmd(cx, &[], &[]);
-        submit_cmd(cx, &cmd_stack, &handles[..16]);
-        submit_cmd(cx, &cmd_heap, &handles[..17]);
+        submit_cmd(cx, &cmd_stack, &handles[..STACK_HANDLES]);
+        submit_cmd(cx, &cmd_heap, &handles[..heap_handles]);
 
         assert_eq!(
             *guests.log().calls.lock().unwrap(),
             [
                 Call::Submit(0, Vec::new(), false, 0),
-                Call::Submit(0, cmd_stack, false, 16),
-                Call::Submit(0, cmd_heap, false, 17),
+                Call::Submit(0, cmd_stack, false, STACK_HANDLES),
+                Call::Submit(0, cmd_heap, false, heap_handles),
             ]
         );
 
-        // Close all handles and confirm the 17-handle submission retains them until retired.
+        // Close all handles and confirm the heap-sized submission retains them until retired.
         for &h in &handles {
             gem_close(cx, io, render, h).unwrap();
         }
-        assert_eq!(guests.log().live_resources.load(Ordering::SeqCst), 19);
+        assert_eq!(
+            guests.log().live_resources.load(Ordering::SeqCst),
+            heap_handles + 2
+        );
         guests.context(0).retire();
         assert_eq!(guests.log().live_resources.load(Ordering::SeqCst), 2);
     });

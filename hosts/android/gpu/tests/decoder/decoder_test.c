@@ -406,8 +406,13 @@ static void ahb_blob_memory_type_scenarios(void) {
             DISPATCH(vkCreateBuffer, .device = device, .pCreateInfo = &bci, .pBuffer = &buf_temp);
             EXPECT(last_ret == VK_SUCCESS);
 
+            VkMemoryAllocateFlagsInfo alloc_flags = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            };
             VkMemoryDedicatedAllocateInfo dedicated_buf = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .pNext = &alloc_flags,
                 .buffer = (VkBuffer)object(92),
             };
             VkMemoryAllocateInfo alloc_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -418,6 +423,7 @@ static void ahb_blob_memory_type_scenarios(void) {
             DISPATCH(vkAllocateMemory, .device = device, .pAllocateInfo = &alloc_info, .pMemory = &mem_temp);
             EXPECT(last_ret == VK_SUCCESS);
             EXPECT(!fake_host_last_alloc_had_dedicated());
+            EXPECT(fake_host_last_alloc_had_flags());
             if (last_ret == VK_SUCCESS) {
                 struct vkr_device_memory *mem = object(93);
                 EXPECT(mem->android_blob);

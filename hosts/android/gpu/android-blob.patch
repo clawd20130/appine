@@ -100,7 +100,7 @@
 +         else
 +            prev = (VkBaseInStructure *)prev->pNext;
 +      }
-+      alloc_info->allocationSize = align(alloc_info->allocationSize, page);
++      alloc_info->allocationSize = align64(alloc_info->allocationSize, page);
 +      local_export_info = (VkExportMemoryAllocateInfo){
 +         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
 +         .pNext = alloc_info->pNext,

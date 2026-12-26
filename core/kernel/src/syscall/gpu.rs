@@ -61,6 +61,10 @@ pub(super) const SYNC_IOC_FILE_INFO: u32 = 0xc0383e04;
 
 const VENUS: u32 = 4;
 const MAX_COMMAND: usize = 1 << 20;
+/// Stack buffer size for small command streams (matches `GPU_INLINE_CMD` in `transport.h`).
+pub(super) const STACK_CMD_LEN: usize = 512;
+/// Stack buffer capacity for small GEM handle lists (16 u32 handles = 64 bytes).
+pub(super) const STACK_HANDLES: usize = 16;
 
 /// A GEM handle: one context's resource for a blob it created or a dma-buf it imported.
 struct Gem {
@@ -315,7 +319,7 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     // the create, without a fence or buffers. Venus puts there the wait for the ring that
     // allocates the blob's memory.
     if len != 0 {
-        let mut stack_cmd = [0u8; 512];
+        let mut stack_cmd = [0u8; STACK_CMD_LEN];
         let mut heap_cmd = Vec::new();
         let command = read_user_small(cx, u64_at(&req, 32), len, &mut stack_cmd, &mut heap_cmd)?;
         cx.unlocked(|| ctx.submit(0, command, false, Vec::new()))?;
@@ -364,10 +368,10 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     {
         return Err(Errno::EINVAL);
     }
-    let mut stack_cmd = [0u8; 512];
+    let mut stack_cmd = [0u8; STACK_CMD_LEN];
     let mut heap_cmd = Vec::new();
     let command = read_user_small(cx, u64_at(&req, 8), len, &mut stack_cmd, &mut heap_cmd)?;
-    let mut stack_ids = [0u8; 64];
+    let mut stack_ids = [0u8; STACK_HANDLES * 4];
     let mut heap_ids = Vec::new();
     let ids = read_user_small(
         cx,
@@ -380,13 +384,12 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
         Vec::new()
     } else {
         let gems = file.gems.borrow();
-        ids.chunks_exact(4)
-            .map(|id| {
-                gems.get(&u32_at(id, 0))
-                    .map(|gem| gem.resource.clone())
-                    .ok_or(Errno::ENOENT)
-            })
-            .collect::<Result<Vec<_>, _>>()?
+        let mut buffers = Vec::with_capacity(handles);
+        for id in ids.chunks_exact(4) {
+            let gem = gems.get(&u32_at(id, 0)).ok_or(Errno::ENOENT)?;
+            buffers.push(gem.resource.clone());
+        }
+        buffers
     };
     let ctx = file.context()?;
     let fence = cx.unlocked(|| ctx.submit(ring, command, flags & 2 != 0, buffers))?;

@@ -90,7 +90,7 @@ static int probe_hardware(struct gpu_reply *reply) {
 static bool submit_commands(struct vkr_context *ctx, struct render_socket *socket, size_t size) {
     if (!size)
         return true;
-    uint8_t stack_buf[4096];
+    _Alignas(max_align_t) uint8_t stack_buf[4096];
     uint8_t *cmd = size <= sizeof(stack_buf) ? stack_buf : malloc(size);
     if (!cmd)
         return false;
@@ -161,6 +161,8 @@ static bool run(struct worker *w, struct render_socket *socket) {
     } packet;
     _Static_assert(offsetof(struct gpu_packet, inline_cmd) == sizeof(struct gpu_request),
                    "unexpected padding before inline_cmd");
+    _Static_assert(offsetof(struct gpu_packet, inline_cmd) % 8 == 0,
+                   "inline_cmd must be 8-byte aligned");
     size_t read;
     int in[2], received;
     while (render_socket_receive_request_with_fds(socket, &packet, sizeof(packet), &read, in, 2,

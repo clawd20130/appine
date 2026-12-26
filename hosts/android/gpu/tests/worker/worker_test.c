@@ -439,9 +439,9 @@ static void submits_handle_inline_and_chunked_commands(void) {
         fence = -1;
     }
 
-    // Inline small (32B), inline boundary (512B), chunked stack-buffer boundary (513B),
-    // chunked stack-buffer (2048B), and multi-chunk heap-fallback (> 4096B and > GPU_CHUNK).
-    const size_t sizes[] = {32, GPU_INLINE_CMD, GPU_INLINE_CMD + 1, 2048, 20000};
+    // Inline small (32B), inline boundary (512B), chunked stack-buffer (513B, 2048B, 4096B),
+    // single-chunk heap-fallback (4097B), and multi-chunk heap-fallback (20000B > GPU_CHUNK).
+    const size_t sizes[] = {32, GPU_INLINE_CMD, GPU_INLINE_CMD + 1, 2048, 4096, 4097, 20000};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         const size_t len = sizes[i];
         uint8_t *cmd = malloc(len);
@@ -450,10 +450,13 @@ static void submits_handle_inline_and_chunked_commands(void) {
             break;
         for (size_t j = 0; j < len; j++)
             cmd[j] = (uint8_t)((i * 37 + j * 13 + 7) & 0xff);
-        int *fence_out = i == 0 ? &fence : NULL;
+        int *fence_out = (i == 0 || len == 4097) ? &fence : NULL;
         EXPECT(appine_gpu_submit(c.fd, (uint32_t)(i & 1), cmd, len, fence_out) == 0);
         EXPECT(calls.submits == before + (int)i + 1 && calls.last_cmd_size == len &&
                memcmp(calls.last_cmd, cmd, len) == 0);
+        if (fence_out) {
+            EXPECT(fence >= 0);
+        }
         if (fence >= 0) {
             close(fence);
             fence = -1;
@@ -527,7 +530,7 @@ static void submits_handle_inline_and_chunked_commands(void) {
     close(pair[1]);
     disconnect(&c);
 
-    printf("submit: empty, inline (32B, 512B), chunked (513B, 2048B, 20000B), and malformed packets handled\n");
+    printf("submit: empty, inline (32B, 512B), chunked (513B, 2048B, 4096B, 4097B, 20000B), and malformed packets handled\n");
 }
 
 int main(void) {
