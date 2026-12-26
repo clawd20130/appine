@@ -6031,8 +6031,9 @@ pub(super) fn file_accessed(cx: &Cx<'_>, f: &OpenFile) {
     }
     if let FileKind::Regular { ino, file, .. } = &f.kind
         && let Some(vfs) = cx.kr().vfs.as_deref()
+        && vfs.accessed(f.mnt, *ino, Some(file))
     {
-        vfs.accessed(f.mnt, *ino, Some(file));
+        cx.shared.invalidate_ovl_stat();
     }
 }
 
@@ -7598,8 +7599,8 @@ pub(super) fn getdents64(cx: &mut Cx<'_>, fd: i32, buf: u64, count: usize) -> Sy
         if vfs.store().attrs(*ino)?.nlink == 0 {
             return Err(Errno::ENOENT);
         }
-        if *flags & oflags::O_NOATIME == 0 {
-            vfs.accessed(*mnt, *ino, None);
+        if *flags & oflags::O_NOATIME == 0 && vfs.accessed(*mnt, *ino, None) {
+            cx.shared.invalidate_ovl_stat();
         }
     }
     let count = count as u32 as usize;
@@ -8163,14 +8164,18 @@ pub(super) fn faccessat(
     } else {
         cx.cred().for_access()
     };
-    let node = lookup_at_or_fd(
+    let (node_res, ovl_mnt) = lookup_at_or_fd_tracked(
         cx,
         &cred,
         dirfd,
         &path,
         flags,
         flags & AT_SYMLINK_NOFOLLOW == 0,
-    )?;
+    );
+    if cx.task.native_exec.get() {
+        cx.task.native_last_stat_ovl_mnt.set(ovl_mnt);
+    }
+    let node = node_res?;
     if let Node::Fuse(_, f) = node {
         let vfs = cx.vfs()?;
         let kind = vfs.kind(&cx.view(&vfs), &node)?;
@@ -8377,7 +8382,11 @@ pub(super) fn readlinkat(
     // do_readlinkat: `empty ? -ENOENT : -EINVAL`)
     let empty = path.is_empty();
     let node = if !empty {
-        lookup_at(cx, dirfd, &path, false)?
+        let (res, ovl_mnt) = resolve_at_tracked(cx, &cx.cred(), dirfd, &path, false);
+        if cx.task.native_exec.get() {
+            cx.task.native_last_stat_ovl_mnt.set(ovl_mnt);
+        }
+        res?
     } else if dirfd == AT_FDCWD {
         cx.cwd()
     } else {
@@ -8389,7 +8398,10 @@ pub(super) fn readlinkat(
         r => r?,
     };
     let n = target.len().min(size);
-    cx.mm().write(UserSlice::new(buf, n), &target[..n])?;
+    cx.write_user(UserSlice::new(buf, n), &target[..n])?;
+    if cx.task.native_exec.get() && target.len() < 512 {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(target);
+    }
     Ok(n as u64)
 }
 
@@ -8403,7 +8415,11 @@ pub(super) fn newfstatat(
     newfstatat_flags(flags)?;
     let path = read_path(cx, path)?;
     let (st, _) = stat_at(cx, dirfd, &path, flags, &mut StatxExtra::default())?;
-    put(cx, buf, st).map(|()| 0)
+    put(cx, buf, st)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(st.to_vec());
+    }
+    Ok(0)
 }
 
 /// Linux 6.1's vfs_fstatat accepts all sync bits through vfs_statx. Only the statx syscall
@@ -8416,7 +8432,7 @@ pub(super) fn newfstatat_flags(flags: u32) -> Result<(), Errno> {
 }
 
 const STATX_BTIME: u32 = crate::vfs::fuse::STATX_BTIME;
-const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+pub(super) const AT_STATX_FORCE_SYNC: u32 = 0x2000;
 
 #[derive(Default)]
 pub(super) struct StatxExtra {
@@ -8457,12 +8473,12 @@ pub(super) fn statx(
     } else {
         (u64::from(mnt_id), STATX_MNT_ID)
     };
-    put(
-        cx,
-        buf,
-        encode_statx_attrs(&st, id, bit, extra.inode_flags, extra.btime_ns),
-    )
-    .map(|()| 0)
+    let encoded = encode_statx_attrs(&st, id, bit, extra.inode_flags, extra.btime_ns);
+    put(cx, buf, encoded)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(encoded.to_vec());
+    }
+    Ok(0)
 }
 
 /// The `flags` and `mask` checks of statx; returns the flags for [`stat_at`].
@@ -8548,14 +8564,18 @@ fn stat_at(
         let vfs = cx.vfs()?;
         vfs.store().snapshot(|_| {
             let cred = cx.cred();
-            let node = lookup_at_or_fd(
+            let (node_res, ovl_mnt) = lookup_at_or_fd_tracked(
                 cx,
                 &cred,
                 dirfd,
                 path,
                 flags,
                 flags & AT_SYMLINK_NOFOLLOW == 0,
-            )?;
+            );
+            if cx.task.native_exec.get() {
+                cx.task.native_last_stat_ovl_mnt.set(ovl_mnt);
+            }
+            let node = node_res?;
             let (st, mnt) = node_stat(cx, &node, extra)?;
             Ok((owner_out(cx, st), mnt))
         })
@@ -8564,7 +8584,11 @@ fn stat_at(
 
 pub(super) fn fstat(cx: &mut Cx<'_>, fd: i32, buf: u64) -> SysResult {
     let st = owner_out(cx, file_stat(cx, &cx.fds().get(fd)?)?);
-    put(cx, buf, st).map(|()| 0)
+    put(cx, buf, st)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(st.to_vec());
+    }
+    Ok(0)
 }
 
 /// Turns the owner and group in a stat result into those in the caller's user namespace (65534
@@ -11513,6 +11537,30 @@ fn lookup_at_or_fd(
     resolve_at(cx, cred, dirfd, path, follow)
 }
 
+/// Like [`lookup_at_or_fd`], also returning the root `Node::Overlay` mount ID when the entire walk
+/// stayed strictly inside that overlay mount (without touching submounts, bind mounts, pseudo
+/// filesystems, magic links, or FUSE).
+fn lookup_at_or_fd_tracked(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    flags: u32,
+    follow: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
+    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        let res = if dirfd == AT_FDCWD {
+            Ok(cx.cwd())
+        } else {
+            cx.fds()
+                .get(dirfd)
+                .and_then(|f| f.borrow().node().ok_or(Errno::EBADF))
+        };
+        return (res, None);
+    }
+    resolve_at_tracked(cx, cred, dirfd, path, follow)
+}
+
 /// Resolves the path argument of the `*at` family with credentials `cred`.
 fn resolve_at(
     cx: &Cx<'_>,
@@ -11524,6 +11572,41 @@ fn resolve_at(
     let start = start_dir(cx, dirfd, path)?;
     let vfs = cx.vfs()?;
     vfs.resolve(&cx.view(&vfs), cred, &cx.root(), &start, path, follow)
+}
+
+/// Like [`resolve_at`], also tracking whether the entire path walk stayed strictly inside the
+/// root `Node::Overlay` mount.
+fn resolve_at_tracked(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    follow: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
+    let start = match start_dir(cx, dirfd, path) {
+        Ok(s) => s,
+        Err(e) => return (Err(e), None),
+    };
+    let vfs = match cx.vfs() {
+        Ok(v) => v,
+        Err(e) => return (Err(e), None),
+    };
+    let root = cx.root();
+    let mut pure_ovl = false;
+    let res = vfs.resolve_tracking_overlay(
+        &cx.view(&vfs),
+        cred,
+        &root,
+        &start,
+        path,
+        follow,
+        &mut pure_ovl,
+    );
+    let mnt = match (&root, pure_ovl) {
+        (Node::Overlay(m, _), true) => Some(u64::from(*m)),
+        _ => None,
+    };
+    (res, mnt)
 }
 
 /// renameat2 in a synthetic filesystem (Linux's `do_renameat2` and `vfs_rename`, after the mount

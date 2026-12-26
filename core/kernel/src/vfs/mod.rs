@@ -1649,6 +1649,17 @@ impl Cached {
         }
     }
 
+    /// Reads cached metadata for a live, already-open regular inode in `ROOT_MOUNT` without the
+    /// BKL. Falls back (`None`) for unlinked files (`nlink == 0`) or inodes with statx attributes.
+    pub(crate) fn stat_ino(&self, ino: Ino) -> Option<Stat> {
+        let r = self.meta.reader()?;
+        let attrs = r.attrs(ino)?;
+        if attrs.nlink == 0 || attrs.flags & store::inode_flags::STATX != 0 {
+            return None;
+        }
+        r.stat(ino)
+    }
+
     /// Resolves `path` without following a trailing symlink and copies up to `buf.len()` bytes of
     /// its target into `buf` (truncated as `readlinkat(2)` does), returning the bytes copied.
     /// Returns `None` on a cache miss, mount crossing, group/ACL directory search check, or empty
@@ -2241,7 +2252,41 @@ impl Vfs {
         follow: bool,
     ) -> Result<Node, Errno> {
         self.store
-            .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, 0, true, false))
+            .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, 0, true, false, None))
+            .map(|(node, _, _)| node)
+    }
+
+    /// [`resolve`](Self::resolve), also reporting in `pure_ovl` whether every step of the walk
+    /// (including all intermediate directories, symlinks, and any failing parent directory) stayed
+    /// strictly inside `root`'s `Node::Overlay` mount without crossing into any submount, bind
+    /// mount, pseudo filesystem, magic link, or FUSE mount.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_tracking_overlay(
+        &self,
+        ps: &dyn Pseudo,
+        cred: &Cred,
+        root: &Node,
+        cwd: &Node,
+        path: &[u8],
+        follow: bool,
+        pure_ovl: &mut bool,
+    ) -> Result<Node, Errno> {
+        *pure_ovl = false;
+        self.store
+            .snapshot(|_| {
+                self.walk_in(
+                    ps,
+                    cred,
+                    root,
+                    cwd,
+                    path,
+                    follow,
+                    0,
+                    true,
+                    false,
+                    Some(pure_ovl),
+                )
+            })
             .map(|(node, _, _)| node)
     }
 
@@ -2273,7 +2318,7 @@ impl Vfs {
         follow: bool,
     ) -> Result<Node, Errno> {
         self.store
-            .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, 0, false, false))
+            .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, 0, false, false, None))
             .map(|(node, _, _)| node)
     }
 
@@ -2309,7 +2354,7 @@ impl Vfs {
         flags: u64,
     ) -> Result<(Node, Option<WalkDentry>, bool), Errno> {
         self.store
-            .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, flags, true, true))
+            .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, flags, true, true, None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2324,10 +2369,16 @@ impl Vfs {
         flags: u64,
         touch: bool,
         want_found: bool,
+        mut pure_ovl: Option<&mut bool>,
     ) -> Result<(Node, Option<WalkDentry>, bool), Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
+        let root_ovl_mnt = match root {
+            Node::Overlay(m, _) => Some(*m),
+            _ => None,
+        };
+        let on_root_ovl = |n: &Node| matches!(n, Node::Overlay(m, _) if Some(*m) == root_ovl_mnt);
         // A leading / jumps to the root (path_init's nd_jump_root): not allowed under BENEATH;
         // under IN_ROOT the root is the start; NO_XDEV only governs jumps during resolution
         let mut dir = if path[0] == b'/' {
@@ -2338,6 +2389,9 @@ impl Vfs {
         } else {
             cwd.clone()
         };
+        if let Some(p) = pure_ovl.as_deref_mut() {
+            *p = on_root_ovl(&dir);
+        }
         if touch {
             self.touch_mount(dir.mnt());
         }
@@ -2378,6 +2432,11 @@ impl Vfs {
                     return Err(Errno::EXDEV);
                 }
                 dir = up;
+                if !on_root_ovl(&dir)
+                    && let Some(p) = pure_ovl.as_deref_mut()
+                {
+                    *p = false;
+                }
                 if touch {
                     self.touch_mount(dir.mnt());
                 }
@@ -2391,6 +2450,11 @@ impl Vfs {
                 }
                 r => r?,
             };
+            if !on_root_ovl(&node)
+                && let Some(p) = pure_ovl.as_deref_mut()
+            {
+                *p = false;
+            }
             if touch {
                 self.touch_mount(node.mnt());
             }
@@ -2443,6 +2507,11 @@ impl Vfs {
                 }
                 if let (Node::Pseudo(_, p), Some(target)) = (&node, jump) {
                     dir = target;
+                    if !on_root_ovl(&dir)
+                        && let Some(p) = pure_ovl.as_deref_mut()
+                    {
+                        *p = false;
+                    }
                     if touch {
                         self.touch_mount(dir.mnt());
                     }
@@ -2689,6 +2758,7 @@ impl Vfs {
                         flags,
                         true,
                         false,
+                        None,
                     )
                 })?;
                 (dir, &trimmed[i + 1..], no_links)
@@ -4370,14 +4440,19 @@ impl Vfs {
     }
 
     /// Account a store file read or directory listing on its open mount.
-    pub(crate) fn accessed(&self, mnt: MountId, ino: Ino, file: Option<&std::fs::File>) {
+    /// Returns `true` when guest atime was actually updated.
+    pub(crate) fn accessed(&self, mnt: MountId, ino: Ino, file: Option<&std::fs::File>) -> bool {
         let skip = ms::RDONLY | ms::NOATIME | if file.is_none() { ms::NODIRATIME } else { 0 };
         let flags = self.with_mount(mnt, |m| m.flags | (self.sb_flags(m) & ms::RDONLY));
         if let Some(flags) = flags
             && flags & skip == 0
         {
-            let _ = self.store.accessed(ino, file, flags & ms::RELATIME != 0);
+            return self
+                .store
+                .accessed(ino, file, flags & ms::RELATIME != 0)
+                .unwrap_or(false);
         }
+        false
     }
 
     /// `node` is in a read-only mount or filesystem: changing it is EROFS.

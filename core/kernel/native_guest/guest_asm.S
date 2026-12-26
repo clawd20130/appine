@@ -176,6 +176,69 @@ safe_store_u32_guest:
     ret
 .size safe_store_u32_guest, . - safe_store_u32_guest
 
+/* safe_copy_cstr_from_guest(struct ThreadCtx *tctx, uint8_t *dst, uint64_t src_va, size_t max_len):
+ * Copies a NUL-terminated string from guest `src_va` into `dst` (strictly < max_len bytes excl. NUL)
+ * with per-thread fault recovery registered at tctx->fault_recover_pc (offset 24).
+ * Returns length (>= 0) on success, or -1 on fault or if no NUL appears within max_len bytes. */
+.global safe_copy_cstr_from_guest
+.hidden safe_copy_cstr_from_guest
+.type safe_copy_cstr_from_guest, %function
+safe_copy_cstr_from_guest:
+    adr  x4, .Lsafe_cstr_fault
+    str  x4, [x0, #24]
+    mov  x4, #0
+1:
+    cmp  x4, x3
+    b.hs .Lsafe_cstr_fail
+    ldrb w5, [x2, x4]
+    strb w5, [x1, x4]
+    cbz  w5, .Lsafe_cstr_ok
+    add  x4, x4, #1
+    b    1b
+.Lsafe_cstr_ok:
+    str  xzr, [x0, #24]
+    mov  x0, x4
+    ret
+.Lsafe_cstr_fail:
+.Lsafe_cstr_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-1
+    ret
+.size safe_copy_cstr_from_guest, . - safe_copy_cstr_from_guest
+
+/* safe_copy_to_guest(struct ThreadCtx *tctx, uint64_t dst_va, const uint8_t *src, size_t len):
+ * Copies `len` bytes from `src` into guest `dst_va` with per-thread fault recovery registered at
+ * tctx->fault_recover_pc (offset 24). Returns 0 on success or -EFAULT (-14) on SIGSEGV/SIGBUS. */
+.global safe_copy_to_guest
+.hidden safe_copy_to_guest
+.type safe_copy_to_guest, %function
+safe_copy_to_guest:
+    adr  x4, .Lsafe_copy_to_fault
+    str  x4, [x0, #24]
+    cbz  x3, .Lsafe_copy_to_done
+1:
+    cmp  x3, #8
+    b.lo 2f
+    ldr  x5, [x2], #8
+    str  x5, [x1], #8
+    sub  x3, x3, #8
+    cbnz x3, 1b
+    b    .Lsafe_copy_to_done
+2:
+    ldrb w5, [x2], #1
+    strb w5, [x1], #1
+    subs x3, x3, #1
+    b.ne 2b
+.Lsafe_copy_to_done:
+    str  xzr, [x0, #24]
+    mov  x0, #0
+    ret
+.Lsafe_copy_to_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-14 /* -EFAULT */
+    ret
+.size safe_copy_to_guest, . - safe_copy_to_guest
+
 /* ============================================================================
  * Phase 2 Fast-SVC Userspace Trampoline (Zero-SIGSYS syscall path)
  *

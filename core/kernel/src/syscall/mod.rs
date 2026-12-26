@@ -200,6 +200,75 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
     // Until the end of the syscall, other threads see that this one may hold overlay nodes it
     // looked up (mount::sweep_overlays)
     let in_syscall = InSyscall::enter(cx.task, nr);
+    struct OvlInvalidateGuard<'a>(&'a crate::kernel::Shared, bool);
+    impl Drop for OvlInvalidateGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.leave_ovl_mutation();
+            }
+        }
+    }
+    let skip_ovl_invalidate = fast::is_non_fs_mutating_syscall(nr, &a)
+        || match nr {
+            29 | 46 | 47 | 52 | 55 | 64 | 66 | 68 | 70 => {
+                cx.fds().get(a[0] as i32).is_ok_and(|f| {
+                    let fb = f.borrow();
+                    if fb.ovl.is_some() || matches!(fb.node(), Some(crate::vfs::Node::Overlay(..)))
+                    {
+                        return false;
+                    }
+                    match &fb.kind {
+                        crate::fd::FileKind::Pipe(_)
+                        | crate::fd::FileKind::Socket(_)
+                        | crate::fd::FileKind::EventFd(_)
+                        | crate::fd::FileKind::TimerFd(_)
+                        | crate::fd::FileKind::SignalFd(_)
+                        | crate::fd::FileKind::Epoll(_)
+                        | crate::fd::FileKind::Inotify(_)
+                        | crate::fd::FileKind::Pidfd(_)
+                        | crate::fd::FileKind::Render { .. }
+                        | crate::fd::FileKind::DmaBuf(_)
+                        | crate::fd::FileKind::GpuFence(_)
+                        | crate::fd::FileKind::AlsaControl { .. }
+                        | crate::fd::FileKind::AlsaPcm { .. }
+                        | crate::fd::FileKind::AlsaTimer { .. }
+                        | crate::fd::FileKind::Pty(_) => true,
+                        crate::fd::FileKind::Regular { ino, .. } => {
+                            fb.pseudo
+                                || fb.node().is_some_and(|n| {
+                                    cx.t.vfs.as_ref().is_some_and(|vfs| {
+                                        vfs.mapped_tmpfs_dev(&n, *ino).is_some_and(|dev| {
+                                            !vfs.overlay().pinned().any(|p| p == dev)
+                                        })
+                                    })
+                                })
+                        }
+                        _ => false,
+                    }
+                })
+            }
+            215 => {
+                let start = a[0];
+                let page = appine_engine::PAGE_SIZE.max(crate::native::host_page_size());
+                match a[1]
+                    .checked_next_multiple_of(page)
+                    .and_then(|l| start.checked_add(l))
+                {
+                    Some(end) => {
+                        let sm = cx.mm().shared_maps();
+                        let guard = sm.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        !guard.iter().any(|&(s, e)| s < end && start < e)
+                            && !cx.mm().native_maps_overlap(start, end)
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+    if !skip_ovl_invalidate {
+        cx.shared.enter_ovl_mutation();
+    }
+    let _ovl_invalidate = OvlInvalidateGuard(cx.shared, !skip_ovl_invalidate);
     let mut retries = 0;
     let mut exec_opens = inotify::ExecOpens::default();
     let mut exec = None;
@@ -509,8 +578,14 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             214 => mem::brk(cx, a[0]),
             223 => fs::fadvise64(cx, a[0] as i32, a[2] as i64, a[3] as i32),
             213 => fs::cache_hint(cx, a[0] as i32, a[1] as i64, a[2] as i64, 0, 1),
-            215 => mem::munmap(cx, a[0], a[1]),
-            216 => mem::mremap(cx, a[0], a[1], a[2], a[3] as u32, a[4]),
+            215 => {
+                if cx.task.native_exec.get() {
+                    mem::munmap_native(cx, a[0], a[1], a[2])
+                } else {
+                    mem::munmap(cx, a[0], a[1])
+                }
+            }
+            216 => mem::mremap(cx, a[0], a[1], a[2], a[3] as u32, a[4], a[5]),
             220 => proc::clone(cx, cpu, a[0], a[1], a[2], a[3], a[4]),
             222 => mem::mmap(cx, a[0], a[1], a[2] as u32, a[3] as u32, a[4] as i32, a[5]),
             226 => mem::mprotect(cx, a[0], a[1], a[2] as u32),
@@ -1075,6 +1150,14 @@ impl std::ops::Deref for PathBytes {
 
 /// Reads a guest path argument without heap allocation when it fits in 256 bytes.
 pub(super) fn read_path_buf(cx: &Cx<'_>, addr: u64) -> Result<PathBytes, Errno> {
+    if cx.task.native_exec.get()
+        && !cx.task.syscall_traced.load(Ordering::Relaxed)
+        && !cx.task.seccomp_on.load(Ordering::Relaxed)
+        && let Some((hint_va, buf, len)) = *cx.task.native_inline_path.borrow()
+        && hint_va == addr
+    {
+        return Ok(PathBytes::Inline { buf, len });
+    }
     let mut buf = [0u8; 256];
     let mm = cx.mm();
     if let Some(len) = mm.read_cstr_into(addr, &mut buf, PATH_MAX - 1)? {
