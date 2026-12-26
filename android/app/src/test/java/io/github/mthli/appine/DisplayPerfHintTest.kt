@@ -13,21 +13,35 @@ class DisplayPerfHintTest {
         assertEquals(8_333_333L, DisplayPerfHintMath.targetWorkDurationNanos(120_000))
         assertEquals(16_666_666L, DisplayPerfHintMath.targetWorkDurationNanos(60_000))
         assertEquals(11_111_111L, DisplayPerfHintMath.targetWorkDurationNanos(90_000))
-        assertEquals(DisplayPerfHintMath.DEFAULT_TARGET_NS, DisplayPerfHintMath.targetWorkDurationNanos(0))
-        assertEquals(DisplayPerfHintMath.MIN_DURATION_NS, DisplayPerfHintMath.targetWorkDurationNanos(2_000_000))
+        assertEquals(16_666_666L, DisplayPerfHintMath.targetWorkDurationNanos(0))
+        assertEquals(
+            DisplayPerfHintMath.MIN_TARGET_DURATION_NS,
+            DisplayPerfHintMath.targetWorkDurationNanos(2_000_000),
+        )
+        assertEquals(
+            DisplayPerfHintMath.MAX_TARGET_DURATION_NS,
+            DisplayPerfHintMath.targetWorkDurationNanos(1_000),
+        )
     }
 
     @Test
-    fun reportedWorkDurationFiltersIdleGapsAndThrottlesThreadSyncRetries() {
-        val target120 = DisplayPerfHintMath.targetWorkDurationNanos(120_000)
-        assertNull(DisplayPerfHintMath.reportedWorkDurationNanos(0L, target120))
-        assertNull(DisplayPerfHintMath.reportedWorkDurationNanos(200_000_000L, target120))
-        assertEquals(16_666_666L, DisplayPerfHintMath.reportedWorkDurationNanos(16_666_666L, target120))
-        assertEquals(
-            DisplayPerfHintMath.MAX_DURATION_NS,
-            DisplayPerfHintMath.reportedWorkDurationNanos(80_000_000L, target120),
+    fun reportedWorkDurationPreservesLightFramesClampsOverrunsAndFiltersOutliers() {
+        assertNull(DisplayPerfHintMath.reportedWorkDurationNanos(0L))
+        assertNull(DisplayPerfHintMath.reportedWorkDurationNanos(-1_000L))
+        assertNull(
+            DisplayPerfHintMath.reportedWorkDurationNanos(DisplayPerfHintMath.MAX_VALID_WORK_NS + 1L),
         )
+        // Sub-millisecond frames keep their real duration instead of being inflated to 1 ms.
+        assertEquals(250_000L, DisplayPerfHintMath.reportedWorkDurationNanos(250_000L))
+        assertEquals(12_500_000L, DisplayPerfHintMath.reportedWorkDurationNanos(12_500_000L))
+        assertEquals(
+            DisplayPerfHintMath.MAX_REPORTED_WORK_NS,
+            DisplayPerfHintMath.reportedWorkDurationNanos(250_000_000L),
+        )
+    }
 
+    @Test
+    fun threadSyncRetriesAreThrottledAndSessionCreateFailuresAreCapped() {
         assertTrue(DisplayPerfHintMath.shouldRetryThreadSync(1_000_000_000L, 0L))
         assertFalse(DisplayPerfHintMath.shouldRetryThreadSync(1_100_000_000L, 1_000_000_000L))
         assertTrue(
@@ -36,5 +50,9 @@ class DisplayPerfHintTest {
                 1_000_000_000L,
             ),
         )
+
+        assertTrue(DisplayPerfHintMath.canRetrySessionCreate(0))
+        assertTrue(DisplayPerfHintMath.canRetrySessionCreate(DisplayPerfHintMath.MAX_CREATE_FAILURES - 1))
+        assertFalse(DisplayPerfHintMath.canRetrySessionCreate(DisplayPerfHintMath.MAX_CREATE_FAILURES))
     }
 }

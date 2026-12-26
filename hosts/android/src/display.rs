@@ -20,9 +20,10 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
@@ -369,6 +370,7 @@ struct PendingAttach {
 struct PendingVsync {
     timestamp_ms: u32,
     frame_time_ns: i64,
+    dispatched_at: Instant,
 }
 
 #[derive(Default)]
@@ -377,6 +379,7 @@ struct RenderState {
     pending_vsync: Option<PendingVsync>,
     vsync_phase: vsync_phase::VsyncPhaseTracker,
     dirty: bool,
+    pending_activity: bool,
     surface_attached: bool,
     stop: bool,
 }
@@ -395,6 +398,8 @@ struct DisplayShared {
     options: RenderOptions,
     listener: Mutex<Option<GlobalRef>>,
     frame_requested: AtomicBool,
+    render_pending: AtomicBool,
+    last_work_duration_ns: AtomicI64,
     gles_tid: AtomicI32,
     metrics: Mutex<SurfaceMetrics>,
     render: Mutex<RenderState>,
@@ -488,6 +493,7 @@ impl DisplaySink for AndroidDisplaySink {
         let attached = {
             let mut st = lock_unpoisoned(&self.shared.render);
             st.dirty = true;
+            st.pending_activity = true;
             if st.surface_attached && !st.stop {
                 // Wake `appine-gles` immediately so dirty `wl_shm` textures upload before the
                 // next Choreographer VSync instead of stalling post-VSync.
@@ -499,7 +505,11 @@ impl DisplaySink for AndroidDisplaySink {
     }
 
     fn request_vsync(&self) {
-        let attached = lock_unpoisoned(&self.shared.render).surface_attached;
+        let attached = {
+            let mut st = lock_unpoisoned(&self.shared.render);
+            st.pending_activity = true;
+            st.surface_attached
+        };
         self.schedule_vsync(attached);
     }
 
@@ -549,6 +559,8 @@ impl AndroidDisplay {
             options,
             listener: Mutex::new(None),
             frame_requested: AtomicBool::new(false),
+            render_pending: AtomicBool::new(false),
+            last_work_duration_ns: AtomicI64::new(0),
             gles_tid: AtomicI32::new(0),
             metrics: Mutex::new(SurfaceMetrics::default()),
             render: Mutex::new(RenderState::default()),
@@ -618,6 +630,7 @@ impl AndroidDisplay {
                 height_px: h as u32,
             });
             st.dirty = true;
+            st.pending_activity = true;
             st.surface_attached = true;
             st.stop = false;
             self.shared.render_cv.notify_one();
@@ -634,6 +647,7 @@ impl AndroidDisplay {
                     eprintln!("appine-gles: failed to spawn render thread: {e}");
                     let mut st = lock_unpoisoned(&self.shared.render);
                     st.pending_attach = None;
+                    st.pending_activity = false;
                     st.surface_attached = false;
                     drop(st);
                     self.compositor.set_presenting(false);
@@ -661,17 +675,19 @@ impl AndroidDisplay {
     }
 
     fn on_vsync_inner(&self, frame_time_ns: i64, allow_keepalive: bool) -> bool {
-        let has_wayland_work = allow_keepalive
-            && (self.compositor.presentation_pending()
-                || self.compositor.has_pending_frame_callbacks());
+        let has_wayland_work = allow_keepalive && self.compositor.has_vsync_work();
         let mut st = lock_unpoisoned(&self.shared.render);
         if !st.surface_attached || st.stop {
+            st.pending_activity = false;
             st.vsync_phase.reset_keepalive();
             self.shared.frame_requested.store(false, Ordering::Release);
             return false;
         }
+        st.vsync_phase.record_vsync();
+        let had_activity = std::mem::take(&mut st.pending_activity);
+        let render_pending = self.shared.render_pending.load(Ordering::Acquire);
         let keep_armed = if allow_keepalive {
-            let active = st.dirty || has_wayland_work;
+            let active = st.dirty || had_activity || render_pending || has_wayland_work;
             st.vsync_phase.should_keep_armed(active)
         } else {
             st.vsync_phase.reset_keepalive();
@@ -681,8 +697,9 @@ impl AndroidDisplay {
             .frame_requested
             .store(keep_armed, Ordering::Release);
         st.pending_vsync = Some(PendingVsync {
-            timestamp_ms: ((frame_time_ns / 1_000_000) as u64) as u32,
+            timestamp_ms: ((frame_time_ns.max(0) as u64) / 1_000_000) as u32,
             frame_time_ns,
+            dispatched_at: Instant::now(),
         });
         self.shared.render_cv.notify_one();
         keep_armed
@@ -702,6 +719,12 @@ impl AndroidDisplay {
             tids.push(wl);
         }
         tids
+    }
+
+    /// Drains and returns the latest completed render frame work duration in nanoseconds (`0` when
+    /// no frame completed since the previous query), for Android ADPF reporting.
+    pub fn take_work_duration_ns(&self) -> i64 {
+        self.shared.last_work_duration_ns.swap(0, Ordering::AcqRel)
     }
 
     /// Updates manual scale override (`<= 0.0` = Auto) and reconfigures output & toplevels.
@@ -850,6 +873,7 @@ impl AndroidDisplay {
                 st.surface_attached = false;
                 st.stop = true;
                 st.pending_vsync = None;
+                st.pending_activity = false;
                 st.vsync_phase.reset_keepalive();
                 st.pending_attach = None;
                 self.shared.render_cv.notify_all();
@@ -860,6 +884,10 @@ impl AndroidDisplay {
         if let Some(h) = handle {
             let _ = h.join();
         }
+        self.shared.render_pending.store(false, Ordering::Release);
+        self.shared
+            .last_work_duration_ns
+            .store(0, Ordering::Release);
         // Nothing reaches the screen until the next attach.
         self.compositor.set_presenting(false);
     }
@@ -1971,12 +1999,16 @@ unsafe fn create_fallback_cursor_texture() -> GLuint {
 }
 
 fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
+    // Cap accumulated pre-VSync upload work so repeated commits while paused cannot overflow.
+    const MAX_PRE_VSYNC_WORK_NS: u64 = 1_000_000_000;
+
     // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     if tid > 0 {
         shared.gles_tid.store(tid, Ordering::Release);
     }
     let mut renderer: Option<GlRenderer> = None;
+    let mut pre_vsync_work_ns: u64 = 0;
 
     loop {
         // Pending dma-buf fences or copies: wake on our own to release or retry them.
@@ -2036,6 +2068,8 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
 
         let vsync_ms = vsync.map(|v| v.timestamp_ms);
         let Some(r) = &mut renderer else {
+            pre_vsync_work_ns = 0;
+            shared.render_pending.store(false, Ordering::Release);
             if let Some(ts) = vsync_ms {
                 compositor.on_vsync(ts);
             }
@@ -2053,9 +2087,10 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                 || r.imports_retrying()
                 || compositor.presentation_pending()
             {
+                let frame_start = vsync.map_or_else(Instant::now, |v| v.dispatched_at);
                 let snapshot = compositor.snapshot();
                 let shown = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
-                if !r.imports_retrying() {
+                if !r.imports_retrying() && compositor.presentation_pending() {
                     let present_time = shown.then(|| {
                         let candidate_ns = vsync
                             .map(|v| v.frame_time_ns)
@@ -2073,6 +2108,18 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                     });
                     compositor.frame_presented(snapshot.commit_seq, present_time);
                 }
+                let work_ns = pre_vsync_work_ns
+                    .saturating_add(frame_start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+                    .min(i64::MAX as u64) as i64;
+                pre_vsync_work_ns = 0;
+                if work_ns > 0 {
+                    shared
+                        .last_work_duration_ns
+                        .fetch_max(work_ns, Ordering::AcqRel);
+                }
+                shared
+                    .render_pending
+                    .store(r.needs_present || r.imports_retrying(), Ordering::Release);
             } else if let Some(ts) = vsync_ms {
                 // Pure callback-only VSync with no visual changes: flush any completed copy acks
                 // and skip snapshot, GL draw, and eglSwapBuffers completely.
@@ -2086,10 +2133,26 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
         } else if dirty {
             // Eager pre-VSync upload: transfer dirty wl_shm rects into GL textures and release
             // wl_buffers while waiting for Choreographer VSync to composite and swap.
+            let start = Instant::now();
             let snapshot = compositor.snapshot();
             r.prepare_snapshot(&compositor, &snapshot);
+            pre_vsync_work_ns = pre_vsync_work_ns
+                .saturating_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+                .min(MAX_PRE_VSYNC_WORK_NS);
+            shared
+                .render_pending
+                .store(r.needs_present || r.imports_retrying(), Ordering::Release);
         } else if poll {
+            let start = Instant::now();
             r.service_imports(&compositor, &shared);
+            if r.needs_present || r.imports_retrying() {
+                pre_vsync_work_ns = pre_vsync_work_ns
+                    .saturating_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+                    .min(MAX_PRE_VSYNC_WORK_NS);
+            }
+            shared
+                .render_pending
+                .store(r.needs_present || r.imports_retrying(), Ordering::Release);
         }
     }
 
@@ -2097,6 +2160,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
         r.finish_imports(&compositor);
     }
     drop(renderer);
+    shared.render_pending.store(false, Ordering::Release);
     shared.gles_tid.store(0, Ordering::Release);
 }
 

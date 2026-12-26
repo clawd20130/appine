@@ -296,6 +296,13 @@ internal object Native {
     @JvmStatic
     external fun displayPerfThreadIds(machine: Long): IntArray?
 
+    /**
+     * Drains and returns the latest completed render frame work duration in nanoseconds (`0` when
+     * no frame completed since the last query), for Android ADPF work-duration reporting.
+     */
+    @JvmStatic
+    external fun displayTakeWorkDurationNanos(machine: Long): Long
+
     /** Updates display scaling (`<= 0f` = Auto) and reconfigures outputs and windows. */
     @JvmStatic
     external fun displaySetScale(machine: Long, scaleOverride: Float)

@@ -155,15 +155,17 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         val m = attachedMachine
         if (!resumed || m == 0L || Privacy.locked(this)) return
         val hint = perfHintSession
-        if (hint != null && hint.shouldSyncThreads(frameTimeNanos)) {
-            hint.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
+        if (hint != null) {
+            if (hint.shouldSyncThreads(frameTimeNanos)) {
+                hint.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
+            }
+            if (hint.isActive) {
+                hint.reportWorkDuration(Native.displayTakeWorkDurationNanos(m))
+            }
         }
         val keepArmed = Native.displayVsyncNanos(m, frameTimeNanos)
         if (keepArmed) {
-            hint?.reportActiveVsync(frameTimeNanos)
             scheduleVsync()
-        } else {
-            hint?.resetFrameTiming()
         }
     }
 
@@ -666,6 +668,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             return
         }
         if (attachedMachine != 0L && attachedMachine != m) {
+            perfHintSession?.close()
             Native.displayDetachSurface(attachedMachine)
             attachedMachine = 0L
         }
@@ -711,7 +714,6 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         if (!vsyncPosted) return
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         vsyncPosted = false
-        perfHintSession?.resetFrameTiming()
     }
 
     // ---- Soft keyboard ----

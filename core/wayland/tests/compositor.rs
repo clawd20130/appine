@@ -4171,6 +4171,7 @@ fn has_pending_frame_callbacks_tracks_only_visible_mapped_surfaces() {
         !comp.has_pending_frame_callbacks(),
         "hidden background window must not keep VSync armed"
     );
+    assert!(!comp.has_vsync_work());
 
     // Queue a frame callback on the visible foreground window.
     let cb_fg = c.alloc_id();
@@ -4180,11 +4181,32 @@ fn has_pending_frame_callbacks_tracks_only_visible_mapped_surfaces() {
     c.send(WireEncoder::new(fg_surf, wl_surface::REQ_COMMIT));
     let _ = c.roundtrip();
     assert!(comp.has_pending_frame_callbacks());
+    assert!(comp.has_vsync_work());
 
     comp.on_vsync(16);
     assert!(!comp.has_pending_frame_callbacks());
+    assert!(!comp.has_vsync_work());
 
+    // Presentation feedback also counts as VSync work even without frame callbacks.
+    comp.set_presenting(true);
+    let fb = c.alloc_id();
+    let mut preq = WireEncoder::new(g.presentation, wp_presentation::REQ_FEEDBACK);
+    preq.u32(fg_surf).u32(fb);
+    c.send(preq);
+    c.send(WireEncoder::new(fg_surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(!comp.has_pending_frame_callbacks());
+    assert!(comp.has_vsync_work());
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime::from_nanos(16_000_000, 1)),
+    );
+    assert!(!comp.has_vsync_work());
+
+    // Worker TID is exposed while running and cleared on stop.
+    assert!(comp.worker_tid().is_some_and(|tid| tid > 0));
     comp.stop();
+    assert_eq!(comp.worker_tid(), None);
 }
 
 #[test]

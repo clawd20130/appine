@@ -3,19 +3,35 @@ pub const IDLE_VSYNC_KEEPALIVE: u8 = 3;
 
 #[derive(Debug, Default)]
 pub struct VsyncPhaseTracker {
-    seq: u64,
+    vsync_seq: u64,
+    presented_seq: u64,
     last_ts_ns: i64,
     idle_ticks_remaining: u8,
 }
 
 impl VsyncPhaseTracker {
+    /// Advances the monotonic hardware VSync counter on each Choreographer tick.
+    pub fn record_vsync(&mut self) {
+        self.vsync_seq = self.vsync_seq.wrapping_add(1);
+    }
+
     /// Computes a strictly monotonic `CLOCK_MONOTONIC` presentation timestamp (in nanoseconds) and
-    /// the next monotonic sequence counter for `wp_presentation_feedback`.
+    /// monotonic sequence counter for `wp_presentation_feedback`.
     ///
     /// Reports Choreographer's actual hardware VSync `frame_time_ns` (`<= now`), clamped so
-    /// alternating VSync-driven and `dirty`-driven renders never move backwards in time.
+    /// alternating VSync-driven and non-VSync renders never move backwards in time. The sequence
+    /// counter tracks [`Self::record_vsync`] across idle ticks while still advancing strictly
+    /// monotonically if a non-VSync presentation occurs between ticks.
     pub fn next_presentation(&mut self, candidate_ns: i64) -> (i64, u64) {
-        self.seq = self.seq.wrapping_add(1);
+        let next_seq = self.presented_seq.wrapping_add(1);
+        let seq = if self.vsync_seq.wrapping_sub(next_seq) < (1u64 << 63) {
+            self.vsync_seq
+        } else {
+            self.vsync_seq = next_seq;
+            next_seq
+        };
+        self.presented_seq = seq;
+
         let ts = if candidate_ns > 0 {
             let clamped = if self.last_ts_ns > 0 && candidate_ns <= self.last_ts_ns {
                 self.last_ts_ns.saturating_add(1)
@@ -24,10 +40,13 @@ impl VsyncPhaseTracker {
             };
             self.last_ts_ns = clamped;
             clamped
+        } else if self.last_ts_ns > 0 {
+            self.last_ts_ns = self.last_ts_ns.saturating_add(1);
+            self.last_ts_ns
         } else {
             0
         };
-        (ts, self.seq)
+        (ts, seq)
     }
 
     /// Updates the idle keepalive budget and returns whether the VSync source should stay armed.

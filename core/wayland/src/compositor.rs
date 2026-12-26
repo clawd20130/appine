@@ -161,13 +161,9 @@ impl Compositor {
             .name("appine-wayland".to_owned())
             .spawn(move || {
                 appine_hal::set_thread_name("appine-wayland");
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                {
-                    // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
-                    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
-                    if tid > 0 {
-                        thread_inner.worker_tid.store(tid, Ordering::Release);
-                    }
+                let tid = appine_hal::gettid();
+                if tid > 0 {
+                    thread_inner.worker_tid.store(tid, Ordering::Release);
                 }
                 block_sigpipe_on_thread();
                 loop {
@@ -289,10 +285,18 @@ impl Compositor {
         lock_unpoisoned(&self.inner.state).presentation_pending()
     }
 
-    /// Returns whether any committed surface has queued `wl_surface.frame` callbacks waiting for
-    /// the next VSync tick.
+    /// Returns whether any committed visible mapped surface has queued `wl_surface.frame`
+    /// callbacks waiting for the next VSync tick.
     pub fn has_pending_frame_callbacks(&self) -> bool {
         lock_unpoisoned(&self.inner.state).has_pending_frame_callbacks()
+    }
+
+    /// Returns whether any committed surface has pending `wp_presentation_feedback` or visible
+    /// queued `wl_surface.frame` callbacks waiting for the next VSync tick, under a single state
+    /// lock acquisition.
+    pub fn has_vsync_work(&self) -> bool {
+        let state = lock_unpoisoned(&self.inner.state);
+        state.presentation_pending() || state.has_pending_frame_callbacks()
     }
 
     /// Returns the Linux/Android thread ID (`gettid`) of the `appine-wayland` protocol worker

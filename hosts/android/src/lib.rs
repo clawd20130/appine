@@ -1319,6 +1319,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayPerfThreadIds<'
     })
 }
 
+/// Drains and returns the latest completed display render work duration in nanoseconds (`0` when
+/// no frame completed since the last query), for Android ADPF reporting.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayTakeWorkDurationNanos<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jlong {
+    guarded!("Native.displayTakeWorkDurationNanos", 0, {
+        display_of(handle)
+            .map(|d| d.take_work_duration_ns())
+            .unwrap_or(0)
+    })
+}
+
 /// Updates the display scale override (`<= 0` for Auto) and reconfigures outputs and windows.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetScale<'l>(

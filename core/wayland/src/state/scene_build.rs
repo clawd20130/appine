@@ -374,13 +374,90 @@ impl CompositorState {
         })
     }
 
-    pub(crate) fn has_pending_frame_callbacks(&self) -> bool {
-        self.visible_surface_keys().into_iter().any(|skey| {
-            self.clients
-                .get(&skey.client_id)
-                .and_then(|c| c.surfaces.get(&skey.surface_id))
-                .is_some_and(|s| s.is_mapped() && !s.committed.frame_callbacks.is_empty())
+    fn surface_tree_has_pending_frame_callbacks(
+        client: &ClientState,
+        surface_id: u32,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_SUBSURFACE_DEPTH {
+            return false;
+        }
+        let Some(surf) = client.surfaces.get(&surface_id) else {
+            return false;
+        };
+        if surf.is_mapped() && !surf.committed.frame_callbacks.is_empty() {
+            return true;
+        }
+        surf.subsurfaces_below
+            .iter()
+            .chain(surf.subsurfaces_above.iter())
+            .any(|&child_id| {
+                Self::surface_tree_has_pending_frame_callbacks(client, child_id, depth + 1)
+            })
+    }
+
+    fn popup_tree_has_pending_frame_callbacks(
+        client: &ClientState,
+        parent_xdg_id: u32,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_POPUP_DEPTH {
+            return false;
+        }
+        client.popups.values().any(|p| {
+            p.mapped
+                && p.parent_xdg_surface_id == parent_xdg_id
+                && (Self::surface_tree_has_pending_frame_callbacks(client, p.surface_id, 0)
+                    || Self::popup_tree_has_pending_frame_callbacks(
+                        client,
+                        p.xdg_surface_id,
+                        depth + 1,
+                    ))
         })
+    }
+
+    pub(crate) fn has_pending_frame_callbacks(&self) -> bool {
+        let Some(root) = self.active_root_window() else {
+            return false;
+        };
+
+        if let Some(client) = self.clients.get(&root.client_id)
+            && (Self::surface_tree_has_pending_frame_callbacks(client, root.surface_id, 0)
+                || Self::popup_tree_has_pending_frame_callbacks(client, root.xdg_surface_id, 0))
+        {
+            return true;
+        }
+
+        for &w in &self.window_stack {
+            if w.window_id == root.window_id || w.client_id != root.client_id {
+                continue;
+            }
+            let Some(client) = self.clients.get(&w.client_id) else {
+                continue;
+            };
+            if !is_dialog_of(client, w.toplevel_id, root.toplevel_id) {
+                continue;
+            }
+            if Self::surface_tree_has_pending_frame_callbacks(client, w.surface_id, 0)
+                || Self::popup_tree_has_pending_frame_callbacks(client, w.xdg_surface_id, 0)
+            {
+                return true;
+            }
+        }
+
+        if self.cursor_visible
+            && let Some(cur) = self.cursor
+            && let Some(client) = self.clients.get(&cur.client_id)
+            && client
+                .surfaces
+                .get(&cur.surface_id)
+                .is_some_and(|s| s.is_mapped())
+            && Self::surface_tree_has_pending_frame_callbacks(client, cur.surface_id, 0)
+        {
+            return true;
+        }
+
+        false
     }
 
     pub(crate) fn report_shm_error(
