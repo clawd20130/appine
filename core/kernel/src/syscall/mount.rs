@@ -276,6 +276,9 @@ fn create_mount(
             (layers, (cred.fsuid, cred.fsgid), pins),
             options,
         );
+        cx.shared
+            .ovl_stat()
+            .sync_pinned_tmpfs(vfs.overlay().pinned());
         new_superblock(&vfs, id, sb, &sb_owner);
         propagate(cx, &vfs, id, &targets);
         return Ok(id);
@@ -1626,7 +1629,10 @@ fn waits_on_files_only(nr: u64) -> bool {
 
 fn collect_now(k: &crate::kernel::Kernel, vfs: &Vfs) {
     match try_in_use(k, true) {
-        Some(used) => vfs.collect(&used),
+        Some(used) => {
+            vfs.collect(&used);
+            k.ovl_stat().sync_pinned_tmpfs(vfs.overlay().pinned());
+        }
         // Something is borrowed (not expected between syscalls): retry on the next pass on any
         // thread
         None => vfs.defer_collect(),

@@ -238,6 +238,7 @@ fn write(
         cx.set_cred(root_fs);
         old
     });
+    let _ovl_guard = cx.shared.ovl_mutation_guard();
     let res = match create_core_file(cx, name, need_suid_safe) {
         Ok(file) => {
             let mut w = CoreWriter {

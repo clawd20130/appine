@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 9 confirmed, 1 partial patched)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `guest.rs` adds Tier 3 fork/unmap race test and shares freestanding PIE helper and empty-rootfs setup)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `guest.rs` adds Tier 3 `SIGSEGV` `SA_NODEFER` fault-exit test with invalid `clear_child_tid`)
 
 ## Responsibilities
 
@@ -23,7 +23,7 @@ Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `
 ## Public entry points
 
 - Binary `appine-run [options] [--] <program> [args...]`, `--rootfs <dir> --import <tar.gz>`, `--rootfs <dir> --export <tar.gz>` (`--tier 0|1|2|3`, `--native-guest <path>` valid only with `--tier 3`, `--env`, `--pty`/`--no-pty`, `--memory-limit`, `--low-port-offset`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`, `--version` printing AGPLv3+ notice).
-- Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` plus 8 `linux`/`aarch64`-gated suites (`audio` 5, `bench` 1, `display` 2, `gpu` 2, `guest` 53, `rootfs` 75, `wayland` 1, `wayland_apps` 4).
+- Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` plus 8 `linux`/`aarch64`-gated suites (`audio` 5, `bench` 1, `display` 2, `gpu` 2, `guest` 54, `rootfs` 75, `wayland` 1, `wayland_apps` 4).
 
 ## Data flow / lifecycle
 
@@ -35,7 +35,7 @@ Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `
 
 ### Cargo integration suites (`hosts/cli/tests/*.rs`)
 
-- `guest.rs` (53): compiles `tests/guest/*.S` (`cc -nostdlib -static -no-pie`) and `*.c` (`musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`), testing Tier 0/1/3 flags (`--native-guest` validation, `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, and `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps` sharing `compile_freestanding_pie`/`build_native_guest_helper` to build `core/kernel/native_guest/{guest.c,guest_asm.S}` with `$CC`/`cc`/`clang` and verify `< 256 GiB` execution, `getpid`/`getppid`, native `fork`+`wait`, concurrent `ExecMemfdCache`/tracked-unmap fork ordering, and `APPINE_NATIVE_EXEC=0` DBT fallback), ELF/faults, `churn`/`posix`/`threads`/`net*`/`jit` (`DC CVAP`/`DC CVADP` faults), stdio, `store_relatime`, `overlay_*`, `ptrace_fuse`, `fuse_mm_fixes`, and debug-assertion hooks (`bugs`, `clockjump`, `sockfilter`, `bkl_watchdog_*`, `bkl_stall_reaches_the_host`).
+- `guest.rs` (54): compiles `tests/guest/*.S` (`cc -nostdlib -static -no-pie`) and `*.c` (`musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`), testing Tier 0/1/3 flags (`--native-guest` validation, `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps`, and `tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent` sharing `compile_freestanding_pie`/`build_native_guest_helper` to build `core/kernel/native_guest/{guest.c,guest_asm.S}` with `$CC`/`cc`/`clang` and verify `< 256 GiB` execution, `getpid`/`getppid`, native `fork`+`wait`, concurrent `ExecMemfdCache`/tracked-unmap fork ordering, `SA_NODEFER` `fault_recover_pc` survival on `CLONE_VM` child faults, and `APPINE_NATIVE_EXEC=0` DBT fallback), ELF/faults, `churn`/`posix`/`threads`/`net*`/`jit` (`DC CVAP`/`DC CVADP` faults), stdio, `store_relatime`, `overlay_*`, `ptrace_fuse`, `fuse_mm_fixes`, and debug-assertion hooks (`bugs`, `clockjump`, `sockfilter`, `bkl_watchdog_*`, `bkl_stall_reaches_the_host`).
 - `rootfs.rs` (75): shares an imported Alpine store covering busybox, `uname` (`6.12.0-appine`), coredumps, `waits`/`tiocsti`/`linux612`/sysctls/`dmesg`/`ioprio`/`traffic`/`reflink`/`crashlog`, `Machine` multi-console/password/`--init`/low-ports/OOM/`browse_changing` + `hostclone`, backup `--export`/`--import`, Tier 1 code-cache sharing, PTY `Interactive`, and `APPINE_NETWORK_TESTS=1`.
 - `audio.rs` (5), `display.rs` (2), `gpu.rs` (2: `prime_is_absent_with_the_dmabuf_switch_off`, `prime_and_dma_bufs_with_the_dmabuf_switch_on`, compiling `tests/guest/prime.c` statically with `musl-gcc` on Tier 0 and Tier 1 against `Machine::start_with_devices` with `FakeRenderer`'s `dmabuf` switch off/on and asserting zero kills and zero leaked `Live::resources`/`Live::buffers`), `wayland.rs` (1), `wayland_apps.rs` (4, `APPINE_REQUIRE_WAYLAND_APPS=1` for `weston-simple-shm`, `wl-copy`/`wl-paste`, `foot`, and rootful `Xwayland` with embedded `appine-x11.sh`), and `bench.rs` (1, comparing `appine_bench::PROGRAMS` across native/Tier 0/1).
 

@@ -132,6 +132,62 @@ const MAX_CHANGED_DIRS: usize = 256;
 /// fdatasynced; beyond that the whole filesystem is syncfsed once ([`Store::flush_replaced`]).
 const FLUSH_EACH: usize = 16;
 
+const HOST_WRITER_ACTIVE_BITS: u32 = 20;
+const HOST_WRITER_ACTIVE_MASK: u64 = (1u64 << HOST_WRITER_ACTIVE_BITS) - 1;
+const HOST_WRITER_EPOCH_STEP: u64 = 1u64 << HOST_WRITER_ACTIVE_BITS;
+
+/// Per-store packed atomic host-writer counter and monotonic invalidation epoch, shared by all
+/// [`Store`] handles opened against the same `store_id` (including short-lived Files app
+/// handles in [`crate::vfs::browse`]).
+///
+/// Packing both fields into one `AtomicU64` (`(epoch << 20) | active_writers`) prevents split-load
+/// races where a reader observes an old epoch before a full `host_opened`/`host_closed` cycle and
+/// then observes `active == 0` afterward.
+pub(crate) struct HostWriterState {
+    state: AtomicU64,
+}
+
+impl HostWriterState {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn enter(&self) {
+        let prev = self
+            .state
+            .fetch_add(HOST_WRITER_EPOCH_STEP + 1, Ordering::AcqRel);
+        debug_assert!((prev & HOST_WRITER_ACTIVE_MASK) < HOST_WRITER_ACTIVE_MASK);
+    }
+
+    #[inline]
+    pub(crate) fn leave(&self) {
+        let prev = self
+            .state
+            .fetch_add(HOST_WRITER_EPOCH_STEP - 1, Ordering::AcqRel);
+        debug_assert!((prev & HOST_WRITER_ACTIVE_MASK) > 0);
+    }
+
+    /// Advances the cross-connection invalidation epoch without changing `active_writers`,
+    /// ensuring peer `Machine`s and live `OverlayStatCache` readers observe shared-store commits,
+    /// `write_file*`, and host-object writes/truncations.
+    #[inline]
+    pub(crate) fn bump(&self) {
+        self.state
+            .fetch_add(HOST_WRITER_EPOCH_STEP, Ordering::AcqRel);
+    }
+
+    /// Returns `Some(epoch)` when no host writer is currently open on this store, or `None` while
+    /// any host writer is active.
+    #[inline]
+    pub(crate) fn idle_epoch(&self) -> Option<u64> {
+        let s = self.state.load(Ordering::Acquire);
+        (s & HOST_WRITER_ACTIVE_MASK == 0).then_some(s >> HOST_WRITER_ACTIVE_BITS)
+    }
+}
+
 /// Objects the host side (the Files app) has handed out for writing ([`Store::host_opened`]): the
 /// store they are in (its `objects` directory's device and inode), the object, and the path the
 /// file was opened by. The other side writes such an object directly, so no other file may come
@@ -144,8 +200,29 @@ static HOST_WRITERS: Mutex<Vec<HostWriter>> = Mutex::new(Vec::new());
 /// Number of entries currently in [`HOST_WRITERS`], checked on the read path without locking.
 static HOST_WRITERS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// One entry of [`HOST_WRITERS`]: the store's identity, the object, the path.
-type HostWriter = ((u64, u64), Ino, Vec<u8>);
+type HostWriterStateMap = HashMap<(u64, u64), std::sync::Weak<HostWriterState>>;
+
+/// Weak registry of per-`store_id` [`HostWriterState`]s so independent stores never interfere
+/// with one another while live `Store` and short-lived `browse` handles share one state.
+static HOST_WRITER_STATES: Mutex<Option<HostWriterStateMap>> = Mutex::new(None);
+
+fn host_writer_state_for(store_id: (u64, u64)) -> Arc<HostWriterState> {
+    let mut guard = HOST_WRITER_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&store_id).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, w| w.strong_count() > 0);
+    let state = Arc::new(HostWriterState::new());
+    map.insert(store_id, Arc::downgrade(&state));
+    state
+}
+
+/// One entry of [`HOST_WRITERS`]: the store's identity, the object, the path, and the pinned
+/// per-store [`HostWriterState`].
+type HostWriter = ((u64, u64), Ino, Vec<u8>, Arc<HostWriterState>);
 
 /// The times [`Store::set_times`] sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +620,8 @@ pub struct Store {
     /// object's mtime/ctime can advance via dirty-page writeback without a syscall into the store.
     /// Kept outside [`Cache`] because a mapping outlives cache clears.
     writable_maps: RefCell<HashSet<Ino>>,
+    /// Per-`store_id` host-writer count and epoch shared across connections to this store.
+    host_writers: Arc<HostWriterState>,
     /// Inodes whose backing or held state changed on this connection. Rollback or the
     /// size cap can discard this history (`None`), forcing reconciliation on every pin.
     changed_backings: RefCell<Option<HashSet<Ino>>>,
@@ -1011,6 +1090,7 @@ impl Store {
             waker: RefCell::new(None),
             fills: RefCell::default(),
             writable_maps: RefCell::default(),
+            host_writers: host_writer_state_for(store_id),
             changed_backings: RefCell::new(Some(HashSet::new())),
             pending_release: RefCell::default(),
             mapped_ephemeral: RefCell::default(),
@@ -1602,6 +1682,12 @@ impl Store {
         Ok(self.data(ino)?.held.is_some())
     }
 
+    /// Per-store lock-free host-writer counter and invalidation epoch.
+    #[inline]
+    pub(crate) fn host_writer_state(&self) -> &Arc<HostWriterState> {
+        &self.host_writers
+    }
+
     /// The host handed regular file `ino`'s object out for writing, opened by `path`
     /// ([`HOST_WRITERS`]).
     pub fn host_opened(&self, ino: Ino, path: &[u8]) -> Result<(), Errno> {
@@ -1609,9 +1695,15 @@ impl Store {
             return Ok(());
         }
         self.clear_persisted_object_stat(ino, true)?;
-        let entry = (self.store_id, self.data(ino)?.object, path.to_vec());
+        let entry = (
+            self.store_id,
+            self.data(ino)?.object,
+            path.to_vec(),
+            self.host_writers.clone(),
+        );
         let mut writers = HOST_WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
         writers.push(entry);
+        self.host_writers.enter();
         HOST_WRITERS_COUNT.store(writers.len(), Ordering::SeqCst);
         drop(writers);
         self.object_modified(ino);
@@ -1623,9 +1715,10 @@ impl Store {
         let mut writers = HOST_WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = writers
             .iter()
-            .position(|(s, _, p)| *s == self.store_id && p == path)
+            .position(|(s, _, p, _)| *s == self.store_id && p == path)
         {
-            writers.remove(i);
+            let (_, _, _, state) = writers.remove(i);
+            state.leave();
             HOST_WRITERS_COUNT.store(writers.len(), Ordering::SeqCst);
         }
     }
@@ -1645,7 +1738,7 @@ impl Store {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|(s, o, _)| *s == self.store_id && *o == object))
+            .any(|(s, o, _, _)| *s == self.store_id && *o == object))
     }
 
     /// Whether the Files app currently holds any host object in this store open for writing.
@@ -3559,12 +3652,13 @@ impl Store {
     }
 
     /// An ordinary access changes only guest atime. Explicit utimens calls also change ctime.
+    /// Returns `Ok(true)` when guest atime was actually updated.
     pub(crate) fn accessed(
         &self,
         ino: Ino,
         file: Option<&File>,
         relatime: bool,
-    ) -> Result<(), Errno> {
+    ) -> Result<bool, Errno> {
         const DAY_NS: i64 = 86_400 * 1_000_000_000;
         let relatime_due = |atime: i64, mtime: i64, ctime: i64, now: i64| {
             atime <= mtime || atime <= ctime || now.saturating_sub(atime) >= DAY_NS
@@ -3572,7 +3666,7 @@ impl Store {
         let now = now_ns();
         if self.is_ephemeral(ino) {
             if self.flags(ino)? & inode_flags::NOATIME != 0 {
-                return Ok(());
+                return Ok(false);
             }
             if relatime {
                 let st = match file {
@@ -3580,19 +3674,20 @@ impl Store {
                     None => self.stat(ino)?,
                 };
                 if !relatime_due(st.atime_ns, st.mtime_ns, st.ctime_ns, now) {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
-            return self.transaction(|s| {
+            self.transaction(|s| {
                 s.ephemeral.borrow_mut().edit_stat(ino)?.atime_ns = now;
                 Ok(())
-            });
+            })?;
+            return Ok(true);
         }
         if relatime && self.relatime_is_fresh(ino, now, DAY_NS) {
-            return Ok(());
+            return Ok(false);
         }
         if self.flags(ino)? & inode_flags::NOATIME != 0 {
-            return Ok(());
+            return Ok(false);
         }
         let before_users = self.meta.commits.users_state();
         // Avoid a write transaction for most reads. When due, check again under the write lock.
@@ -3600,12 +3695,12 @@ impl Store {
             let (atime, mtime, ctime) = self.inode_times(ino, file)?;
             if !relatime_due(atime, mtime, ctime, now) {
                 self.record_relatime_fresh(ino, atime, before_users);
-                return Ok(());
+                return Ok(false);
             }
         }
-        let fresh = self.statement(|s| {
+        let (changed, fresh) = self.statement(|s| {
             if s.flags(ino)? & inode_flags::NOATIME != 0 {
-                return Ok(None);
+                return Ok((false, None));
             }
             let now = if file.is_some() {
                 s.filesystem_now()?
@@ -3614,21 +3709,21 @@ impl Store {
             };
             if !relatime {
                 s.store_atime(ino, now, false, false)?;
-                return Ok(None);
+                return Ok((true, None));
             }
             let (atime, mtime, ctime) = s.inode_times(ino, file)?;
-            let atime = if relatime_due(atime, mtime, ctime, now) {
+            let (updated, atime) = if relatime_due(atime, mtime, ctime, now) {
                 s.store_atime(ino, now, false, false)?;
-                now
+                (true, now)
             } else {
-                atime
+                (false, atime)
             };
-            Ok((atime > mtime && atime > ctime).then_some(atime))
+            Ok((updated, (atime > mtime && atime > ctime).then_some(atime)))
         })?;
         if let Some(atime) = fresh {
             self.record_relatime_fresh(ino, atime, before_users);
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Returns `(atime_ns, mtime_ns, ctime_ns)` for `ino` without cloning [`Stat`] or stat-ing
@@ -4086,6 +4181,9 @@ impl Store {
         // for deletion: the thread judges by the counter whether this commit is durable
         // ([`Meta::sync_metadata`])
         let before = self.meta.commits.bump();
+        if self.meta.commits.active_users() > 1 {
+            self.host_writers.bump();
+        }
         let id = before + 1;
         if self.last_seen_commit.replace(id) != before {
             self.meta_commits_floor.set(before);
@@ -4416,6 +4514,9 @@ impl Store {
             return;
         }
         self.mark_dirty_object(ino);
+        if self.meta.commits.active_users() > 1 {
+            self.host_writers.bump();
+        }
         self.meta.note_mutation();
         if self.cached(|c| c.row(ino).is_some_and(|(_, d)| d.obj_stat.is_some())) {
             let _ = self.clear_persisted_object_stat(ino, false);
@@ -4907,7 +5008,9 @@ impl Store {
     /// transaction before taking guest kernel locks, then clip their page tables before ftruncate.
     pub(crate) fn truncate_host_object(&self, file: &File) -> Result<(), Errno> {
         self.commit()?;
-        crate::machine::truncate_host_object(self.objects.parent().unwrap(), file)
+        let res = crate::machine::truncate_host_object(self.objects.parent().unwrap(), file);
+        self.host_writers.bump();
+        res
     }
 
     /// Truncates a regular file.
@@ -6179,7 +6282,7 @@ fn has_host_writers(store_id: (u64, u64)) -> bool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|(s, _, _)| *s == store_id)
+            .any(|(s, _, _, _)| *s == store_id)
 }
 
 fn stat_object(objects_dir: &OwnedFd, object: Ino) -> Result<ObjectStat, Errno> {

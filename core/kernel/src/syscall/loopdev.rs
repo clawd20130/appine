@@ -881,14 +881,20 @@ fn add_node(cx: &Cx<'_>, n: u32) {
         return;
     };
     let name = format!("loop{n}");
-    let _ = vfs.store().mknod(
-        dir,
-        name.as_bytes(),
-        mode::S_IFBLK | 0o660,
-        rdev(LOOP_MAJOR, n),
-        0,
-        DISK_GID,
-    );
+    if vfs
+        .store()
+        .mknod(
+            dir,
+            name.as_bytes(),
+            mode::S_IFBLK | 0o660,
+            rdev(LOOP_MAJOR, n),
+            0,
+            DISK_GID,
+        )
+        .is_ok()
+    {
+        cx.shared.invalidate_ovl_stat();
+    }
 }
 
 /// Removes `/dev/loop<n>` from the boot `/dev` when it is that device's node (devtmpfs removes

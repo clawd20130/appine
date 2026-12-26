@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 17 claims independently verified — 15 confirmed, 1 refuted patched, 1 external_unverifiable)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full refresh; latest change: native helper `SIGUSR2` kicks, deferred `deliver` during `PendingAction`, and `< 256 GiB` signal frame/restorer/sigreturn VA checks)
+> Maintained: 2026-12-26 (targeted verification only since the full refresh; latest change: `coredump::write` uses shared `Shared::ovl_mutation_guard`)
 
 ## Responsibilities
 
@@ -254,12 +254,13 @@ construction (`kernel/vdso`).
   (`1`) unlink an existing name in cwd first. Creation always uses fixed mode `0600` ignoring the
   process `umask` (via a private `FsContext` with `umask: 0`) and `O_CREAT|O_EXCL|O_NOFOLLOW`;
   writes honour both `RLIMIT_CORE` and `RLIMIT_FSIZE`.
-- Writes 64-bit LE arm64 `ET_CORE` (supporting `PN_XNUM` overflow): `PT_NOTE` (`NT_PRSTATUS`,
-  `NT_PRPSINFO`, `NT_SIGINFO`, `NT_AUXV`, `NT_FILE`, `NT_PRFPREG`, `NT_ARM_TLS`,
-  `NT_ARM_HW_BREAK`, `NT_ARM_HW_WATCH`, `NT_ARM_SYSTEM_CALL`) and `PT_LOAD` filtered by
-  `/proc/<pid>/coredump_filter` (cold FUSE pages are filled before ELF checks and data copies;
-  `CoreWriter` caps non-hole bytes at `RLIMIT_CORE`). Creating the file sets `WCOREDUMP` (`0x80`)
-  and `CLD_DUMPED`.
+- Writes 64-bit LE arm64 `ET_CORE` (supporting `PN_XNUM` overflow) under an RAII
+  `Shared::ovl_mutation_guard` (`OvlMutationGuard`, keeping `OverlayStatCache` bypassed across
+  `unlocked_io` writes and invalidated on finish): `PT_NOTE` (`NT_PRSTATUS`, `NT_PRPSINFO`,
+  `NT_SIGINFO`, `NT_AUXV`, `NT_FILE`, `NT_PRFPREG`, `NT_ARM_TLS`, `NT_ARM_HW_BREAK`,
+  `NT_ARM_HW_WATCH`, `NT_ARM_SYSTEM_CALL`) and `PT_LOAD` filtered by `/proc/<pid>/coredump_filter`
+  (cold FUSE pages are filled before ELF checks and data copies; `CoreWriter` caps non-hole bytes
+  at `RLIMIT_CORE`). Creating the file sets `WCOREDUMP` (`0x80`) and `CLD_DUMPED`.
 
 ### Kernel log
 

@@ -1595,6 +1595,7 @@ pub(crate) fn store_changed(store: &std::path::Path, changes: &[crate::vfs::brow
     let kernels = kernels_using(store);
     for shared in kernels {
         let k = shared.lock();
+        shared.invalidate_ovl_stat();
         for c in changes {
             crate::syscall::host_change(&k, c);
         }

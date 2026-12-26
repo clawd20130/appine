@@ -892,8 +892,9 @@ fn exec(
             };
             if let Some(mnt) = mnt
                 && let Some(host) = file.host()
+                && vfs.accessed(mnt, st.ino, Some(&host))
             {
-                vfs.accessed(mnt, st.ino, Some(&host));
+                cx.shared.invalidate_ovl_stat();
             }
         };
     read_header(&file, &st, &node, opens);

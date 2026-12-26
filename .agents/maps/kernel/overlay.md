@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/overlay.md` for the paired decision history (pre-split overlay decisions remain in `.agents/decisions/kernel/vfs.md`).
 >
 > Verified: 2026-12-20 (full refresh: 4 research concerns, 15 claims independently verified — 12 confirmed, 3 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: overlay mount and unmount collection synchronize pinned tmpfs devices with `OverlayStatCache`)
 
 ## Responsibilities
 
@@ -45,7 +47,7 @@ Outside the module: `Store`, SQLite persistence, host object sharing/unsharing, 
 
 - `Options::parse_with_pinned_paths` splits unescaped commas (`split_escaped`) taking the last scalar value (`override_creds` or unknown keys -> `EINVAL`; `verity=on|require` -> `EOPNOTSUPP`). `lowerdir=` (`split_lowerdir`) splits on unescaped `:`, starts data-only layers after `::`, forbids regular layers after data-only layers, and caps combined depth below `MAX_STACK = 500`. `lowerdir+` / `datadir+` (`append_layer`) consume pinned `LayerPaths` from `fsconfig` (preserving literal colons) and forbid mixing with `lowerdir=`. Missing `upperdir` clears `workdir`/`index`/`volatile`; `metacopy`/`redirect_dir`/`nfs_export`/`index`/`userxattr` conflicts return `EINVAL`.
 - `Options::validate_layers` is invoked separately by `overlay_layers` (allowing incremental `fsconfig` option entry) to enforce `>= 1` regular lower, `>= 2` combined layers when lower-only, and `metacopy=on` when `data` is non-empty. `Options::show` octal-escapes special chars via `escape_option`, omitting `xino` and `verity`.
-- `overlay_layers` resolves writable `upper`, same-mount disjoint `work` (`!under`), and `Node::Store` directories (`check_mnt`, `!has_locked_children`) for all `lower` and `data` layers (`Node::Overlay` layers are rejected with `EINVAL`), pins tmpfs devices in order (`upper, work, lower, data`), rejects any `lower` or `data` layer `under` `upper` or `work` (`ELOOP`), and recreates `work/work` with mode `0` and `(fsuid, fsgid)` outside tmpfs quota accounting. In `create_mount`, `plan_attach` runs before `overlay_layers` for path mounts (`fsconfig(CMD_CREATE)` creates an anonymous mount attached later). `Vfs::new_overlay` constructs root `OvlNode` with all `lower` roots attached without checking root `opaque=y`. Lower-only superblocks include `MS_RDONLY` in `Vfs::sb_flags` and reject non-readonly `reconfigure_super` with `EROFS`.
+- `overlay_layers` resolves writable `upper`, same-mount disjoint `work` (`!under`), and `Node::Store` directories (`check_mnt`, `!has_locked_children`) for all `lower` and `data` layers (`Node::Overlay` layers are rejected with `EINVAL`), pins tmpfs devices in order (`upper, work, lower, data`), rejects any `lower` or `data` layer `under` `upper` or `work` (`ELOOP`), and recreates `work/work` with mode `0` and `(fsuid, fsgid)` outside tmpfs quota accounting. In `create_mount`, `plan_attach` runs before `overlay_layers` for path mounts (`fsconfig(CMD_CREATE)` creates an anonymous mount attached later), and `ovl_stat().sync_pinned_tmpfs(vfs.overlay().pinned())` runs right after `Vfs::new_overlay`. `Vfs::new_overlay` constructs root `OvlNode` with all `lower` roots attached without checking root `opaque=y`. Lower-only superblocks include `MS_RDONLY` in `Vfs::sb_flags` and reject non-readonly `reconfigure_super` with `EROFS`.
 
 ### Merged lookup, whiteouts, opacity, and origin handles
 
@@ -83,7 +85,7 @@ Outside the module: `Store`, SQLite persistence, host object sharing/unsharing, 
 - `Overlays::sweep`:
   - **Orphan phase**: Retains orphan subtrees touching `keep`, `Hold::snapshot()`, or `removed_at >= oldest`, deleting unreferenced subtrees from `nodes` and doubling `sweep_at`.
   - **LRU phase** (when `nodes.len() > NODES_MAX = 16384`): Pins `keep`, `held`, surviving `orphans`, instance roots, `n.touched >= oldest`, their ancestors, and surviving-orphan descendants, then evicts unpinned leaves sorted by `(n.seen, id)` down to `NODES_TARGET = 12288`, setting `nodes_sweep_at = 16384.max(live + max(live / 4, 4096))`.
-- **Instance teardown**: `Vfs::collect` scans both `mounts.list` and `&mounts.detached`, removes unreferenced overlay instances via `Overlays::remove_instance(dev)` (`nodes` and `orphans` pruned by `dev`), and unions `ovl.pinned()` from surviving instances into live tmpfs `dev`s before deleting tmpfs instances. `task::exit` runs `collect_unused` (`Vfs::collect`), without running `sweep_overlays`.
+- **Instance teardown**: `Vfs::collect` scans both `mounts.list` and `&mounts.detached`, removes unreferenced overlay instances via `Overlays::remove_instance(dev)` (`nodes` and `orphans` pruned by `dev`), and unions `ovl.pinned()` from surviving instances into live tmpfs `dev`s before deleting tmpfs instances (`collect_now` then calls `ovl_stat().sync_pinned_tmpfs(vfs.overlay().pinned())`). `task::exit` runs `collect_unused` (`Vfs::collect`), without running `sweep_overlays`.
 
 ## Dependencies (inbound / outbound)
 

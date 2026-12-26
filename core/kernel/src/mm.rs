@@ -1236,6 +1236,9 @@ struct Vma {
     interp_open: Option<Rc<crate::syscall::Opened>>,
     /// The mount the mapped file was opened through (None for anonymous, memfd, vvar, SysV shm).
     mnt: Option<MountPin>,
+    /// Keeps [`OverlayStatCache`] bypassed while a writable shared mapping of an overlay-visible
+    /// file lives in this address space.
+    ovl_writable: Option<Arc<crate::syscall::fast::OvlWritableMapHold>>,
     /// The host address corresponding to this VMA's start. For shared anonymous memory
     /// remapped past its original extent this can be past the host region.
     host: NonNull<u8>,
@@ -1579,6 +1582,7 @@ fn can_merge(a: &Vma, b: &Vma) -> bool {
         && a.anon == b.anon
         && a.name == b.name
         && a.anon_name == b.anon_name
+        && a.ovl_writable.is_some() == b.ovl_writable.is_some()
 }
 
 /// Reference-counted index of mapped non-FUSE ephemeral store inodes (tmpfs and memfd,
@@ -1780,6 +1784,15 @@ pub struct Mm {
     native_pid: Option<i32>,
     /// Lightweight guest metadata & pinned GPU/audio mappings for native processes (keyed by start VA).
     native_maps: BTreeMap<u64, NativeMapEntry>,
+    /// Bounded recent `(start, end, unmap_seq)` tombstones recorded by `native_unmap_up_to` so an
+    /// out-of-order delayed `RPC_MAP_DONE` or `SYS_mremap` with `map_seq <= unmap_seq` cannot
+    /// resurrect a ghost `NativeMapEntry` after a newer `munmap` already ran.
+    native_unmap_tombstones: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Active writable `MAP_SHARED` overlay/tmpfs holds for native processes, keyed by monotonic
+    /// `hold_id` (decoupled from guest VA so concurrent `munmap`/`mremap`/VA reuse can never drop
+    /// another thread's live hold).
+    native_ovl_holds: HashMap<u64, Arc<crate::syscall::fast::OvlWritableMapHold>>,
+    native_next_hold_id: u64,
 }
 
 /// Metadata for a guest-visible file/memfd/GPU/image mapping in a native helper process.
@@ -1791,6 +1804,7 @@ pub(crate) struct NativeMapEntry {
     pub offset: u64,
     pub name: Option<Vec<u8>>,
     pub ino: u64,
+    pub map_seq: u64,
     pub pinned: Option<Arc<dyn crate::gpu::Mapping>>,
 }
 
@@ -1874,6 +1888,9 @@ impl Mm {
             direct_arena: None,
             native_pid: None,
             native_maps: BTreeMap::new(),
+            native_unmap_tombstones: std::collections::VecDeque::new(),
+            native_ovl_holds: HashMap::new(),
+            native_next_hold_id: 0,
         }
     }
 
@@ -1894,6 +1911,73 @@ impl Mm {
         self.native_pid.is_some()
     }
 
+    /// Allocates a unique monotonic `hold_id` (`>= 1`) and stores `hold` until the native helper
+    /// reports the last VA referencing `hold_id` has been unmapped (or `Mm` is released/dropped).
+    pub(crate) fn native_alloc_ovl_hold(
+        &mut self,
+        hold: Arc<crate::syscall::fast::OvlWritableMapHold>,
+    ) -> u64 {
+        self.native_next_hold_id = self.native_next_hold_id.wrapping_add(1);
+        if self.native_next_hold_id == 0 {
+            self.native_next_hold_id = 1;
+        }
+        let id = self.native_next_hold_id;
+        self.native_ovl_holds.insert(id, hold);
+        id
+    }
+
+    /// Releases a previously allocated native `OvlWritableMapHold` by `hold_id`. Idempotent.
+    pub(crate) fn native_release_ovl_hold(&mut self, hold_id: u64) {
+        if hold_id != 0 {
+            self.native_ovl_holds.remove(&hold_id);
+        }
+    }
+
+    /// Inserts `entry` over `[start, end)` without overwriting any strictly newer `map_seq` entry
+    /// or resurrecting sub-ranges already superseded by a newer `native_unmap_up_to` tombstone.
+    fn native_insert_respecting_seq(&mut self, start: u64, end: u64, entry: NativeMapEntry) {
+        if end <= start {
+            return;
+        }
+        self.native_unmap_up_to_inner(start, end, entry.map_seq, false);
+        if entry.map_seq == 0 {
+            let mut e = entry;
+            e.end = end;
+            self.native_maps.insert(start, e);
+            return;
+        }
+        let mut blocked: Vec<(u64, u64)> = self
+            .native_maps
+            .range(..end)
+            .filter_map(|(&s, e)| (e.end > start).then_some((s, e.end)))
+            .collect();
+        for &(ts, te, tseq) in &self.native_unmap_tombstones {
+            if ts < end && te > start && tseq > entry.map_seq {
+                blocked.push((ts, te));
+            }
+        }
+        blocked.sort_unstable_by_key(|&(s, _)| s);
+        let mut cur = start;
+        for (ns, ne) in blocked {
+            if ns > cur {
+                let mut seg = entry.clone();
+                seg.offset = seg.offset.saturating_add(cur - start);
+                seg.end = ns.min(end);
+                self.native_maps.insert(cur, seg);
+            }
+            cur = cur.max(ne);
+            if cur >= end {
+                return;
+            }
+        }
+        if cur < end {
+            let mut seg = entry;
+            seg.offset = seg.offset.saturating_add(cur - start);
+            seg.end = end;
+            self.native_maps.insert(cur, seg);
+        }
+    }
+
     /// Records a guest-labeled or pinned mapping `[start, start + len)` for a native process,
     /// splitting/replacing any overlapping metadata entries cleanly.
     pub(crate) fn native_record_map(
@@ -1905,20 +1989,37 @@ impl Mm {
         ino: u64,
         pinned: Option<Arc<dyn crate::gpu::Mapping>>,
     ) {
+        self.native_record_map_seq(start, len, offset, name, ino, pinned, 0);
+    }
+
+    /// Sequence-ordered variant of [`Self::native_record_map`] used by `handle_pending_map_fd`.
+    /// Entries with a strictly newer `map_seq` are never overwritten by a delayed RPC.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn native_record_map_seq(
+        &mut self,
+        start: u64,
+        len: u64,
+        offset: u64,
+        name: Option<Vec<u8>>,
+        ino: u64,
+        pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+        map_seq: u64,
+    ) {
         let Some(end) = start.checked_add(len) else {
             return;
         };
         if end <= start {
             return;
         }
-        self.native_unmap(start, len);
-        self.native_maps.insert(
+        self.native_insert_respecting_seq(
             start,
+            end,
             NativeMapEntry {
                 end,
                 offset,
                 name,
                 ino,
+                map_seq,
                 pinned,
             },
         );
@@ -1937,18 +2038,57 @@ impl Mm {
             .any(|(_, e)| e.end > start && e.pinned.is_some())
     }
 
+    /// Returns true if any native file/pinned mapping overlaps `[start, end)`.
+    pub(crate) fn native_maps_overlap(&self, start: u64, end: u64) -> bool {
+        if start >= end || self.native_maps.is_empty() {
+            return false;
+        }
+        self.native_maps.range(..end).any(|(_, e)| e.end > start)
+    }
+
     /// Removes or splits any native metadata / pinned mapping overlapping `[start, start + len)`.
+    #[cfg(test)]
     pub(crate) fn native_unmap(&mut self, start: u64, len: u64) {
+        self.native_unmap_up_to(start, len, 0);
+    }
+
+    /// Sequence-ordered variant of [`Self::native_unmap`]: when `max_seq != 0`, only removes or
+    /// splits entries with `entry.map_seq <= max_seq` and records a bounded tombstone so a delayed
+    /// `RPC_MAP_DONE` or `SYS_mremap` with `map_seq <= max_seq` cannot resurrect a ghost entry.
+    pub(crate) fn native_unmap_up_to(&mut self, start: u64, len: u64, max_seq: u64) {
         let Some(end) = start.checked_add(len) else {
             return;
         };
-        if end <= start || self.native_maps.is_empty() {
+        if end <= start {
+            return;
+        }
+        self.native_unmap_up_to_inner(start, end, max_seq, max_seq != 0);
+    }
+
+    fn native_unmap_up_to_inner(
+        &mut self,
+        start: u64,
+        end: u64,
+        max_seq: u64,
+        record_tombstone: bool,
+    ) {
+        const MAX_TOMBSTONES: usize = 256;
+        if record_tombstone {
+            if self.native_unmap_tombstones.len() >= MAX_TOMBSTONES {
+                self.native_unmap_tombstones.pop_front();
+            }
+            self.native_unmap_tombstones
+                .push_back((start, end, max_seq));
+        }
+        if self.native_maps.is_empty() {
             return;
         }
         let keys: Vec<u64> = self
             .native_maps
             .range(..end)
-            .filter_map(|(&s, e)| (e.end > start).then_some(s))
+            .filter_map(|(&s, e)| {
+                (e.end > start && (max_seq == 0 || e.map_seq <= max_seq)).then_some(s)
+            })
             .collect();
         for s in keys {
             if let Some(entry) = self.native_maps.remove(&s) {
@@ -1963,6 +2103,91 @@ impl Mm {
                     self.native_maps.insert(end, right);
                 }
             }
+        }
+    }
+
+    /// Updates native metadata entries after a helper-local `mremap`, transferring, extending, or
+    /// duplicating `pinned` holds and labels without overwriting entries with a strictly newer
+    /// `map_seq`.
+    pub(crate) fn native_mremap(
+        &mut self,
+        old: u64,
+        old_len: u64,
+        new_len: u64,
+        flags: u32,
+        new_addr: u64,
+        remap_seq: u64,
+    ) {
+        const MREMAP_DONTUNMAP: u32 = 4;
+        if new_len == 0 {
+            return;
+        }
+        let Some(new_end) = new_addr.checked_add(new_len) else {
+            return;
+        };
+        if old_len == 0 {
+            // Linux allows `mremap(old, 0, new_len, MREMAP_MAYMOVE)` to duplicate a `MAP_SHARED`
+            // mapping while leaving `[old, ...)` intact.
+            let dup = self
+                .native_maps
+                .range(..=old)
+                .next_back()
+                .and_then(|(&s, e)| {
+                    (e.end > old && (remap_seq == 0 || e.map_seq <= remap_seq)).then(|| {
+                        let mut cloned = e.clone();
+                        cloned.offset = cloned.offset.saturating_add(old - s);
+                        cloned.map_seq = remap_seq;
+                        cloned.end = new_end;
+                        cloned
+                    })
+                });
+            self.native_unmap_up_to_inner(new_addr, new_end, remap_seq, false);
+            if let Some(entry) = dup {
+                self.native_insert_respecting_seq(new_addr, new_end, entry);
+            }
+            return;
+        }
+        let Some(old_end) = old.checked_add(old_len) else {
+            return;
+        };
+        let moved: Vec<(u64, u64, NativeMapEntry)> = self
+            .native_maps
+            .range(..old_end)
+            .filter_map(|(&s, e)| {
+                if e.end <= old || (remap_seq != 0 && e.map_seq > remap_seq) {
+                    return None;
+                }
+                let seg_s = s.max(old);
+                let seg_e = e.end.min(old_end);
+                let mut seg = e.clone();
+                seg.offset = seg.offset.saturating_add(seg_s - s);
+                seg.map_seq = remap_seq;
+                Some((seg_s - old, seg_e - old, seg))
+            })
+            .collect();
+        if flags & MREMAP_DONTUNMAP == 0 {
+            self.native_unmap_up_to_inner(
+                old,
+                old_end,
+                remap_seq,
+                remap_seq != 0 && new_addr != old,
+            );
+        }
+        self.native_unmap_up_to_inner(new_addr, new_end, remap_seq, false);
+        for (rel_s, rel_e, entry) in moved {
+            if rel_s >= new_len {
+                continue;
+            }
+            let dst_s = new_addr + rel_s;
+            let dst_e = if new_len > old_len && rel_e == old_len {
+                new_end
+            } else {
+                new_addr + rel_e.min(new_len)
+            };
+            if dst_e <= dst_s {
+                continue;
+            }
+            self.native_insert_respecting_seq(dst_s, dst_e, entry);
         }
     }
 
@@ -2024,6 +2249,9 @@ impl Mm {
         let mut child = Mm::new();
         child.set_native(child_host_pid);
         child.native_maps = self.native_maps.clone();
+        child.native_unmap_tombstones = self.native_unmap_tombstones.clone();
+        child.native_ovl_holds = self.native_ovl_holds.clone();
+        child.native_next_hold_id = self.native_next_hold_id;
         child.brk_start = self.brk_start;
         child.brk = self.brk;
         child.code = self.code;
@@ -2253,6 +2481,20 @@ impl Mm {
         for (_, v) in self.vmas.range_mut(start..start.saturating_add(len)) {
             if v.file_id.is_some() || v.region.gpu.is_some() {
                 v.mnt = Some(MountPin(mnt));
+            }
+        }
+    }
+
+    /// Attaches a writable overlay-mapping hold to writable shared VMAs in `[start, start + len)`.
+    pub(crate) fn set_ovl_writable(
+        &mut self,
+        start: u64,
+        len: u64,
+        hold: Arc<crate::syscall::fast::OvlWritableMapHold>,
+    ) {
+        for (_, v) in self.vmas.range_mut(start..start.saturating_add(len)) {
+            if v.backing == Backing::Shared && v.may_write {
+                v.ovl_writable = Some(hold.clone());
             }
         }
     }
@@ -6501,7 +6743,7 @@ impl Mm {
         let Some((fd, _)) = v.file.clone() else {
             return Err(Errno::EINVAL);
         };
-        let (prot, may_write, may_exec, name, ino, mnt, locked) = (
+        let (prot, may_write, may_exec, name, ino, mnt, locked, ovl_writable) = (
             v.prot,
             v.may_write,
             v.may_exec,
@@ -6509,6 +6751,7 @@ impl Mm {
             v.ino,
             v.mnt.as_ref().map(|m| m.0),
             v.locked,
+            v.ovl_writable.clone(),
         );
         // The same file: compared by the host (device, inode)
         let id = v.file_id.map(|(d, i, _)| (d, i));
@@ -6546,6 +6789,9 @@ impl Mm {
         self.label(start, len, name, ino);
         if let Some(mnt) = mnt {
             self.set_mnt(start, len, mnt);
+        }
+        if let Some(hold) = ovl_writable {
+            self.set_ovl_writable(start, len, hold);
         }
         if locked {
             self.set_locked(start, len, true)?;
@@ -7859,6 +8105,8 @@ impl Mm {
     /// among them), the latter hold nothing.
     pub fn release(&mut self) {
         self.native_maps.clear();
+        self.native_unmap_tombstones.clear();
+        self.native_ovl_holds.clear();
         let kept = |v: &Vma| v.prot & prot::EXEC != 0 || v.reserved();
         let mut retained = self.cow.borrow().lent.clone();
         let mut remapped = Vec::new();
@@ -10364,6 +10612,7 @@ impl Mm {
             anon_name: None,
             ino: 0,
             mnt: None,
+            ovl_writable: None,
             host,
             file_len,
             cow: false,

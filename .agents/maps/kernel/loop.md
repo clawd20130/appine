@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/loop.md` for the paired decision history (decisions from before the split are D21 in `.agents/decisions/kernel/vfs.md`).
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 9 confirmed, 1 partial patched)
+>
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `add_node` invalidates `OverlayStatCache` when creating `/dev/loop<N>`)
 
 ## Responsibilities
 
@@ -25,7 +27,7 @@ Implements `/dev/loop-control` (10:237) and `/dev/loop<N>` (block 7:N, the kerne
 
 ### Device management, opening and binding
 
-- `Loops::new()` seeds `loop0`..`loop7` (`LOOP_MIN_COUNT = 8`), `seq` 1..=8. `/dev/loop-control`: `LOOP_CTL_ADD` validates `< 2^20` (`EINVAL`), non-existing (`EEXIST`), or `< 0 -> lowest_unused()` and creates `/dev/loop<N>`; `LOOP_CTL_REMOVE` rejects `< 0`/`ENODEV`/`EBUSY` (`backing.is_some() || opens > 0`) and unlinks matching `S_IFBLK` `7:N`; `LOOP_CTL_GET_FREE` returns lowest unbound or allocates.
+- `Loops::new()` seeds `loop0`..`loop7` (`LOOP_MIN_COUNT = 8`), `seq` 1..=8. `/dev/loop-control`: `LOOP_CTL_ADD` validates `< 2^20` (`EINVAL`), non-existing (`EEXIST`), or `< 0 -> lowest_unused()` and creates `/dev/loop<N>` (calling `invalidate_ovl_stat()` when `add_node` succeeds); `LOOP_CTL_REMOVE` rejects `< 0`/`ENODEV`/`EBUSY` (`backing.is_some() || opens > 0`) and unlinks matching `S_IFBLK` `7:N`; `LOOP_CTL_GET_FREE` returns lowest unbound or allocates.
 - `loopdev::open`: rejects non-`LOOP_MAJOR` (`stub::hit` + `ENXIO`) or `>= MAX_DEVICES` (`ENXIO`); auto-creates missing devices; rejects `rundown` (`ENXIO`) and `excl && claimed` (`EBUSY`); computes `soft_block` on first open (`<= 4096` power of 2 dividing `size`); bumps `opens` and `claimed |= excl`.
 - While `rundown`: `LOOP_SET_FD`/`LOOP_CONFIGURE` return `EBUSY`, `LOOP_{CLR,CHANGE}_FD`/`*{SET,GET}_STATUS*`/`SET_{CAPACITY,DIRECT_IO,BLOCK_SIZE}` return `ENXIO`, `BLKZEROOUT` returns `EIO`.
 - `LOOP_SET_FD`/`LOOP_CONFIGURE`: check non-`O_PATH` backing (`EBADF`), `!excl && claimed` (`EBUSY`), unbound (`EBUSY`), valid backing (`Regular` or cycle-free bound `Loop`), `CONFIGURE_SETTABLE`, power-of-2 `block_size` (`512..=4096`), no encryption, `offset`/`sizelimit <= i64::MAX` (`EOVERFLOW`), strip `DIRECT_IO`, set `LO_FLAGS_READ_ONLY` + `disk_ro` if `!file_writable || !writable`, clear `rotational`, compute sector-aligned `size`, advance `seq`.

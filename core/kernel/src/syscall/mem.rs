@@ -168,6 +168,7 @@ pub(super) fn mmap(
     let mut fuse_fill = None;
     let mut mapping_object = None;
     let mut accessed = None;
+    let mut ovl_map_hold_kind: Option<OvlMapHoldKind> = None;
     let mut file_source = None;
     let mut allow_exec_cache = false;
     let file = if flags & flags::MAP_ANONYMOUS != 0 {
@@ -248,6 +249,12 @@ pub(super) fn mmap(
                 let vfs = cx.vfs()?;
                 let ino = *ino;
                 let tmpfs_dev = f.node().and_then(|n| vfs.mapped_tmpfs_dev(&n, ino));
+                if shared && may_write && !f.pseudo {
+                    ovl_map_hold_kind = Some(match tmpfs_dev {
+                        Some(dev) => OvlMapHoldKind::Tmpfs(dev),
+                        None => OvlMapHoldKind::Persistent,
+                    });
+                }
                 let clean_store_ro = !f.pseudo
                     && !f.writable()
                     && tmpfs_dev.is_none()
@@ -438,18 +445,27 @@ pub(super) fn mmap(
                     offset: off,
                     label: label_owned,
                     pinned: Some(mapping),
+                    ovl_hold_id: 0,
                     scan_fast_svc: false,
                     fixed_overlaps_pinned: true,
                     allow_exec_cache: false,
                 })?;
             } else if let Some((host_fd, off, may_write)) = file {
                 let readonly_only = shared_map && (!may_write || deny_write);
+                let ovl_hold_id = (!deny_write)
+                    .then_some(ovl_map_hold_kind)
+                    .flatten()
+                    .map(|kind| {
+                        cx.mm_mut()
+                            .native_alloc_ovl_hold(make_ovl_map_hold(cx, kind))
+                    })
+                    .unwrap_or(0);
                 let scan_fast_svc = (prot & prot::EXEC) != 0
                     && !shared_map
                     && crate::native::should_scan_fast_svc_lib(
                         label_owned.as_ref().and_then(|(n, _)| n.as_deref()),
                     );
-                nt.stage_map_fd(crate::native::MapFdArgs {
+                if let Err(err) = nt.stage_map_fd(crate::native::MapFdArgs {
                     host_fd,
                     readonly_only,
                     addr,
@@ -459,10 +475,16 @@ pub(super) fn mmap(
                     offset: off,
                     label: label_owned,
                     pinned: None,
+                    ovl_hold_id,
                     scan_fast_svc,
                     fixed_overlaps_pinned,
                     allow_exec_cache,
-                })?;
+                }) {
+                    if ovl_hold_id != 0 {
+                        cx.mm_mut().native_release_ovl_hold(ovl_hold_id);
+                    }
+                    return Err(err);
+                }
             } else if shared_map && deny_write {
                 // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
                 // helper-local mprotect(PROT_WRITE) cannot escalate VM_MAYWRITE.
@@ -483,6 +505,7 @@ pub(super) fn mmap(
                     offset: 0,
                     label: label_owned,
                     pinned: None,
+                    ovl_hold_id: 0,
                     scan_fast_svc: false,
                     fixed_overlaps_pinned,
                     allow_exec_cache: false,
@@ -534,6 +557,9 @@ pub(super) fn mmap(
     }
     if deny_write {
         cx.mm_mut().deny_write(start, len);
+    } else if let Some(kind) = ovl_map_hold_kind {
+        let hold = make_ovl_map_hold(cx, kind);
+        cx.mm_mut().set_ovl_writable(start, len, hold);
     }
     if deny_exec {
         cx.mm_mut().deny_exec(start, len);
@@ -554,6 +580,30 @@ pub(super) fn mmap(
     Ok(start)
 }
 
+#[derive(Clone, Copy)]
+enum OvlMapHoldKind {
+    Persistent,
+    Tmpfs(u64),
+}
+
+fn make_ovl_map_hold(
+    cx: &Cx<'_>,
+    kind: OvlMapHoldKind,
+) -> std::sync::Arc<crate::syscall::fast::OvlWritableMapHold> {
+    let (host_writers, tmpfs_dev) = match kind {
+        OvlMapHoldKind::Persistent => (
+            cx.vfs().ok().map(|v| v.store().host_writer_state().clone()),
+            None,
+        ),
+        OvlMapHoldKind::Tmpfs(dev) => (None, Some(dev)),
+    };
+    std::sync::Arc::new(crate::syscall::fast::OvlWritableMapHold::for_regular(
+        cx.shared.ovl_stat_arc(),
+        host_writers,
+        tmpfs_dev,
+    ))
+}
+
 pub(super) fn mremap(
     cx: &mut Cx<'_>,
     old: u64,
@@ -561,12 +611,26 @@ pub(super) fn mremap(
     new_len: u64,
     flags: u32,
     new_addr: u64,
+    native_seq: u64,
 ) -> SysResult {
     // `Mm::insert_vma`, `Mm::move_range` and `Mm::munmap` keep `shared_maps` updated before any
     // moved or newly installed writable shared PTEs become visible to the no-BKL futex path.
     const MREMAP_MAYMOVE: u32 = 1;
     const MREMAP_FIXED: u32 = 2;
     const MREMAP_DONTUNMAP: u32 = 4;
+    if cx.task.native_exec.get() {
+        let host_page = crate::native::host_page_size();
+        let old_aligned = old_len
+            .checked_next_multiple_of(host_page)
+            .ok_or(Errno::EINVAL)?;
+        let new_aligned = new_len
+            .checked_next_multiple_of(host_page)
+            .filter(|&l| l != 0)
+            .ok_or(Errno::EINVAL)?;
+        cx.mm_mut()
+            .native_mremap(old, old_aligned, new_aligned, flags, new_addr, native_seq);
+        return Ok(new_addr);
+    }
     if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
         || flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0
         || flags & MREMAP_DONTUNMAP != 0 && (flags & MREMAP_MAYMOVE == 0 || old_len != new_len)
@@ -1114,13 +1178,17 @@ pub(super) fn mseal(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResu
     cx.mm_mut().mseal(addr, len).map(|()| 0)
 }
 
+pub(super) fn munmap_native(cx: &mut Cx<'_>, addr: u64, len: u64, native_seq: u64) -> SysResult {
+    let aligned = len
+        .checked_next_multiple_of(crate::native::host_page_size())
+        .ok_or(Errno::EINVAL)?;
+    cx.mm_mut().native_unmap_up_to(addr, aligned, native_seq);
+    Ok(0)
+}
+
 pub(super) fn munmap(cx: &mut Cx<'_>, addr: u64, len: u64) -> SysResult {
     if cx.task.native_exec.get() {
-        let aligned = len
-            .checked_next_multiple_of(crate::native::host_page_size())
-            .ok_or(Errno::EINVAL)?;
-        cx.mm_mut().native_unmap(addr, aligned);
-        return Ok(0);
+        return munmap_native(cx, addr, len, 0);
     }
     cx.mm_mut().munmap(addr, len)?;
     // A segment marked for removal goes with its last attachment, whatever detaches it

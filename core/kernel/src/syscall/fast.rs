@@ -58,27 +58,29 @@
 //! host memory ([`Mm::sync`](crate::mm::Mm::sync)), just as for guest code's own memory accesses.
 //! It is not marked while sleeping, and after waking it no longer accesses guest memory.
 
+use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use appine_engine::{Cpu, PAGE_SIZE, prot};
 
 use super::fs::{
-    AT_EACCESS, AT_FDCWD, AT_SYMLINK_NOFOLLOW, ROOT_DEV, encode_stat, encode_statx,
-    faccessat_flags, newfstatat_flags, statx_flags,
+    AT_EACCESS, AT_FDCWD, AT_STATX_FORCE_SYNC, AT_SYMLINK_NOFOLLOW, ROOT_DEV, STATX_MNT_ID_UNIQUE,
+    encode_stat, encode_statx, faccessat_flags, newfstatat_flags, statx_flags,
 };
 use super::{PATH_MAX, SysResult};
 use crate::errno::Errno;
-use crate::fd::{FastInetFd, FastPipeFd, FastTtyFd};
+use crate::fd::{FastInetFd, FastPipeFd, FastRoReg, FastTtyFd};
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
+use crate::native::{NATIVE_INLINE_OUT_MAX, NATIVE_INLINE_PATH_MAX};
 use crate::pipe::PipeUserPage;
 use crate::process::RLIMIT_NOFILE;
 use crate::task::{Task, TaskState};
-use crate::vfs::store::{Ino, Stat};
+use crate::vfs::store::{HostWriterState, Ino, Stat};
 use crate::vfs::{Cached, CachedCred, Node, ROOT_MOUNT};
 
 /// Outcome of attempting a syscall without the BKL ([`Fast::syscall`]).
@@ -97,15 +99,624 @@ enum Done {
     LeftGuest(SysResult),
 }
 
+const MAX_OVL_STAT_ENTRIES: usize = 8192;
+
+/// Bit layout of [`OverlayStatCache::state`]:
+/// - bits `0..20`: count of in-flight mutating syscalls (`active_mutators`).
+/// - bits `20..64`: monotonic invalidation epoch.
+///
+/// Packing both fields into one `AtomicU64` prevents weak-memory reordering between
+/// mutation-active checks and epoch reads on AArch64.
+const OVL_ACTIVE_BITS: u32 = 20;
+const OVL_ACTIVE_MASK: u64 = (1u64 << OVL_ACTIVE_BITS) - 1;
+const OVL_EPOCH_STEP: u64 = 1u64 << OVL_ACTIVE_BITS;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OvlStatKey {
+    root_mnt: u64,
+    root_ovl: u64,
+    cwd_ovl: u64,
+    uid: u32,
+    euid: u32,
+    fsuid: u32,
+    gid: u32,
+    egid: u32,
+    fsgid: u32,
+    groups: Arc<[u32]>,
+    caps: u64,
+    access_caps: u64,
+    nr: u16,
+    arg2_key: u32,
+    arg3_key: u32,
+    path: Box<[u8]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OvlStatVal {
+    Err(Errno),
+    OkNoOut,
+    OkBytes(Box<[u8]>),
+}
+
+pub(crate) struct OverlayStatCache {
+    state: AtomicU64,
+    inner: RwLock<OvlStatCacheInner>,
+    tmpfs_pinned_nonempty: AtomicBool,
+    tmpfs_writable: Mutex<TmpfsWritableState>,
+}
+
+#[derive(Default)]
+struct TmpfsWritableState {
+    writable_maps: HashMap<u64, usize>,
+    pinned_devs: HashSet<u64>,
+    holding_mutation: bool,
+}
+
+impl TmpfsWritableState {
+    fn has_pinned_writable(&self) -> bool {
+        self.pinned_devs
+            .iter()
+            .any(|dev| self.writable_maps.get(dev).copied().unwrap_or(0) > 0)
+    }
+
+    fn reconcile(&mut self, cache: &OverlayStatCache) {
+        let should_hold = self.has_pinned_writable();
+        if should_hold && !self.holding_mutation {
+            cache.enter_mutation();
+            self.holding_mutation = true;
+        } else if !should_hold && self.holding_mutation {
+            cache.leave_mutation();
+            self.holding_mutation = false;
+        }
+    }
+}
+
+struct OvlStatCacheInner {
+    epoch: u64,
+    host_epoch: u64,
+    paths: HashMap<OvlStatKey, OvlStatVal>,
+    fstats: HashMap<(u64, u64), [u8; 128]>,
+}
+
+impl OvlStatCacheInner {
+    fn sync_epoch(&mut self, cur: u64, cur_host: u64) {
+        if self.epoch != cur || self.host_epoch != cur_host {
+            self.paths.clear();
+            self.fstats.clear();
+            self.epoch = cur;
+            self.host_epoch = cur_host;
+        }
+    }
+}
+
+/// RAII hold attached to writable `MAP_SHARED` mappings of overlay-visible files and tmpfs files
+/// (both native `NativeMapEntry` and DBT `Vma`).
+///
+/// For persistent-store / overlay files (`tmpfs_dev == None`), [`OverlayStatCache`] stays bypassed
+/// for the entire lifetime of the mapping. For tmpfs files (`tmpfs_dev == Some(dev)`), bypass is
+/// engaged whenever `dev` is pinned as an overlay layer — including when an overlay is mounted
+/// over an already-mapped tmpfs — without disabling the cache for unpinned tmpfs mappings such as
+/// `/dev/shm` Wayland buffers.
+pub(crate) struct OvlWritableMapHold {
+    cache: Arc<OverlayStatCache>,
+    host_writers: Option<Arc<HostWriterState>>,
+    tmpfs_dev: Option<u64>,
+}
+
+impl OvlWritableMapHold {
+    #[cfg(test)]
+    pub(crate) fn new(cache: Arc<OverlayStatCache>) -> Self {
+        cache.enter_mutation();
+        Self {
+            cache,
+            host_writers: None,
+            tmpfs_dev: None,
+        }
+    }
+
+    fn for_tmpfs(cache: Arc<OverlayStatCache>, dev: u64) -> Self {
+        cache.enter_tmpfs_writable_map(dev);
+        Self {
+            cache,
+            host_writers: None,
+            tmpfs_dev: Some(dev),
+        }
+    }
+
+    pub(crate) fn for_regular(
+        cache: Arc<OverlayStatCache>,
+        host_writers: Option<Arc<HostWriterState>>,
+        tmpfs_dev: Option<u64>,
+    ) -> Self {
+        match tmpfs_dev {
+            Some(dev) => Self::for_tmpfs(cache, dev),
+            None => {
+                cache.enter_mutation();
+                if let Some(hw) = host_writers.as_ref() {
+                    hw.enter();
+                }
+                Self {
+                    cache,
+                    host_writers,
+                    tmpfs_dev: None,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for OvlWritableMapHold {
+    fn drop(&mut self) {
+        match self.tmpfs_dev {
+            Some(dev) => self.cache.leave_tmpfs_writable_map(dev),
+            None => {
+                if let Some(hw) = self.host_writers.as_ref() {
+                    hw.leave();
+                }
+                self.cache.leave_mutation();
+            }
+        }
+    }
+}
+
+impl OverlayStatCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: AtomicU64::new(OVL_EPOCH_STEP),
+            inner: RwLock::new(OvlStatCacheInner {
+                epoch: 1,
+                host_epoch: 0,
+                paths: HashMap::new(),
+                fstats: HashMap::new(),
+            }),
+            tmpfs_pinned_nonempty: AtomicBool::new(false),
+            tmpfs_writable: Mutex::new(TmpfsWritableState::default()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.state.fetch_add(OVL_EPOCH_STEP, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn enter_mutation(&self) {
+        let prev = self.state.fetch_add(OVL_EPOCH_STEP + 1, Ordering::AcqRel);
+        debug_assert!((prev & OVL_ACTIVE_MASK) < OVL_ACTIVE_MASK);
+    }
+
+    #[inline]
+    pub(crate) fn leave_mutation(&self) {
+        let prev = self.state.fetch_add(OVL_EPOCH_STEP - 1, Ordering::AcqRel);
+        debug_assert!((prev & OVL_ACTIVE_MASK) > 0);
+    }
+
+    fn enter_tmpfs_writable_map(&self, dev: u64) {
+        let mut st = self
+            .tmpfs_writable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *st.writable_maps.entry(dev).or_insert(0) += 1;
+        st.reconcile(self);
+    }
+
+    fn leave_tmpfs_writable_map(&self, dev: u64) {
+        let mut st = self
+            .tmpfs_writable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cnt) = st.writable_maps.get_mut(&dev) {
+            *cnt -= 1;
+            if *cnt == 0 {
+                st.writable_maps.remove(&dev);
+            }
+        }
+        st.reconcile(self);
+    }
+
+    /// Synchronizes the set of tmpfs device numbers currently pinned by live overlay instances.
+    /// Mounting an overlay over a tmpfs that already has a writable `MAP_SHARED` mapping
+    /// immediately engages a mutation hold until either the mapping or the overlay is torn down.
+    pub(crate) fn sync_pinned_tmpfs(&self, pinned: impl IntoIterator<Item = u64>) {
+        let mut iter = pinned.into_iter().peekable();
+        if iter.peek().is_none() && !self.tmpfs_pinned_nonempty.load(Ordering::Acquire) {
+            return;
+        }
+        let next: HashSet<u64> = iter.collect();
+        let mut st = self
+            .tmpfs_writable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.pinned_devs == next {
+            return;
+        }
+        self.tmpfs_pinned_nonempty
+            .store(!next.is_empty(), Ordering::Release);
+        st.pinned_devs = next;
+        st.reconcile(self);
+    }
+
+    /// Snapshots `(epoch, host_writers_epoch)` when no mutating syscall, writable shared overlay
+    /// mapping, or host writer on this store is active. Passed to [`Self::insert`] /
+    /// [`Self::insert_fstat`] so any mutation that starts or completes during BKL dispatch
+    /// prevents stale data from being inserted.
+    #[inline]
+    pub(crate) fn snapshot_epoch(&self, host_writers: &HostWriterState) -> Option<(u64, u64)> {
+        let host_ep = host_writers.idle_epoch()?;
+        let s = self.state.load(Ordering::Acquire);
+        if s & OVL_ACTIVE_MASK != 0 {
+            return None;
+        }
+        Some((s >> OVL_ACTIVE_BITS, host_ep))
+    }
+
+    fn with_valid_read<T>(
+        &self,
+        host_writers: &HostWriterState,
+        f: impl FnOnce(&OvlStatCacheInner) -> Option<T>,
+    ) -> Option<T> {
+        let _ = host_writers.idle_epoch()?;
+        if self.state.load(Ordering::Acquire) & OVL_ACTIVE_MASK != 0 {
+            return None;
+        }
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        let host_ep = host_writers.idle_epoch()?;
+        let cur = self.state.load(Ordering::Acquire);
+        if cur & OVL_ACTIVE_MASK != 0
+            || guard.epoch != (cur >> OVL_ACTIVE_BITS)
+            || guard.host_epoch != host_ep
+        {
+            return None;
+        }
+        f(&guard)
+    }
+
+    fn with_valid_write(
+        &self,
+        host_writers: &HostWriterState,
+        expected: (u64, u64),
+        f: impl FnOnce(&mut OvlStatCacheInner),
+    ) {
+        let (expected_epoch, expected_host) = expected;
+        if host_writers.idle_epoch() != Some(expected_host) {
+            return;
+        }
+        let s = self.state.load(Ordering::Acquire);
+        if s & OVL_ACTIVE_MASK != 0 || (s >> OVL_ACTIVE_BITS) != expected_epoch {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.state.load(Ordering::Acquire);
+        if host_writers.idle_epoch() != Some(expected_host)
+            || cur & OVL_ACTIVE_MASK != 0
+            || (cur >> OVL_ACTIVE_BITS) != expected_epoch
+        {
+            return;
+        }
+        guard.sync_epoch(expected_epoch, expected_host);
+        f(&mut guard);
+    }
+
+    fn get(&self, host_writers: &HostWriterState, key: &OvlStatKey) -> Option<OvlStatVal> {
+        self.with_valid_read(host_writers, |inner| inner.paths.get(key).cloned())
+    }
+
+    fn insert(
+        &self,
+        host_writers: &HostWriterState,
+        expected: (u64, u64),
+        key: OvlStatKey,
+        val: OvlStatVal,
+    ) {
+        self.with_valid_write(host_writers, expected, |inner| {
+            if inner.paths.len() >= MAX_OVL_STAT_ENTRIES {
+                inner.paths.clear();
+            }
+            inner.paths.insert(key, val);
+        });
+    }
+
+    fn get_fstat(&self, host_writers: &HostWriterState, mnt: u64, ovl: u64) -> Option<[u8; 128]> {
+        self.with_valid_read(host_writers, |inner| inner.fstats.get(&(mnt, ovl)).copied())
+    }
+
+    fn insert_fstat(
+        &self,
+        host_writers: &HostWriterState,
+        expected: (u64, u64),
+        mnt: u64,
+        ovl: u64,
+        st: [u8; 128],
+    ) {
+        self.with_valid_write(host_writers, expected, |inner| {
+            if inner.fstats.len() >= MAX_OVL_STAT_ENTRIES {
+                inner.fstats.clear();
+            }
+            inner.fstats.insert((mnt, ovl), st);
+        });
+    }
+}
+
+const _: () = {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    let _ = assert_send::<Fast>;
+    let _ = assert_send::<OverlayStatCache>;
+    let _ = assert_sync::<OverlayStatCache>;
+    let _ = assert_send::<OvlWritableMapHold>;
+    let _ = assert_sync::<OvlWritableMapHold>;
+    let _ = assert_send::<OvlStatKey>;
+    let _ = assert_sync::<OvlStatKey>;
+};
+
+fn has_unnormalized_segments(path: &[u8]) -> bool {
+    path.windows(2).any(|w| w == b"//")
+        || path
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"." || seg == b"..")
+}
+
+fn matches_path_prefix(path: &[u8], prefixes: &[&[u8]]) -> bool {
+    prefixes
+        .iter()
+        .any(|p| path == *p || (path.starts_with(p) && path.get(p.len()) == Some(&b'/')))
+}
+
+/// Dynamic/pseudo/mount prefixes whose metadata can change without regular FS mutations and
+/// therefore must never be served from [`OverlayStatCache`]. Also rejects unnormalized paths
+/// (`//`, `.`, `..`) as defense-in-depth alongside VFS pure-overlay walk tracking.
+fn is_volatile_ovl_path(path: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"/proc",
+        b"/sys",
+        b"/dev",
+        b"/run",
+        b"/tmp",
+        b"/mnt",
+        b"/etc/mtab",
+        b"/var/run",
+        b"/var/lock",
+        b"/var/tmp",
+    ];
+    has_unnormalized_segments(path) || matches_path_prefix(path, PREFIXES)
+}
+
+/// Relative-path equivalent of [`is_volatile_ovl_path`]: rejects unnormalized segments (`//`, `.`,
+/// `..`) and top-level volatile mount prefixes (`proc`, `sys`, `dev`, `run`, `tmp`, `mnt`,
+/// `var/run`, `var/lock`, `var/tmp`, `etc/mtab`, `lock`) that could land on a pseudo/volatile mount
+/// from `/` or `/var`.
+fn is_volatile_rel_ovl_path(path: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"proc",
+        b"sys",
+        b"dev",
+        b"run",
+        b"tmp",
+        b"mnt",
+        b"var/run",
+        b"var/lock",
+        b"var/tmp",
+        b"etc/mtab",
+        b"lock",
+    ];
+    has_unnormalized_segments(path) || matches_path_prefix(path, PREFIXES)
+}
+
+#[inline]
+pub(crate) fn is_non_fs_mutating_syscall(nr: u64, a: &[u64; 6]) -> bool {
+    match nr {
+        17
+        | 19..=25
+        | 43
+        | 44
+        | 48
+        | 57
+        | 59
+        | 61
+        | 62
+        | 63
+        | 65
+        | 67
+        | 69
+        | 72
+        | 73
+        | 78
+        | 79
+        | 80
+        | 85..=87
+        | 90
+        | 95
+        | 96
+        | 98..=103
+        | 107..=111
+        | 113..=115
+        | 122..=124
+        | 129..=139
+        | 160
+        | 163
+        | 165
+        | 166
+        | 168
+        | 169
+        | 172..=179
+        | 198
+        | 199
+        | 201..=212
+        | 214
+        | 242
+        | 260
+        | 261
+        | 278
+        | 279
+        | 283
+        | 291
+        | 293
+        | 436
+        | 439
+        | 441 => true,
+        216 => {
+            const MREMAP_FIXED: u32 = 2;
+            (a[3] as u32 & MREMAP_FIXED) == 0
+        }
+        220 => (a[0] & ((libc::CLONE_NEWNS | libc::CLONE_NEWUSER) as u64)) == 0,
+        222 => {
+            let prot = a[2] as u32;
+            let flags = a[3] as u32;
+            (flags & (libc::MAP_FIXED as u32)) == 0
+                && ((prot & (libc::PROT_WRITE as u32)) == 0
+                    || (flags & (libc::MAP_SHARED as u32)) == 0)
+        }
+        226 => (a[2] as u32 & (libc::PROT_WRITE as u32)) == 0,
+        233 => {
+            const MADV_REMOVE: i32 = 9;
+            (a[2] as i32) != MADV_REMOVE
+        }
+        56 => {
+            let flags = a[2] as u32;
+            (flags & (libc::O_ACCMODE as u32 | libc::O_CREAT as u32 | libc::O_TRUNC as u32)) == 0
+        }
+        _ => false,
+    }
+}
+
+/// Recorded OverlayFS container root/cwd/cred identity for BKL-free [`OverlayStatCache`] lookup.
+#[derive(Clone)]
+struct OvlPaths {
+    host_writers: Arc<HostWriterState>,
+    root_mnt: u64,
+    root_ovl: u64,
+    cwd_ovl: Option<u64>,
+    uid: u32,
+    euid: u32,
+    fsuid: u32,
+    gid: u32,
+    egid: u32,
+    fsgid: u32,
+    groups: Arc<[u32]>,
+    caps: u64,
+    access_caps: u64,
+}
+
+/// Outcome of a BKL-free native path-stat / `fstat` syscall ([`Fast::native_syscall`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeFastOut {
+    /// No output buffer needs copying to guest memory.
+    None,
+    /// Host wrote `len` bytes to the caller's inline output buffer, to be copied to guest `va`.
+    Inline { va: u64, len: usize },
+}
+
+/// Populates [`Shared::ovl_stat`] after a BKL-dispatched native `fstat`/`faccessat`/`readlinkat`/
+/// `newfstatat`/`statx` syscall completes. Must be called under the BKL after `fast.refresh`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_native_stat_cache(
+    shared: &Shared,
+    cx: &crate::kernel::Cx<'_>,
+    fast: &Fast,
+    nr: u64,
+    args: &[u64; 6],
+    inline_path: Option<&[u8]>,
+    expected_epoch: Option<(u64, u64)>,
+    raw_ret: i64,
+    stat_out: Option<Vec<u8>>,
+    stat_ovl_mnt: Option<u64>,
+) {
+    let Some(expected_epoch) = expected_epoch else {
+        return;
+    };
+    if fast.traced
+        || cx.task.syscall_traced.load(Ordering::Relaxed)
+        || cx.task.stepping.load(Ordering::Relaxed)
+        || cx.task.seccomp_on.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let Some(vfs) = cx.t.vfs.as_ref() else {
+        return;
+    };
+    let host_writers = vfs.store().host_writer_state();
+    shared.ovl_stat().sync_pinned_tmpfs(vfs.overlay().pinned());
+    if host_writers.idle_epoch().is_none() {
+        return;
+    }
+    if nr == 80 {
+        if raw_ret == 0
+            && cx.cred().in_init_user_ns()
+            && let Some(bytes) = stat_out.as_deref()
+            && let Ok(arr) = <[u8; 128]>::try_from(bytes)
+            && let Ok(file) = cx.fds().get(args[0] as i32)
+        {
+            let fb = file.borrow();
+            if !fb.pseudo
+                && !fb.writable()
+                && fb.mq_path.is_none()
+                && matches!(fb.kind, crate::fd::FileKind::Regular { .. })
+                && let Some(ovl) = fb.ovl
+            {
+                shared.ovl_stat().insert_fstat(
+                    host_writers,
+                    expected_epoch,
+                    u64::from(fb.mnt),
+                    ovl,
+                    arr,
+                );
+            }
+        }
+        return;
+    }
+    if !matches!(nr, 48 | 78 | 79 | 291 | 439) {
+        return;
+    }
+    let Some(key) = fast.ovl_cache_key(nr, args, inline_path) else {
+        return;
+    };
+    if stat_ovl_mnt != Some(key.root_mnt) {
+        return;
+    }
+    if (-4095..0).contains(&raw_ret) {
+        let err = Errno((-raw_ret) as i32);
+        if matches!(
+            err,
+            Errno::ENOENT | Errno::ENOTDIR | Errno::EACCES | Errno::EINVAL | Errno::ELOOP
+        ) {
+            shared
+                .ovl_stat()
+                .insert(host_writers, expected_epoch, key, OvlStatVal::Err(err));
+        }
+    } else if raw_ret >= 0 {
+        match nr {
+            48 | 439 if raw_ret == 0 => {
+                shared
+                    .ovl_stat()
+                    .insert(host_writers, expected_epoch, key, OvlStatVal::OkNoOut);
+            }
+            78 | 79 | 291 if nr == 78 || raw_ret == 0 => {
+                if let Some(bytes) = stat_out {
+                    shared.ovl_stat().insert(
+                        host_writers,
+                        expected_epoch,
+                        key,
+                        OvlStatVal::OkBytes(bytes.into_boxed_slice()),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The state a thread records for syscalls without the BKL.
 pub(crate) struct Fast {
     /// [`Shared::fast_epoch`] when recorded.
     epoch: u64,
     fd_epoch: Arc<AtomicU64>,
     fd_epoch_seen: u64,
+    ro_reg_epoch: Arc<AtomicU64>,
+    ro_reg_epoch_seen: u64,
     pipes: Vec<Option<FastPipeFd>>,
     ttys: Vec<Option<FastTtyFd>>,
     inets: Vec<Option<FastInetFd>>,
+    ro_regs: Vec<Option<FastRoReg>>,
     /// Soft `RLIMIT_NOFILE` of the thread group, checked by BKL-free `ppoll`; invalidated on
     /// `RLIMIT_NOFILE` updates via [`Shared::fast_epoch`].
     nofile_soft: u64,
@@ -117,6 +728,9 @@ pub(crate) struct Fast {
     /// None when paths cannot be resolved without the BKL (the credentials need search-permission
     /// checks, or the root is not in the store).
     paths: Option<Paths>,
+    /// Present when `fs.root` is an OverlayFS container root in the initial user namespace,
+    /// enabling BKL-free [`OverlayStatCache`] lookups.
+    ovl: Option<OvlPaths>,
     /// The thread's own tid (execve may take over the main thread's; [`Shared::fast_epoch`] changes
     /// then too).
     tid: Tid,
@@ -191,6 +805,34 @@ impl Fast {
             }
             _ => None,
         };
+        let ovl = if task.native_exec.get() {
+            match (&t.vfs, &fs.root) {
+                (Some(vfs), &Node::Overlay(root_mnt, root_ovl)) if cred.in_init_user_ns() => {
+                    shared.ovl_stat().sync_pinned_tmpfs(vfs.overlay().pinned());
+                    Some(OvlPaths {
+                        host_writers: vfs.store().host_writer_state().clone(),
+                        root_mnt: u64::from(root_mnt),
+                        root_ovl,
+                        cwd_ovl: match fs.cwd {
+                            Node::Overlay(m, id) if m == root_mnt => Some(id),
+                            _ => None,
+                        },
+                        uid: cred.ruid,
+                        euid: cred.euid,
+                        fsuid: cred.fsuid,
+                        gid: cred.rgid,
+                        egid: cred.egid,
+                        fsgid: cred.fsgid,
+                        groups: Arc::from(cred.groups.as_ref()),
+                        caps: cred.cap_effective,
+                        access_caps: cred.for_access().cap_effective,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (pgid, nofile_soft, ns_tgid, ns_ppid, ns_tid) = {
             let group = t.group.borrow();
             (
@@ -206,13 +848,17 @@ impl Fast {
             epoch,
             fd_epoch: fds.pipe_epoch().clone(),
             fd_epoch_seen: fds.pipe_epoch().load(Ordering::Acquire),
+            ro_reg_epoch: fds.ro_reg_epoch().clone(),
+            ro_reg_epoch_seen: fds.ro_reg_epoch().load(Ordering::Acquire),
             pipes: fds.fast_pipes(),
             ttys: fds.fast_ttys(),
             inets: fds.fast_inets(),
+            ro_regs: fds.fast_ro_regs(),
             nofile_soft,
             pgid,
             traced: crate::debug::tracing(),
             paths,
+            ovl,
             tid: task.tid.get(),
             ns_tgid,
             ns_ppid,
@@ -244,6 +890,327 @@ impl Fast {
             self.pipes = fds.fast_pipes();
             self.ttys = fds.fast_ttys();
             self.inets = fds.fast_inets();
+        }
+        let reg_epoch = fds.ro_reg_epoch();
+        let reg_seen = reg_epoch.load(Ordering::Acquire);
+        if reg_seen != self.ro_reg_epoch_seen || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch) {
+            self.ro_reg_epoch = reg_epoch.clone();
+            self.ro_reg_epoch_seen = reg_seen;
+            self.ro_regs = fds.fast_ro_regs();
+        }
+    }
+
+    /// Builds an [`OvlStatKey`] for an OverlayFS container path-stat/readlink/access syscall
+    /// when eligible for [`OverlayStatCache`].
+    fn ovl_cache_key(
+        &self,
+        nr: u64,
+        args: &[u64; 6],
+        inline_path: Option<&[u8]>,
+    ) -> Option<OvlStatKey> {
+        let ovl = self.ovl.as_ref()?;
+        let path = inline_path?;
+        if path.is_empty() || path.len() >= NATIVE_INLINE_PATH_MAX {
+            return None;
+        }
+        let dirfd = args[0] as i32;
+        let cwd_ovl = if path[0] == b'/' {
+            if is_volatile_ovl_path(path) {
+                return None;
+            }
+            0
+        } else if dirfd == AT_FDCWD {
+            if is_volatile_rel_ovl_path(path) {
+                return None;
+            }
+            ovl.cwd_ovl?
+        } else {
+            return None;
+        };
+
+        let (arg2_key, arg3_key) = match nr {
+            48 => {
+                let amode = args[2] as u32;
+                faccessat_flags(amode, 0).ok()?;
+                (amode, 0)
+            }
+            439 => {
+                let amode = args[2] as u32;
+                let flags = args[3] as u32;
+                faccessat_flags(amode, flags).ok()?;
+                (amode, flags)
+            }
+            78 => {
+                if (args[3] as isize) <= 0 {
+                    return None;
+                }
+                (0, 0)
+            }
+            79 => {
+                let flags = args[3] as u32;
+                newfstatat_flags(flags).ok()?;
+                if flags & AT_STATX_FORCE_SYNC != 0 {
+                    return None;
+                }
+                (flags, 0)
+            }
+            291 => {
+                let flags = args[2] as u32;
+                let mask = args[3] as u32;
+                if mask & STATX_MNT_ID_UNIQUE != 0 || flags & AT_STATX_FORCE_SYNC != 0 {
+                    return None;
+                }
+                statx_flags(flags, mask).ok()?;
+                (flags, mask)
+            }
+            _ => return None,
+        };
+
+        Some(OvlStatKey {
+            root_mnt: ovl.root_mnt,
+            root_ovl: ovl.root_ovl,
+            cwd_ovl,
+            uid: ovl.uid,
+            euid: ovl.euid,
+            fsuid: ovl.fsuid,
+            gid: ovl.gid,
+            egid: ovl.egid,
+            fsgid: ovl.fsgid,
+            groups: ovl.groups.clone(),
+            caps: ovl.caps,
+            access_caps: ovl.access_caps,
+            nr: nr as u16,
+            arg2_key,
+            arg3_key,
+            path: path.to_vec().into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn native_syscall(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        nr: u64,
+        args: &[u64; 6],
+        inline_path: Option<&[u8]>,
+        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+    ) -> Option<(SysResult, NativeFastOut)> {
+        if self.traced
+            || task.syscall_traced.load(Ordering::Relaxed)
+            || task.stepping.load(Ordering::Relaxed)
+            || task.seccomp_on.load(Ordering::Relaxed)
+            || shared.fast_epoch() != self.epoch
+        {
+            return None;
+        }
+        if nr == 80 {
+            return self.native_fstat(shared, args, out_buf);
+        }
+        if let Some(p) = self.paths.as_ref() {
+            self.native_store_stat(p, nr, args, inline_path?, out_buf)
+        } else {
+            self.native_overlay_stat(shared, nr, args, inline_path, out_buf)
+        }
+    }
+
+    fn native_fstat(
+        &self,
+        shared: &Shared,
+        args: &[u64; 6],
+        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+    ) -> Option<(SysResult, NativeFastOut)> {
+        if self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen {
+            return None;
+        }
+        let fd = usize::try_from(args[0] as i32).ok()?;
+        let enc = match (*self.ro_regs.get(fd)?)? {
+            FastRoReg::Store(ino) => {
+                let st = self.paths.as_ref()?.vfs.stat_ino(ino)?;
+                encode_stat(&st, ROOT_DEV)
+            }
+            FastRoReg::Overlay { mnt, ovl } => {
+                let ovl_paths = self.ovl.as_ref()?;
+                shared
+                    .ovl_stat()
+                    .get_fstat(&ovl_paths.host_writers, mnt, ovl)?
+            }
+        };
+        out_buf[..128].copy_from_slice(&enc);
+        Some((
+            Ok(0),
+            NativeFastOut::Inline {
+                va: args[1],
+                len: 128,
+            },
+        ))
+    }
+
+    fn native_overlay_stat(
+        &self,
+        shared: &Shared,
+        nr: u64,
+        args: &[u64; 6],
+        inline_path: Option<&[u8]>,
+        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+    ) -> Option<(SysResult, NativeFastOut)> {
+        let ovl_paths = self.ovl.as_ref()?;
+        let key = self.ovl_cache_key(nr, args, inline_path)?;
+        let val = shared.ovl_stat().get(&ovl_paths.host_writers, &key)?;
+        match val {
+            OvlStatVal::Err(e) => Some((Err(e), NativeFastOut::None)),
+            OvlStatVal::OkNoOut => Some((Ok(0), NativeFastOut::None)),
+            OvlStatVal::OkBytes(bytes) => match nr {
+                78 => {
+                    let size = args[3] as usize;
+                    let n = bytes.len().min(size).min(out_buf.len());
+                    out_buf[..n].copy_from_slice(&bytes[..n]);
+                    Some((
+                        Ok(n as u64),
+                        NativeFastOut::Inline {
+                            va: args[2],
+                            len: n,
+                        },
+                    ))
+                }
+                79 if bytes.len() == 128 => {
+                    out_buf[..128].copy_from_slice(&bytes);
+                    Some((
+                        Ok(0),
+                        NativeFastOut::Inline {
+                            va: args[2],
+                            len: 128,
+                        },
+                    ))
+                }
+                291 if bytes.len() == 256 => {
+                    out_buf[..256].copy_from_slice(&bytes);
+                    Some((
+                        Ok(0),
+                        NativeFastOut::Inline {
+                            va: args[4],
+                            len: 256,
+                        },
+                    ))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn native_store_stat(
+        &self,
+        p: &Paths,
+        nr: u64,
+        args: &[u64; 6],
+        path: &[u8],
+        out_buf: &mut [u8; NATIVE_INLINE_OUT_MAX],
+    ) -> Option<(SysResult, NativeFastOut)> {
+        if path.is_empty() {
+            return None;
+        }
+        let dirfd = args[0] as i32;
+        let cwd = match path[0] {
+            b'/' => p.root,
+            _ if dirfd == AT_FDCWD => p.cwd?,
+            _ => return None,
+        };
+
+        match nr {
+            48 | 439 => {
+                let amode = args[2] as u32;
+                let flags = if nr == 439 { args[3] as u32 } else { 0 };
+                faccessat_flags(amode, flags).ok()?;
+                let cred = if flags & AT_EACCESS != 0 {
+                    p.eaccess_cred
+                } else {
+                    p.access_cred
+                };
+                let res = p.vfs.access(
+                    p.root,
+                    cwd,
+                    path,
+                    amode,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                    cred,
+                )?;
+                Some((res.map(|()| 0), NativeFastOut::None))
+            }
+            78 => {
+                let buf_va = args[2];
+                let size = args[3] as usize;
+                if size as isize <= 0 {
+                    return None;
+                }
+                let cap = size.min(out_buf.len());
+                let n =
+                    match p
+                        .vfs
+                        .readlink(p.root, cwd, path, &mut out_buf[..cap], p.eaccess_cred)?
+                    {
+                        Ok(n) => n,
+                        Err(e) => return Some((Err(e), NativeFastOut::None)),
+                    };
+                if n == out_buf.len() && size > out_buf.len() {
+                    return None;
+                }
+                Some((Ok(n as u64), NativeFastOut::Inline { va: buf_va, len: n }))
+            }
+            79 => {
+                let buf_va = args[2];
+                let flags = args[3] as u32;
+                newfstatat_flags(flags).ok()?;
+                if flags & AT_STATX_FORCE_SYNC != 0 {
+                    return None;
+                }
+                let st = match p.vfs.stat(
+                    p.root,
+                    cwd,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                    p.eaccess_cred,
+                )? {
+                    Ok(st) => st,
+                    Err(e) => return Some((Err(e), NativeFastOut::None)),
+                };
+                let enc = encode_stat(&st, ROOT_DEV);
+                out_buf[..128].copy_from_slice(&enc);
+                Some((
+                    Ok(0),
+                    NativeFastOut::Inline {
+                        va: buf_va,
+                        len: 128,
+                    },
+                ))
+            }
+            291 => {
+                let flags = args[2] as u32;
+                let mask = args[3] as u32;
+                let buf_va = args[4];
+                if mask & STATX_MNT_ID_UNIQUE != 0 || flags & AT_STATX_FORCE_SYNC != 0 {
+                    return None;
+                }
+                let flags = statx_flags(flags, mask).ok()?;
+                let st = match p.vfs.stat(
+                    p.root,
+                    cwd,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                    p.eaccess_cred,
+                )? {
+                    Ok(st) => st,
+                    Err(e) => return Some((Err(e), NativeFastOut::None)),
+                };
+                let enc = encode_statx(&encode_stat(&st, ROOT_DEV), ROOT_MOUNT, st.btime_ns);
+                out_buf[..256].copy_from_slice(&enc);
+                Some((
+                    Ok(0),
+                    NativeFastOut::Inline {
+                        va: buf_va,
+                        len: 256,
+                    },
+                ))
+            }
+            _ => None,
         }
     }
 
@@ -1210,12 +2177,14 @@ mod tests {
     use super::*;
     use crate::cell::RefCell;
     use crate::cred::OVERFLOW_ID;
+    use crate::fd::oflags;
     use crate::kernel::{Cx, Kernel, Shared};
     use crate::mm::flags::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED};
     use crate::pidns::PidNs;
     use crate::process::Tier;
     use crate::pseudo::{Entry, PseudoNode};
     use crate::task::{FsContext, Task, TaskState};
+    use crate::uaccess::UserSlice;
     use crate::vfs::{INIT_MNT_NS, MntNs, Node};
 
     fn run_fast_outcome(
@@ -4079,5 +5048,3035 @@ mod tests {
                 fs::close(cx, fd).unwrap();
             }
         });
+    }
+
+    struct OverlayNativeFixture {
+        cpu: Cpu,
+        shared: Arc<Shared>,
+        _dir: TempDir,
+        pid: Tid,
+        page: u64,
+        fast: Fast,
+        pinned_tmpfs_fd: i32,
+        unpinned_tmpfs_fd: i32,
+    }
+
+    impl OverlayNativeFixture {
+        fn new(name: &str) -> Self {
+            Self::new_with(name, |_, _| {})
+        }
+
+        fn new_with(name: &str, extra_store: impl FnOnce(&crate::vfs::store::Store, Ino)) -> Self {
+            use crate::vfs::Vfs;
+            use crate::vfs::store::{ROOT, Store};
+
+            let dir =
+                std::env::temp_dir().join(format!("appine-ovl-fast-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            {
+                let store = Store::create(&dir).unwrap();
+                let lower = store.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+                let _upper = store.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
+                let _work = store.mkdir(ROOT, b"work", 0o755, 0, 0).unwrap();
+                let _merged = store.mkdir(ROOT, b"merged", 0o755, 0, 0).unwrap();
+                let _pinned_mnt = store.mkdir(ROOT, b"pinned_tmp", 0o755, 0, 0).unwrap();
+
+                let etc = store.mkdir(lower, b"etc", 0o755, 0, 0).unwrap();
+                let _sub = store.mkdir(lower, b"sub", 0o755, 0, 0).unwrap();
+                let _proc = store.mkdir(lower, b"proc", 0o755, 0, 0).unwrap();
+                let _tmp = store.mkdir(lower, b"tmp", 0o777, 0, 0).unwrap();
+                let _cproc = store.mkdir(lower, b"custom_proc", 0o755, 0, 0).unwrap();
+                let _ctmp = store.mkdir(lower, b"custom_tmpfs", 0o777, 0, 0).unwrap();
+                let _cbind = store.mkdir(lower, b"custom_bind", 0o755, 0, 0).unwrap();
+                let _mnt_t = store.mkdir(lower, b"mnt_target", 0o755, 0, 0).unwrap();
+
+                let (_, mut f) = store.create_file(etc, b"demo.conf", 0o644, 0, 0).unwrap();
+                std::io::Write::write_all(&mut f, b"hello").unwrap();
+                store.create_file(etc, b"secret.conf", 0o600, 0, 0).unwrap();
+                store
+                    .create_file(etc, b"group_ro.conf", 0o040, 0, 42)
+                    .unwrap();
+                store.create_file(etc, b"nodac.conf", 0o000, 0, 0).unwrap();
+                let locked_dir = store.mkdir(etc, b"locked", 0o000, 0, 0).unwrap();
+                store
+                    .create_file(locked_dir, b"inside", 0o644, 0, 0)
+                    .unwrap();
+                store
+                    .symlink(etc, b"filelink", b"/etc/demo.conf", 0, 0)
+                    .unwrap();
+                store.symlink(etc, b"dirlink", b"/etc", 0, 0).unwrap();
+                store
+                    .symlink(
+                        etc,
+                        b"escape_proc",
+                        b"/custom_proc/self/cwd/etc/demo.conf",
+                        0,
+                        0,
+                    )
+                    .unwrap();
+                store.create_file(_sub, b"child.txt", 0o644, 0, 0).unwrap();
+                extra_store(&store, etc);
+            }
+
+            let mut kernel = Kernel::new(Tier::Interpreter);
+            kernel.vfs = Some(Rc::new(Vfs::open(&dir).unwrap()));
+            let (proc, _, mut cpu) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+            let shared = Arc::new(Shared::new(kernel));
+            let (page, fast, pinned_tmpfs_fd, unpinned_tmpfs_fd) = {
+                let k = shared.lock();
+                let task = k.tasks[&proc.pid].clone();
+                task.native_exec.set(true);
+                let mut state = task.state.borrow_mut();
+                let mut cx = Cx::new(&shared, k, &task, &mut state);
+                let page = cx
+                    .mm_mut()
+                    .mmap(
+                        0,
+                        PAGE_SIZE * 4,
+                        prot::READ | prot::WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS,
+                        None,
+                    )
+                    .unwrap();
+
+                let call_sys = |cx: &mut Cx<'_>, cpu: &mut Cpu, nr: u64, args: [u64; 6]| {
+                    let s = cpu.state_mut();
+                    s.x[..6].copy_from_slice(&args);
+                    s.x[8] = nr;
+                    let _ = super::super::dispatch(cx, cpu);
+                    let raw = cpu.state().x[0] as i64;
+                    if (-4095..0).contains(&raw) {
+                        Err(Errno((-raw) as i32))
+                    } else {
+                        Ok(raw as u64)
+                    }
+                };
+                let put_str = |cx: &Cx<'_>, off: u64, bytes: &[u8]| -> u64 {
+                    let addr = page + off;
+                    write_cstr(cx, addr, bytes);
+                    addr
+                };
+
+                // Mount a tmpfs that will be pinned as an extra lower layer of the overlay.
+                let s_src = put_str(&cx, 0x000, b"tmpfs");
+                let s_tgt = put_str(&cx, 0x100, b"/pinned_tmp");
+                let s_fs = put_str(&cx, 0x200, b"tmpfs");
+                call_sys(&mut cx, &mut cpu, 40, [s_src, s_tgt, s_fs, 0, 0, 0]).unwrap();
+                let s_pf = put_str(&cx, 0x300, b"/pinned_tmp/pin.dat");
+                let pinned_tmpfs_fd = call_sys(
+                    &mut cx,
+                    &mut cpu,
+                    56,
+                    [
+                        AT_FDCWD as i64 as u64,
+                        s_pf,
+                        (oflags::O_RDWR | oflags::O_CREAT) as u64,
+                        0o644,
+                        0,
+                        0,
+                    ],
+                )
+                .unwrap() as i32;
+
+                // Mount OverlayFS using lowerdir=/lower:/pinned_tmp,upperdir=/upper,workdir=/work.
+                let o_src = put_str(&cx, 0x000, b"overlay");
+                let o_tgt = put_str(&cx, 0x100, b"/merged");
+                let o_fs = put_str(&cx, 0x200, b"overlay");
+                let o_data = put_str(
+                    &cx,
+                    0x300,
+                    b"lowerdir=/lower:/pinned_tmp,upperdir=/upper,workdir=/work",
+                );
+                call_sys(&mut cx, &mut cpu, 40, [o_src, o_tgt, o_fs, 0, o_data, 0]).unwrap();
+
+                // Mount proc at /merged/proc and /merged/custom_proc, tmpfs at /merged/tmp and
+                // /merged/custom_tmpfs, and a bind mount at /merged/custom_bind.
+                let p_src = put_str(&cx, 0x000, b"proc");
+                let p_fs = put_str(&cx, 0x200, b"proc");
+                for tgt in [&b"/merged/proc"[..], b"/merged/custom_proc"] {
+                    let p_tgt = put_str(&cx, 0x100, tgt);
+                    call_sys(&mut cx, &mut cpu, 40, [p_src, p_tgt, p_fs, 0, 0, 0]).unwrap();
+                }
+                let t_src = put_str(&cx, 0x000, b"tmpfs");
+                let t_fs = put_str(&cx, 0x200, b"tmpfs");
+                for tgt in [&b"/merged/tmp"[..], b"/merged/custom_tmpfs"] {
+                    let t_tgt = put_str(&cx, 0x100, tgt);
+                    call_sys(&mut cx, &mut cpu, 40, [t_src, t_tgt, t_fs, 0, 0, 0]).unwrap();
+                }
+                let b_src = put_str(&cx, 0x000, b"/merged/sub");
+                let b_tgt = put_str(&cx, 0x100, b"/merged/custom_bind");
+                call_sys(
+                    &mut cx,
+                    &mut cpu,
+                    40,
+                    [b_src, b_tgt, 0, 4096 /* MS_BIND */, 0, 0],
+                )
+                .unwrap();
+
+                // chroot into /merged and chdir("/").
+                let root_p = put_str(&cx, 0x000, b"/merged");
+                call_sys(&mut cx, &mut cpu, 51, [root_p, 0, 0, 0, 0, 0]).unwrap();
+                let slash = put_str(&cx, 0x000, b"/");
+                call_sys(&mut cx, &mut cpu, 49, [slash, 0, 0, 0, 0, 0]).unwrap();
+
+                // Open a writable file on the unpinned tmpfs (/tmp/0).
+                let u_f = put_str(&cx, 0x300, b"/tmp/0");
+                let unpinned_tmpfs_fd = call_sys(
+                    &mut cx,
+                    &mut cpu,
+                    56,
+                    [
+                        AT_FDCWD as i64 as u64,
+                        u_f,
+                        (oflags::O_RDWR | oflags::O_CREAT) as u64,
+                        0o644,
+                        0,
+                        0,
+                    ],
+                )
+                .unwrap() as i32;
+
+                let fast = Fast::new(&shared, cx.task, cx.t);
+                (page, fast, pinned_tmpfs_fd, unpinned_tmpfs_fd)
+            };
+
+            Self {
+                cpu,
+                shared,
+                _dir: TempDir(dir),
+                pid: proc.pid,
+                page,
+                fast,
+                pinned_tmpfs_fd,
+                unpinned_tmpfs_fd,
+            }
+        }
+
+        fn put_cstr(&self, off: u64, s: &[u8]) -> u64 {
+            let addr = self.page + off;
+            let k = self.shared.lock();
+            let task = k.tasks[&self.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&self.shared, k, &task, &mut state);
+            write_cstr(&cx, addr, s);
+            addr
+        }
+
+        fn put_bytes(&self, off: u64, data: &[u8]) -> u64 {
+            let addr = self.page + off;
+            let k = self.shared.lock();
+            let task = k.tasks[&self.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&self.shared, k, &task, &mut state);
+            cx.mm()
+                .write(UserSlice::new(addr, data.len()), data)
+                .unwrap();
+            addr
+        }
+
+        fn read_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
+            let k = self.shared.lock();
+            let task = k.tasks[&self.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&self.shared, k, &task, &mut state);
+            let mut buf = vec![0u8; len];
+            cx.mm().read(UserSlice::new(addr, len), &mut buf).unwrap();
+            buf
+        }
+
+        fn sys(&mut self, nr: u64, args: [u64; 6]) -> Result<u64, Errno> {
+            let k = self.shared.lock();
+            let task = k.tasks[&self.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&self.shared, k, &task, &mut state);
+            let s = self.cpu.state_mut();
+            s.x[..6].copy_from_slice(&args);
+            s.x[8] = nr;
+            let _ = super::super::dispatch(&mut cx, &mut self.cpu);
+            self.fast.refresh(&self.shared, cx.task, cx.t);
+            let raw = self.cpu.state().x[0] as i64;
+            if (-4095..0).contains(&raw) {
+                Err(Errno((-raw) as i32))
+            } else {
+                Ok(raw as u64)
+            }
+        }
+
+        /// Mirrors `native::run_loop`: attempts BKL-free `Fast::native_syscall` first, then falls
+        /// back to BKL `syscall::dispatch` + `record_native_stat_cache`. Returns `(result,
+        /// inline_or_written_bytes, fast_hit)`.
+        fn native_stat_call(
+            &mut self,
+            nr: u64,
+            args: [u64; 6],
+            inline_path: Option<&[u8]>,
+        ) -> (Result<u64, Errno>, Vec<u8>, bool) {
+            let task = {
+                let k = self.shared.lock();
+                k.tasks[&self.pid].clone()
+            };
+            let mut out = [0u8; 512];
+            if let Some((res, kind)) =
+                self.fast
+                    .native_syscall(&self.shared, &task, nr, &args, inline_path, &mut out)
+            {
+                let bytes = match kind {
+                    NativeFastOut::Inline { len, .. } => out[..len].to_vec(),
+                    NativeFastOut::None => Vec::new(),
+                };
+                return (res, bytes, true);
+            }
+
+            let k = self.shared.lock();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&self.shared, k, &task, &mut state);
+            let expected_epoch = cx.t.vfs.as_ref().and_then(|v| {
+                self.shared
+                    .ovl_stat()
+                    .snapshot_epoch(v.store().host_writer_state())
+            });
+            let hint = inline_path.and_then(|p| {
+                if p.len() >= 256 {
+                    return None;
+                }
+                let mut buf = [0u8; 256];
+                buf[..p.len()].copy_from_slice(p);
+                Some((args[1], buf, p.len() as u16))
+            });
+            *cx.task.native_inline_path.borrow_mut() = hint;
+            *cx.task.native_last_stat_out.borrow_mut() = None;
+            cx.task.native_last_stat_ovl_mnt.set(None);
+            let s = self.cpu.state_mut();
+            s.x[..6].copy_from_slice(&args);
+            s.x[8] = nr;
+            let f = super::super::dispatch(&mut cx, &mut self.cpu);
+            *cx.task.native_inline_path.borrow_mut() = None;
+            let stat_out = cx.task.native_last_stat_out.borrow_mut().take();
+            let stat_ovl_mnt = cx.task.native_last_stat_ovl_mnt.take();
+            let raw = self.cpu.state().x[0] as i64;
+            let bytes = stat_out.clone().unwrap_or_default();
+            if matches!(f, super::super::Flow::Continue) {
+                self.fast.refresh(&self.shared, cx.task, cx.t);
+                record_native_stat_cache(
+                    &self.shared,
+                    &cx,
+                    &self.fast,
+                    nr,
+                    &args,
+                    inline_path,
+                    expected_epoch,
+                    raw,
+                    stat_out,
+                    stat_ovl_mnt,
+                );
+            }
+            let res = if (-4095..0).contains(&raw) {
+                Err(Errno((-raw) as i32))
+            } else {
+                Ok(raw as u64)
+            };
+            (res, bytes, false)
+        }
+
+        fn stat_path(&mut self, path: &[u8], flags: u32) -> (Result<u64, Errno>, Vec<u8>, bool) {
+            let p = self.put_cstr(0x000, path);
+            let buf = self.page + 0x1000;
+            self.native_stat_call(
+                79,
+                [AT_FDCWD as i64 as u64, p, buf, flags as u64, 0, 0],
+                Some(path),
+            )
+        }
+
+        fn access_path(
+            &mut self,
+            nr: u64,
+            path: &[u8],
+            amode: u32,
+            flags: u32,
+        ) -> (Result<u64, Errno>, bool) {
+            let p = self.put_cstr(0x000, path);
+            let (res, _, hit) = self.native_stat_call(
+                nr,
+                [AT_FDCWD as i64 as u64, p, amode as u64, flags as u64, 0, 0],
+                Some(path),
+            );
+            (res, hit)
+        }
+
+        fn readlink_path(
+            &mut self,
+            path: &[u8],
+            size: usize,
+        ) -> (Result<u64, Errno>, Vec<u8>, bool) {
+            let p = self.put_cstr(0x000, path);
+            let buf = self.page + 0x1000;
+            let (res, bytes, hit) = self.native_stat_call(
+                78,
+                [AT_FDCWD as i64 as u64, p, buf, size as u64, 0, 0],
+                Some(path),
+            );
+            let out = if hit {
+                bytes
+            } else if let Ok(n) = res {
+                self.read_bytes(buf, n as usize)
+            } else {
+                Vec::new()
+            };
+            (res, out, hit)
+        }
+
+        fn fstat_fd(&mut self, fd: i32) -> (Result<u64, Errno>, Vec<u8>, bool) {
+            let buf = self.page + 0x1000;
+            self.native_stat_call(80, [fd as u64, buf, 0, 0, 0, 0], None)
+        }
+
+        fn set_native_exec(&self, on: bool) {
+            let k = self.shared.lock();
+            k.tasks[&self.pid].native_exec.set(on);
+        }
+
+        fn refresh_fast(&mut self) {
+            self.shared.fast_changed();
+            let k = self.shared.lock();
+            let task = k.tasks[&self.pid].clone();
+            self.fast.refresh(&self.shared, &task, &task.state.borrow());
+        }
+    }
+
+    fn stat_mode(st: &[u8]) -> u32 {
+        u32::from_le_bytes(st[16..20].try_into().unwrap())
+    }
+    fn stat_nlink(st: &[u8]) -> u32 {
+        u32::from_le_bytes(st[20..24].try_into().unwrap())
+    }
+    fn stat_uid(st: &[u8]) -> u32 {
+        u32::from_le_bytes(st[24..28].try_into().unwrap())
+    }
+    fn stat_gid(st: &[u8]) -> u32 {
+        u32::from_le_bytes(st[28..32].try_into().unwrap())
+    }
+    fn stat_size(st: &[u8]) -> u64 {
+        u64::from_le_bytes(st[48..56].try_into().unwrap())
+    }
+    fn stat_mtime_sec(st: &[u8]) -> i64 {
+        i64::from_le_bytes(st[88..96].try_into().unwrap())
+    }
+
+    #[test]
+    fn native_fast_path_syscalls_and_fstat_use_inline_buffers_and_invalidate_cleanly() {
+        use crate::vfs::store::ROOT;
+
+        let fx = VfsFastFixture::new("native-fast-inline");
+        let shared = fx.shared.clone();
+        let path_addr = fx.page;
+        let buf_addr = fx.page + 0x400;
+
+        let (task, mut fast, fd, rw_fd, pipe_rd) = {
+            let k = shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+            let vfs = cx.vfs().unwrap();
+            let store = vfs.store();
+            let dir = store.mkdir(ROOT, b"etc", 0o755, 0, 0).unwrap();
+            let (f_ino, _) = store.create_file(dir, b"demo.conf", 0o644, 0, 0).unwrap();
+            let l_ino = store
+                .symlink(dir, b"demo.link", b"/etc/demo.conf", 0, 0)
+                .unwrap();
+            let _ = store.stat(ROOT).unwrap();
+            let _ = store.readdir(ROOT).unwrap();
+            let _ = store.stat(dir).unwrap();
+            let _ = store.readdir(dir).unwrap();
+            let _ = store.stat(f_ino).unwrap();
+            let _ = store.stat(l_ino).unwrap();
+            let _ = store.readlink(l_ino).unwrap();
+
+            write_cstr(&cx, path_addr, b"/etc/demo.conf");
+            let fd = super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, 0, 0).unwrap() as i32;
+            let rw_fd = super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, oflags::O_RDWR, 0)
+                .unwrap() as i32;
+            super::super::fs::pipe2(&mut cx, buf_addr, 0).unwrap();
+            let mut pbuf = [0u8; 8];
+            cx.mm()
+                .read(UserSlice::new(buf_addr, 8), &mut pbuf)
+                .unwrap();
+            let pipe_rd = i32::from_le_bytes(pbuf[..4].try_into().unwrap());
+            let fast = Fast::new(&shared, cx.task, cx.t);
+            (task.clone(), fast, fd, rw_fd, pipe_rd)
+        };
+
+        let mut out = [0u8; 512];
+
+        // 1. faccessat (48) & faccessat2 (439): hit for existing file and ENOENT for missing file
+        let res = fast
+            .native_syscall(
+                &shared,
+                &task,
+                48,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .expect("faccessat fast hit");
+        assert_eq!(res, (Ok(0), NativeFastOut::None));
+
+        let res_missing = fast
+            .native_syscall(
+                &shared,
+                &task,
+                439,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+                Some(b"/etc/does-not-exist"),
+                &mut out,
+            )
+            .expect("faccessat2 negative cache hit");
+        assert_eq!(res_missing, (Err(Errno::ENOENT), NativeFastOut::None));
+
+        // 2. newfstatat (79): writes 128-byte stat inline without BKL
+        let res_stat = fast
+            .native_syscall(
+                &shared,
+                &task,
+                79,
+                &[AT_FDCWD as i64 as u64, path_addr, buf_addr, 0, 0, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .expect("newfstatat fast hit");
+        assert_eq!(
+            res_stat,
+            (
+                Ok(0),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 128
+                }
+            )
+        );
+        let stat_bytes = out[..128].to_vec();
+
+        // AT_STATX_FORCE_SYNC falls back cleanly for both newfstatat and statx.
+        assert!(
+            fast.native_syscall(
+                &shared,
+                &task,
+                79,
+                &[
+                    AT_FDCWD as i64 as u64,
+                    path_addr,
+                    buf_addr,
+                    AT_STATX_FORCE_SYNC as u64,
+                    0,
+                    0
+                ],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .is_none()
+        );
+
+        // 3. statx (291): writes 256-byte statx inline without BKL; STATX_MNT_ID_UNIQUE falls back.
+        let res_statx = fast
+            .native_syscall(
+                &shared,
+                &task,
+                291,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0x7ff, buf_addr, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .expect("statx fast hit");
+        assert_eq!(
+            res_statx,
+            (
+                Ok(0),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 256
+                }
+            )
+        );
+        assert!(
+            fast.native_syscall(
+                &shared,
+                &task,
+                291,
+                &[
+                    AT_FDCWD as i64 as u64,
+                    path_addr,
+                    0,
+                    STATX_MNT_ID_UNIQUE as u64,
+                    buf_addr,
+                    0
+                ],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .is_none()
+        );
+
+        // 4. readlinkat (78): writes target bytes inline without BKL, including truncation
+        let res_rl = fast
+            .native_syscall(
+                &shared,
+                &task,
+                78,
+                &[AT_FDCWD as i64 as u64, path_addr, buf_addr, 256, 0, 0],
+                Some(b"/etc/demo.link"),
+                &mut out,
+            )
+            .expect("readlinkat fast hit");
+        assert_eq!(
+            res_rl,
+            (
+                Ok(14),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 14
+                }
+            )
+        );
+        assert_eq!(&out[..14], b"/etc/demo.conf");
+
+        let res_rl_trunc = fast
+            .native_syscall(
+                &shared,
+                &task,
+                78,
+                &[AT_FDCWD as i64 as u64, path_addr, buf_addr, 4, 0, 0],
+                Some(b"/etc/demo.link"),
+                &mut out,
+            )
+            .expect("readlinkat truncated hit");
+        assert_eq!(
+            res_rl_trunc,
+            (
+                Ok(4),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 4
+                }
+            )
+        );
+        assert_eq!(&out[..4], b"/etc");
+
+        // 5. fstat (80) on read-only regular fd hits; writable fd, pipe fd, bad fd fall back
+        let res_fstat = fast
+            .native_syscall(
+                &shared,
+                &task,
+                80,
+                &[fd as u64, buf_addr, 0, 0, 0, 0],
+                None,
+                &mut out,
+            )
+            .expect("fstat fast hit");
+        assert_eq!(
+            res_fstat,
+            (
+                Ok(0),
+                NativeFastOut::Inline {
+                    va: buf_addr,
+                    len: 128
+                }
+            )
+        );
+        assert_eq!(&out[..128], stat_bytes.as_slice());
+
+        for non_fast_fd in [rw_fd, pipe_rd, 999, -1] {
+            assert!(
+                fast.native_syscall(
+                    &shared,
+                    &task,
+                    80,
+                    &[non_fast_fd as u64, buf_addr, 0, 0, 0, 0],
+                    None,
+                    &mut out,
+                )
+                .is_none(),
+                "fd {non_fast_fd} must fall back"
+            );
+        }
+
+        // 6. dup3, close_range, and close on FastRoReg::Store bump ro_reg_epoch so fast fstat
+        //    never returns stale metadata for a replaced or closed descriptor.
+        let dup_fd = {
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let target = 20;
+            super::super::fs::dup3(&mut cx, fd, target, 0).unwrap();
+            target
+        };
+        assert!(
+            fast.native_syscall(
+                &shared,
+                &task,
+                80,
+                &[fd as u64, buf_addr, 0, 0, 0, 0],
+                None,
+                &mut out,
+            )
+            .is_none(),
+            "dup3 must bump ro_reg_epoch and invalidate cached FastRoReg::Store snapshot"
+        );
+        {
+            let k = shared.lock();
+            fast.refresh(&shared, &task, &task.state.borrow());
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            assert!(
+                fast.native_syscall(
+                    &shared,
+                    &task,
+                    80,
+                    &[dup_fd as u64, buf_addr, 0, 0, 0, 0],
+                    None,
+                    &mut out,
+                )
+                .is_some()
+            );
+            super::super::fs::close_range(&mut cx, dup_fd as u32, dup_fd as u32, 0).unwrap();
+        }
+        assert!(
+            fast.native_syscall(
+                &shared,
+                &task,
+                80,
+                &[dup_fd as u64, buf_addr, 0, 0, 0, 0],
+                None,
+                &mut out,
+            )
+            .is_none(),
+            "close_range must bump ro_reg_epoch for FastRoReg::Store"
+        );
+        {
+            let _k = shared.lock();
+            fast.refresh(&shared, &task, &task.state.borrow());
+        }
+
+        // 7. Unlinking /etc/demo.conf while `fd` stays open causes fast fstat to fall back
+        // (never returning stale nlink == 1!) and path faccessat to never return stale Ok(0).
+        {
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&shared, k, &task, &mut state);
+            let dir = cx
+                .vfs()
+                .unwrap()
+                .store()
+                .lookup(ROOT, b"etc")
+                .unwrap()
+                .unwrap();
+            cx.vfs().unwrap().store().unlink(dir, b"demo.conf").unwrap();
+        }
+        assert!(
+            fast.native_syscall(
+                &shared,
+                &task,
+                80,
+                &[fd as u64, buf_addr, 0, 0, 0, 0],
+                None,
+                &mut out,
+            )
+            .is_none(),
+            "unlinked open ROOT_MOUNT fd must fall back to BKL fstat"
+        );
+        let after_unlink = fast.native_syscall(
+            &shared,
+            &task,
+            48,
+            &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+            Some(b"/etc/demo.conf"),
+            &mut out,
+        );
+        assert_ne!(after_unlink, Some((Ok(0), NativeFastOut::None)));
+
+        // 8. Epoch invalidation (e.g. chdir / chroot) forces clean fallback until refresh
+        shared.fast_changed();
+        assert!(
+            fast.native_syscall(
+                &shared,
+                &task,
+                48,
+                &[AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn overlay_stat_cache_invalidates_across_every_mutating_syscall() {
+        let mut fx = OverlayNativeFixture::new("invalidation-all");
+
+        let assert_warm = |fx: &mut OverlayNativeFixture| {
+            let (r1, _, hit1) = fx.stat_path(b"/etc/demo.conf", 0);
+            assert_eq!(r1, Ok(0));
+            assert!(!hit1, "expected initial BKL miss before warming");
+            let (r2, _, hit2) = fx.stat_path(b"/etc/demo.conf", 0);
+            assert_eq!(r2, Ok(0));
+            assert!(hit2, "expected OverlayStatCache hit after warming");
+        };
+
+        // 1. Positive + negative warming and cache hit verification
+        assert_warm(&mut fx);
+        let (r, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(!hit);
+        let (r, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(hit, "pure-overlay ENOENT must hit cache");
+
+        // 2. Non-mutating syscalls & non-overlay fds preserve cached entries
+        let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+        let ro_fd = fx
+            .sys(56, [AT_FDCWD as i64 as u64, p_demo, 0, 0, 0, 0])
+            .unwrap() as i32;
+        let _ = fx.sys(57, [ro_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit, "O_RDONLY openat + close must preserve cache");
+
+        // Pipe write, memfd write, unpinned tmpfs write preserve cache
+        let pipe_buf = fx.page + 0x500;
+        fx.sys(59, [pipe_buf, 0, 0, 0, 0, 0]).unwrap();
+        let pbytes = fx.read_bytes(pipe_buf, 8);
+        let p_rd = i32::from_le_bytes(pbytes[..4].try_into().unwrap());
+        let p_wr = i32::from_le_bytes(pbytes[4..8].try_into().unwrap());
+        let payload = fx.put_bytes(0x600, b"xy");
+        fx.sys(64, [p_wr as u64, payload, 2, 0, 0, 0]).unwrap();
+        fx.sys(64, [fx.unpinned_tmpfs_fd as u64, payload, 2, 0, 0, 0])
+            .unwrap();
+        let m_name = fx.put_cstr(0x700, b"m");
+        let memfd = fx.sys(279, [m_name, 0, 0, 0, 0, 0]).unwrap() as i32;
+        fx.sys(64, [memfd as u64, payload, 2, 0, 0, 0]).unwrap();
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            hit,
+            "pipe, unpinned tmpfs, and memfd writes must preserve OverlayStatCache"
+        );
+        fx.sys(57, [p_rd as u64, 0, 0, 0, 0, 0]).unwrap();
+        fx.sys(57, [p_wr as u64, 0, 0, 0, 0, 0]).unwrap();
+        fx.sys(57, [memfd as u64, 0, 0, 0, 0, 0]).unwrap();
+
+        // Writing to a tmpfs pinned as an overlay lower layer MUST invalidate cache!
+        fx.sys(64, [fx.pinned_tmpfs_fd as u64, payload, 2, 0, 0, 0])
+            .unwrap();
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit, "write to pinned overlay-layer tmpfs must invalidate");
+
+        // Writing to a /proc fd MUST invalidate cache!
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit);
+        let proc_f = fx.put_cstr(0x000, b"/proc/self/comm");
+        let pfd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    proc_f,
+                    oflags::O_WRONLY as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap() as i32;
+        let comm = fx.put_bytes(0x600, b"testproc");
+        let _ = fx.sys(64, [pfd as u64, comm, 8, 0, 0, 0]);
+        fx.sys(57, [pfd as u64, 0, 0, 0, 0, 0]).unwrap();
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit, "write to /proc fd must invalidate OverlayStatCache");
+
+        // 3. openat(O_CREAT) invalidates cached ENOENT
+        let (r, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(!hit);
+        let (r, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(hit);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        let cfd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_cr,
+                    (oflags::O_RDWR | oflags::O_CREAT) as u64,
+                    0o644,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap() as i32;
+        let (r, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit, "openat(O_CREAT) must invalidate cached ENOENT");
+        assert_eq!(stat_size(&st), 0);
+
+        // 4. write & pwrite invalidate cached size
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let data = fx.put_bytes(0x600, b"12345678");
+        fx.sys(64, [cfd as u64, data, 8, 0, 0, 0]).unwrap();
+        let (r, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 8);
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        fx.sys(68, [cfd as u64, data, 4, 8, 0, 0]).unwrap();
+        let (r, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 12);
+
+        // 5. fallocate, ftruncate, truncate, openat(O_TRUNC)
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        fx.sys(47, [cfd as u64, 0, 0, 64, 0, 0]).unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 64);
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        fx.sys(46, [cfd as u64, 20, 0, 0, 0, 0]).unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 20);
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        fx.sys(45, [p_cr, 10, 0, 0, 0, 0]).unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 10);
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        let tfd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_cr,
+                    (oflags::O_WRONLY | oflags::O_TRUNC) as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap() as i32;
+        fx.sys(57, [tfd as u64, 0, 0, 0, 0, 0]).unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 0);
+
+        // 6. fchmod, fchmodat, fchmodat2, fchown, fchownat
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        fx.sys(52, [cfd as u64, 0o600, 0, 0, 0, 0]).unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_mode(&st) & 0o777, 0o600);
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        fx.sys(53, [AT_FDCWD as i64 as u64, p_cr, 0o640, 0, 0, 0])
+            .unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_mode(&st) & 0o777, 0o640);
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        fx.sys(452, [AT_FDCWD as i64 as u64, p_cr, 0o644, 0, 0, 0])
+            .unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_mode(&st) & 0o777, 0o644);
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        fx.sys(55, [cfd as u64, 1000, 1001, 0, 0, 0]).unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!((stat_uid(&st), stat_gid(&st)), (1000, 1001));
+
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        fx.sys(54, [AT_FDCWD as i64 as u64, p_cr, 0, 0, 0, 0])
+            .unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!((stat_uid(&st), stat_gid(&st)), (0, 0));
+
+        // 7. utimensat invalidates cached mtime
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let mut ts = [0u8; 32];
+        ts[0..8].copy_from_slice(&1_700_000_000i64.to_le_bytes());
+        ts[16..24].copy_from_slice(&1_700_000_123i64.to_le_bytes());
+        let ts_addr = fx.put_bytes(0x600, &ts);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        fx.sys(88, [AT_FDCWD as i64 as u64, p_cr, ts_addr, 0, 0, 0])
+            .unwrap();
+        let (_, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit);
+        assert_eq!(stat_mtime_sec(&st), 1_700_000_123);
+
+        // 8. setxattr invalidates cache
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(hit);
+        let p_cr = fx.put_cstr(0x000, b"/etc/created.txt");
+        let xname = fx.put_cstr(0x200, b"user.test");
+        let xval = fx.put_bytes(0x300, b"val");
+        fx.sys(5, [p_cr, xname, xval, 3, 0, 0]).unwrap();
+        let (_, _, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert!(!hit, "setxattr must invalidate OverlayStatCache");
+
+        // 9. linkat invalidates both new path ENOENT and source st_nlink
+        let (r, _, _) = fx.stat_path(b"/etc/created.link", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        let (_, _, hit) = fx.stat_path(b"/etc/created.link", 0);
+        assert!(hit);
+        let p_old = fx.put_cstr(0x000, b"/etc/created.txt");
+        let p_new = fx.put_cstr(0x200, b"/etc/created.link");
+        fx.sys(
+            37,
+            [
+                AT_FDCWD as i64 as u64,
+                p_old,
+                AT_FDCWD as i64 as u64,
+                p_new,
+                0,
+                0,
+            ],
+        )
+        .unwrap();
+        let (r, st, hit) = fx.stat_path(b"/etc/created.link", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_nlink(&st), 2);
+        let (r, st, hit) = fx.stat_path(b"/etc/created.txt", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_nlink(&st), 2);
+
+        // 10. renameat2 invalidates old (Ok -> ENOENT) and new (ENOENT -> Ok)
+        let (r, _, _) = fx.stat_path(b"/etc/renamed.link", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        let (_, _, hit) = fx.stat_path(b"/etc/renamed.link", 0);
+        assert!(hit);
+        let p_old = fx.put_cstr(0x000, b"/etc/created.link");
+        let p_new = fx.put_cstr(0x200, b"/etc/renamed.link");
+        fx.sys(
+            276,
+            [
+                AT_FDCWD as i64 as u64,
+                p_old,
+                AT_FDCWD as i64 as u64,
+                p_new,
+                0,
+                0,
+            ],
+        )
+        .unwrap();
+        let (r, _, hit) = fx.stat_path(b"/etc/created.link", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(!hit);
+        let (r, _, hit) = fx.stat_path(b"/etc/renamed.link", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+
+        // 11. unlinkat invalidates Ok -> ENOENT
+        let (_, _, hit) = fx.stat_path(b"/etc/renamed.link", 0);
+        assert!(hit);
+        let p_rm = fx.put_cstr(0x000, b"/etc/renamed.link");
+        fx.sys(35, [AT_FDCWD as i64 as u64, p_rm, 0, 0, 0, 0])
+            .unwrap();
+        let (r, _, hit) = fx.stat_path(b"/etc/renamed.link", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(!hit);
+
+        // 12. symlinkat invalidates readlinkat ENOENT -> target
+        let (r, _, _) = fx.readlink_path(b"/etc/new.sym", 64);
+        assert_eq!(r, Err(Errno::ENOENT));
+        let (_, _, hit) = fx.readlink_path(b"/etc/new.sym", 64);
+        assert!(hit);
+        let tgt = fx.put_cstr(0x000, b"/etc/demo.conf");
+        let linkp = fx.put_cstr(0x200, b"/etc/new.sym");
+        fx.sys(36, [tgt, AT_FDCWD as i64 as u64, linkp, 0, 0, 0])
+            .unwrap();
+        let (r, out, hit) = fx.readlink_path(b"/etc/new.sym", 64);
+        assert_eq!(r, Ok(14));
+        assert!(!hit);
+        assert_eq!(out, b"/etc/demo.conf");
+        let (r, out, hit) = fx.readlink_path(b"/etc/new.sym", 64);
+        assert_eq!(r, Ok(14));
+        assert!(hit);
+        assert_eq!(out, b"/etc/demo.conf");
+
+        // 13. mkdirat & rmdir (unlinkat AT_REMOVEDIR)
+        let (r, _, _) = fx.stat_path(b"/etc/newdir", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        let (_, _, hit) = fx.stat_path(b"/etc/newdir", 0);
+        assert!(hit);
+        let dpath = fx.put_cstr(0x000, b"/etc/newdir");
+        fx.sys(34, [AT_FDCWD as i64 as u64, dpath, 0o755, 0, 0, 0])
+            .unwrap();
+        let (r, _, hit) = fx.stat_path(b"/etc/newdir", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        let (_, _, hit) = fx.stat_path(b"/etc/newdir", 0);
+        assert!(hit);
+        let dpath = fx.put_cstr(0x000, b"/etc/newdir");
+        fx.sys(
+            35,
+            [
+                AT_FDCWD as i64 as u64,
+                dpath,
+                0x200, /* AT_REMOVEDIR */
+                0,
+                0,
+                0,
+            ],
+        )
+        .unwrap();
+        let (r, _, hit) = fx.stat_path(b"/etc/newdir", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(!hit);
+
+        // 14. mount & umount2 invalidate cache immediately
+        let (r, _, _) = fx.stat_path(b"/mnt_target/probe", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        let (_, _, hit) = fx.stat_path(b"/mnt_target/probe", 0);
+        assert!(hit);
+        let ms = fx.put_cstr(0x000, b"tmpfs");
+        let mt = fx.put_cstr(0x100, b"/mnt_target");
+        let mf = fx.put_cstr(0x200, b"tmpfs");
+        fx.sys(40, [ms, mt, mf, 0, 0, 0]).unwrap();
+        let (_, _, hit) = fx.stat_path(b"/mnt_target/probe", 0);
+        assert!(!hit, "mount must invalidate OverlayStatCache");
+        let mt = fx.put_cstr(0x100, b"/mnt_target");
+        fx.sys(39, [mt, 0, 0, 0, 0, 0]).unwrap();
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit, "umount2 must invalidate OverlayStatCache");
+
+        // 15. chdir & fchdir update cwd_ovl cleanly
+        let (r, _, _) = fx.stat_path(b"etc/demo.conf", 0);
+        assert_eq!(r, Ok(0));
+        let (_, _, hit) = fx.stat_path(b"etc/demo.conf", 0);
+        assert!(hit);
+        let p_sub = fx.put_cstr(0x000, b"/sub");
+        fx.sys(49, [p_sub, 0, 0, 0, 0, 0]).unwrap();
+        let (r, _, hit) = fx.stat_path(b"etc/demo.conf", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(!hit);
+        let (r, _, _) = fx.stat_path(b"child.txt", 0);
+        assert_eq!(r, Ok(0));
+        let (r, _, hit) = fx.stat_path(b"child.txt", 0);
+        assert_eq!(r, Ok(0));
+        assert!(hit);
+        let p_root = fx.put_cstr(0x000, b"/");
+        let root_fd = fx
+            .sys(56, [AT_FDCWD as i64 as u64, p_root, 0, 0, 0, 0])
+            .unwrap() as i32;
+        fx.sys(50, [root_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+        fx.sys(57, [root_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+
+        // 16. madvise(MADV_REMOVE), mmap(MAP_SHARED|PROT_WRITE), mprotect(PROT_WRITE), bind(AF_UNIX)
+        let zero = [0u64; 6];
+        assert!(!is_non_fs_mutating_syscall(200, &zero)); // bind
+        assert!(!is_non_fs_mutating_syscall(93, &zero)); // exit
+        assert!(!is_non_fs_mutating_syscall(94, &zero)); // exit_group
+        assert!(!is_non_fs_mutating_syscall(167, &zero)); // prctl
+        assert!(!is_non_fs_mutating_syscall(
+            233,
+            &[0, 4096, 9 /* MADV_REMOVE */, 0, 0, 0]
+        ));
+        assert!(is_non_fs_mutating_syscall(
+            233,
+            &[0, 4096, 4 /* MADV_DONTNEED */, 0, 0, 0]
+        ));
+        assert!(!is_non_fs_mutating_syscall(
+            222,
+            &[
+                0,
+                4096,
+                libc::PROT_WRITE as u64,
+                libc::MAP_SHARED as u64,
+                3,
+                0
+            ]
+        ));
+        assert!(!is_non_fs_mutating_syscall(
+            222,
+            &[
+                0,
+                4096,
+                libc::PROT_READ as u64,
+                (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64,
+                3,
+                0
+            ]
+        ));
+        assert!(!is_non_fs_mutating_syscall(
+            216,
+            &[0, 4096, 4096, 2 /* MREMAP_FIXED */, 0x20000, 0]
+        ));
+        assert!(!is_non_fs_mutating_syscall(
+            226,
+            &[
+                0,
+                4096,
+                (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                0,
+                0,
+                0
+            ]
+        ));
+        assert!(is_non_fs_mutating_syscall(
+            226,
+            &[0, 4096, (libc::PROT_READ | libc::PROT_EXEC) as u64, 0, 0, 0]
+        ));
+
+        // 17. Read that advances atime on an overlay mount invalidates cached stat/fstat
+        // Set atime strictly older than mtime so relatime triggers an atime update on read.
+        let mut old_ts = [0u8; 32];
+        old_ts[0..8].copy_from_slice(&1_600_000_000i64.to_le_bytes());
+        old_ts[16..24].copy_from_slice(&1_700_000_000i64.to_le_bytes());
+        let old_ts_addr = fx.put_bytes(0x600, &old_ts);
+        let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+        fx.sys(88, [AT_FDCWD as i64 as u64, p_demo, old_ts_addr, 0, 0, 0])
+            .unwrap();
+        let (_, st_before, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit);
+        assert_eq!(
+            i64::from_le_bytes(st_before[72..80].try_into().unwrap()),
+            1_600_000_000
+        );
+        let rfd = fx
+            .sys(56, [AT_FDCWD as i64 as u64, p_demo, 0, 0, 0, 0])
+            .unwrap() as i32;
+        let rbuf = fx.page + 0x800;
+        let n = fx.sys(63, [rfd as u64, rbuf, 5, 0, 0, 0]).unwrap();
+        assert_eq!(n, 5);
+        fx.sys(57, [rfd as u64, 0, 0, 0, 0, 0]).unwrap();
+        let (_, st_after, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            !hit,
+            "read() that updates atime must invalidate OverlayStatCache"
+        );
+        assert_ne!(st_before[72..80], st_after[72..80]);
+
+        // 18. chroot invalidates fast_epoch and ovl_stat, serving new root
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit);
+        let p_sub = fx.put_cstr(0x000, b"/sub");
+        fx.sys(51, [p_sub, 0, 0, 0, 0, 0]).unwrap();
+        let (r, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r, Err(Errno::ENOENT));
+        assert!(!hit);
+        let (r, _, _) = fx.stat_path(b"/child.txt", 0);
+        assert_eq!(r, Ok(0));
+        let (r, _, hit) = fx.stat_path(b"/child.txt", 0);
+        assert_eq!(r, Ok(0));
+        assert!(hit);
+
+        fx.sys(57, [cfd as u64, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn overlay_stat_cache_isolates_credentials_capabilities_and_access_modes() {
+        use crate::cred::{cap, secbit};
+
+        let mut fx = OverlayNativeFixture::new("cred-boundaries");
+
+        // 1. Root with CAP_DAC_OVERRIDE can R_OK /etc/secret.conf (0o600) and /etc/nodac.conf (0o000)
+        //    and stat /etc/locked/inside (parent 0o000).
+        let (r, _) = fx.access_path(48, b"/etc/secret.conf", 4, 0);
+        assert_eq!(r, Ok(0));
+        let (r, hit) = fx.access_path(48, b"/etc/secret.conf", 4, 0);
+        assert_eq!(r, Ok(0));
+        assert!(hit);
+        let (r, _) = fx.access_path(48, b"/etc/nodac.conf", 4, 0);
+        assert_eq!(r, Ok(0));
+        let (r, _, _) = fx.stat_path(b"/etc/locked/inside", 0);
+        assert_eq!(r, Ok(0));
+        let (r, _, hit) = fx.stat_path(b"/etc/locked/inside", 0);
+        assert_eq!(r, Ok(0));
+        assert!(hit);
+
+        // 2. Dropping CAP_DAC_OVERRIDE & CAP_DAC_READ_SEARCH via capset must NOT hit cached Ok(0)
+        let hdr = fx.put_bytes(0x400, &[0x22, 0x05, 0x08, 0x20, 0, 0, 0, 0]); // CAPABILITY_VERSION_3
+        let zero_caps = [0u8; 24];
+        let data = fx.put_bytes(0x420, &zero_caps);
+        fx.sys(91, [hdr, data, 0, 0, 0, 0]).unwrap();
+        let (r, hit) = fx.access_path(48, b"/etc/nodac.conf", 4, 0);
+        assert_eq!(r, Err(Errno::EACCES));
+        assert!(!hit, "dropping CAP_DAC_OVERRIDE must not hit cached Ok(0)");
+        let (r, _, hit) = fx.stat_path(b"/etc/locked/inside", 0);
+        assert_eq!(r, Err(Errno::EACCES));
+        assert!(
+            !hit,
+            "dropping CAP_DAC_READ_SEARCH must not hit cached Ok(0)"
+        );
+
+        // 3. Direct credential boundary: ruid=0, euid=1000, fsuid=1000, cap_effective=0 with
+        //    cap_permitted = CAP_DAC_OVERRIDE vs cap_permitted = 0 (for_access() boundary!).
+        let set_cred = |fx: &mut OverlayNativeFixture,
+                        mut edit: Box<dyn FnMut(&mut crate::cred::Cred)>| {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&fx.shared, k, &task, &mut state);
+            let mut c = cx.cred();
+            edit(&mut c);
+            cx.set_cred(c);
+            fx.fast.refresh(&fx.shared, cx.task, cx.t);
+        };
+        set_cred(
+            &mut fx,
+            Box::new(|c| {
+                c.ruid = 0;
+                c.euid = 1000;
+                c.suid = 0;
+                c.fsuid = 1000;
+                c.rgid = 1000;
+                c.egid = 1000;
+                c.sgid = 1000;
+                c.fsgid = 1000;
+                c.cap_effective = 0;
+                c.cap_permitted = 1u64 << cap::DAC_OVERRIDE;
+                c.securebits = 0;
+            }),
+        );
+        // Real-ID faccessat uses for_access(), which grants cap_permitted when ruid==0!
+        let (r, _) = fx.access_path(48, b"/etc/nodac.conf", 4, 0);
+        assert_eq!(r, Ok(0));
+        let (r, hit) = fx.access_path(48, b"/etc/nodac.conf", 4, 0);
+        assert_eq!(r, Ok(0));
+        assert!(hit);
+        // AT_EACCESS uses effective creds (fsuid=1000, cap_effective=0) -> EACCES!
+        let (r, hit) = fx.access_path(439, b"/etc/nodac.conf", 4, AT_EACCESS);
+        assert_eq!(r, Err(Errno::EACCES));
+        assert!(!hit);
+        // Now construct an OvlStatKey differing ONLY in access_caps (simulating cap_permitted=0
+        // or SECBIT_NO_SETUID_FIXUP) and prove the cache does NOT collide even without epoch bump!
+        let key_with_perm = fx
+            .fast
+            .ovl_cache_key(
+                48,
+                &[AT_FDCWD as i64 as u64, 0, 4, 0, 0, 0],
+                Some(b"/etc/nodac.conf"),
+            )
+            .unwrap();
+        let host_writers = fx
+            .shared
+            .lock()
+            .vfs
+            .as_ref()
+            .unwrap()
+            .store()
+            .host_writer_state()
+            .clone();
+        assert!(
+            fx.shared
+                .ovl_stat()
+                .get(&host_writers, &key_with_perm)
+                .is_some()
+        );
+        let key_without_perm = OvlStatKey {
+            access_caps: 0,
+            ..key_with_perm.clone()
+        };
+        assert!(
+            fx.shared
+                .ovl_stat()
+                .get(&host_writers, &key_without_perm)
+                .is_none(),
+            "access_caps must isolate for_access() cap_permitted / NO_SETUID_FIXUP"
+        );
+        set_cred(
+            &mut fx,
+            Box::new(|c| {
+                c.securebits = secbit::NO_SETUID_FIXUP;
+            }),
+        );
+        let (r, hit) = fx.access_path(48, b"/etc/nodac.conf", 4, 0);
+        assert_eq!(r, Err(Errno::EACCES));
+        assert!(
+            !hit,
+            "SECBIT_NO_SETUID_FIXUP must drop for_access() root caps"
+        );
+
+        // 4. Real-ID faccessat vs AT_EACCESS faccessat2 with ruid=1000, euid=0, fsuid=0 on 0o600
+        //    file: BOTH cached simultaneously under distinct keys without cross-contamination!
+        set_cred(
+            &mut fx,
+            Box::new(|c| {
+                c.ruid = 1000;
+                c.euid = 0;
+                c.suid = 0;
+                c.fsuid = 0;
+                c.rgid = 1000;
+                c.egid = 0;
+                c.sgid = 0;
+                c.fsgid = 0;
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+                c.securebits = 0;
+            }),
+        );
+        let (r_real, _) = fx.access_path(48, b"/etc/secret.conf", 4, 0);
+        assert_eq!(r_real, Err(Errno::EACCES));
+        let (r_eff, _) = fx.access_path(439, b"/etc/secret.conf", 4, AT_EACCESS);
+        assert_eq!(r_eff, Ok(0));
+        let (r_real2, hit_real) = fx.access_path(48, b"/etc/secret.conf", 4, 0);
+        let (r_eff2, hit_eff) = fx.access_path(439, b"/etc/secret.conf", 4, AT_EACCESS);
+        assert_eq!(r_real2, Err(Errno::EACCES));
+        assert_eq!(r_eff2, Ok(0));
+        assert!(hit_real && hit_eff);
+
+        // 5. fsuid / fsgid switch isolates stat/access
+        fx.sys(151, [1000, 0, 0, 0, 0, 0]).unwrap(); // setfsuid(1000)
+        let (r_eff3, hit3) = fx.access_path(439, b"/etc/secret.conf", 4, AT_EACCESS);
+        assert_eq!(r_eff3, Err(Errno::EACCES));
+        assert!(!hit3, "setfsuid change must not hit old fsuid=0 entry");
+
+        // 6. Supplementary groups (`setgroups`): group 42 grants R_OK on /etc/group_ro.conf (0o040)
+        set_cred(
+            &mut fx,
+            Box::new(|c| {
+                c.ruid = 1000;
+                c.euid = 1000;
+                c.suid = 1000;
+                c.fsuid = 1000;
+                c.rgid = 1000;
+                c.egid = 1000;
+                c.sgid = 1000;
+                c.fsgid = 1000;
+                c.cap_effective = 1u64 << cap::SETGID;
+                c.cap_permitted = 1u64 << cap::SETGID;
+                c.groups = Rc::from(vec![42u32]);
+            }),
+        );
+        let (r, _) = fx.access_path(439, b"/etc/group_ro.conf", 4, AT_EACCESS);
+        assert_eq!(r, Ok(0));
+        let (r, hit) = fx.access_path(439, b"/etc/group_ro.conf", 4, AT_EACCESS);
+        assert_eq!(r, Ok(0));
+        assert!(hit);
+        // Verify key-level isolation on supplementary groups even without epoch bump
+        let key_g42 = fx
+            .fast
+            .ovl_cache_key(
+                439,
+                &[AT_FDCWD as i64 as u64, 0, 4, AT_EACCESS as u64, 0, 0],
+                Some(b"/etc/group_ro.conf"),
+            )
+            .unwrap();
+        let key_g99 = OvlStatKey {
+            groups: Arc::from([99u32]),
+            ..key_g42
+        };
+        assert!(fx.shared.ovl_stat().get(&host_writers, &key_g99).is_none());
+        // Drop supplementary groups via real setgroups(0, NULL)
+        fx.sys(159, [0, 0, 0, 0, 0, 0]).unwrap();
+        let (r, hit) = fx.access_path(439, b"/etc/group_ro.conf", 4, AT_EACCESS);
+        assert_eq!(r, Err(Errno::EACCES));
+        assert!(!hit, "setgroups([]) must revoke group-42 read access");
+
+        // 7. AT_SYMLINK_NOFOLLOW vs follow, AT_EMPTY_PATH, and non-AT_FDCWD dirfd
+        let (r_f, st_f, _) = fx.stat_path(b"/etc/filelink", 0);
+        let (r_nf, st_nf, _) = fx.stat_path(b"/etc/filelink", AT_SYMLINK_NOFOLLOW);
+        assert_eq!((r_f, r_nf), (Ok(0), Ok(0)));
+        assert_eq!(stat_mode(&st_f) & 0o170000, 0o100000); // S_IFREG
+        assert_eq!(stat_mode(&st_nf) & 0o170000, 0o120000); // S_IFLNK
+        let (_, st_f2, hit_f) = fx.stat_path(b"/etc/filelink", 0);
+        let (_, st_nf2, hit_nf) = fx.stat_path(b"/etc/filelink", AT_SYMLINK_NOFOLLOW);
+        assert!(hit_f && hit_nf);
+        assert_eq!(st_f, st_f2);
+        assert_eq!(st_nf, st_nf2);
+
+        // AT_EMPTY_PATH with open dirfd must never hit path cache
+        let p_etc = fx.put_cstr(0x000, b"/etc");
+        let etc_fd = fx
+            .sys(56, [AT_FDCWD as i64 as u64, p_etc, 0, 0, 0, 0])
+            .unwrap() as i32;
+        let empty = fx.put_cstr(0x100, b"");
+        let buf = fx.page + 0x1000;
+        let (r, _, hit) = fx.native_stat_call(
+            79,
+            [
+                etc_fd as u64,
+                empty,
+                buf,
+                0x1000, /* AT_EMPTY_PATH */
+                0,
+                0,
+            ],
+            Some(b""),
+        );
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        let (r, _, hit) = fx.native_stat_call(
+            79,
+            [
+                etc_fd as u64,
+                empty,
+                buf,
+                0x1000, /* AT_EMPTY_PATH */
+                0,
+                0,
+            ],
+            Some(b""),
+        );
+        assert_eq!(r, Ok(0));
+        assert!(!hit, "AT_EMPTY_PATH must never be cached in path cache");
+
+        // Relative path against non-AT_FDCWD dirfd must not hit AT_FDCWD cache
+        let rel = fx.put_cstr(0x100, b"demo.conf");
+        let (r, _, hit1) =
+            fx.native_stat_call(79, [etc_fd as u64, rel, buf, 0, 0, 0], Some(b"demo.conf"));
+        let (r2, _, hit2) =
+            fx.native_stat_call(79, [etc_fd as u64, rel, buf, 0, 0, 0], Some(b"demo.conf"));
+        assert_eq!((r, r2), (Ok(0), Ok(0)));
+        assert!(!hit1 && !hit2, "non-AT_FDCWD relative paths must fall back");
+        fx.sys(57, [etc_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn overlay_stat_cache_enforces_path_mount_symlink_and_host_writer_boundaries() {
+        let mut fx = OverlayNativeFixture::new("path-mount-boundaries");
+
+        // 1. Volatile & unnormalized paths are never cached
+        for p in [
+            &b"/proc/self/stat"[..],
+            b"/tmp/0",
+            b"/etc/../etc/demo.conf",
+            b"/etc/./demo.conf",
+            b"//etc/demo.conf",
+        ] {
+            let _ = fx.stat_path(p, 0);
+            let (_, _, hit) = fx.stat_path(p, 0);
+            assert!(
+                !hit,
+                "volatile/unnormalized path {} must never hit OverlayStatCache",
+                String::from_utf8_lossy(p)
+            );
+        }
+
+        // 2. Trailing slash semantics: /etc/demo.conf (Ok) vs /etc/demo.conf/ (ENOTDIR), and
+        //    symlink-to-dir /etc/dirlink (S_IFLNK) vs /etc/dirlink/ (S_IFDIR) with NOFOLLOW.
+        let (r1, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (r2, _, _) = fx.stat_path(b"/etc/demo.conf/", 0);
+        assert_eq!(r1, Ok(0));
+        assert_eq!(r2, Err(Errno::ENOTDIR));
+        let (r1b, _, h1) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (r2b, _, h2) = fx.stat_path(b"/etc/demo.conf/", 0);
+        assert_eq!((r1b, r2b), (Ok(0), Err(Errno::ENOTDIR)));
+        assert!(h1 && h2);
+
+        let (rl1, st1, _) = fx.stat_path(b"/etc/dirlink", AT_SYMLINK_NOFOLLOW);
+        let (rl2, st2, _) = fx.stat_path(b"/etc/dirlink/", AT_SYMLINK_NOFOLLOW);
+        assert_eq!((rl1, rl2), (Ok(0), Ok(0)));
+        assert_eq!(stat_mode(&st1) & 0o170000, 0o120000); // S_IFLNK
+        assert_eq!(stat_mode(&st2) & 0o170000, 0o040000); // S_IFDIR
+        let (_, st1b, h1) = fx.stat_path(b"/etc/dirlink", AT_SYMLINK_NOFOLLOW);
+        let (_, st2b, h2) = fx.stat_path(b"/etc/dirlink/", AT_SYMLINK_NOFOLLOW);
+        assert!(h1 && h2);
+        assert_eq!(st1, st1b);
+        assert_eq!(st2, st2b);
+
+        // 3. Non-standard mount points (/custom_proc, /custom_tmpfs, /custom_bind):
+        //    neither positive NOR negative (ENOENT) entries may enter OverlayStatCache!
+        for p in [
+            &b"/custom_proc/self"[..],
+            b"/custom_proc/999999/status",
+            b"/custom_tmpfs/does-not-exist",
+            b"/custom_bind/child.txt",
+            b"/custom_bind/missing.txt",
+        ] {
+            let _ = fx.stat_path(p, 0);
+            let (_, _, hit) = fx.stat_path(p, 0);
+            assert!(
+                !hit,
+                "non-root-overlay mount path {} must never enter OverlayStatCache",
+                String::from_utf8_lossy(p)
+            );
+        }
+
+        // 4. Cross-mount symlink starting AND ending on Node::Overlay(root_mnt, _) via
+        //    /custom_proc/self/cwd MUST NOT enter OverlayStatCache!
+        let (r1, _, hit1) = fx.stat_path(b"/etc/escape_proc", 0);
+        let (r2, _, hit2) = fx.stat_path(b"/etc/escape_proc", 0);
+        assert_eq!((r1, r2), (Ok(0), Ok(0)));
+        assert!(
+            !hit1 && !hit2,
+            "symlink traversing procfs back to overlay must never be cached"
+        );
+
+        // 5. Invalid user pointers (EFAULT):
+        //    (a) Cache miss with invalid output buffer -> BKL returns EFAULT and never caches it.
+        let p_sec = fx.put_cstr(0x000, b"/etc/secret.conf");
+        let (r, _, hit) = fx.native_stat_call(
+            79,
+            [
+                AT_FDCWD as i64 as u64,
+                p_sec,
+                0x10, /* unmapped */
+                0,
+                0,
+                0,
+            ],
+            Some(b"/etc/secret.conf"),
+        );
+        assert_eq!(r, Err(Errno::EFAULT));
+        assert!(!hit);
+        // Valid buffer still works and was not poisoned by EFAULT.
+        let (r, _, hit) = fx.stat_path(b"/etc/secret.conf", 0);
+        assert_eq!(r, Ok(0));
+        assert!(!hit, "EFAULT must never be cached in OverlayStatCache");
+
+        //    (b) Faulting path pointer (`guest.c` sets inline_path = None) -> falls back to BKL
+        //        and returns EFAULT cleanly.
+        let buf = fx.page + 0x1000;
+        let (r, _, hit) = fx.native_stat_call(
+            79,
+            [
+                AT_FDCWD as i64 as u64,
+                0x10, /* unmapped */
+                buf,
+                0,
+                0,
+                0,
+            ],
+            None,
+        );
+        assert_eq!(r, Err(Errno::EFAULT));
+        assert!(!hit);
+
+        //    (c) Cache hit with invalid output buffer returns Inline { va: 0x10, len: 128 } so
+        //        `guest.c` rejects `!in_guest_va(0x10, 128)` / `safe_copy_to_guest` with -EFAULT.
+        {
+            let task = fx.shared.lock().tasks[&fx.pid].clone();
+            let mut out = [0u8; 512];
+            let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+            let res = fx.fast.native_syscall(
+                &fx.shared,
+                &task,
+                79,
+                &[AT_FDCWD as i64 as u64, p_demo, 0x10, 0, 0, 0],
+                Some(b"/etc/demo.conf"),
+                &mut out,
+            );
+            assert_eq!(
+                res,
+                Some((Ok(0), NativeFastOut::Inline { va: 0x10, len: 128 }))
+            );
+        }
+
+        // 6. Host writer guard via a separate short-lived Store handle (`Store::open_short`, as
+        //    used by `vfs::browse` / Android Files app):
+        //    - While open, OverlayStatCache is bypassed via the shared per-store `HostWriterState`.
+        //    - On `host_closed`, the packed epoch/active word updates atomically so even without
+        //      `machine::store_changed` (or when `changes` is empty), cached entries are
+        //      invalidated immediately and the new file size is observed on the very next stat!
+        struct HostWriterGuard(std::path::PathBuf);
+        impl Drop for HostWriterGuard {
+            fn drop(&mut self) {
+                if let Ok(s) = crate::vfs::store::Store::open_short(&self.0) {
+                    s.host_closed(b"/lower/etc/demo.conf");
+                }
+            }
+        }
+        let (_, st_pre_host, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit);
+        assert_eq!(stat_size(&st_pre_host), 5);
+        {
+            let k = fx.shared.lock();
+            k.vfs.as_ref().unwrap().store().commit().unwrap();
+        }
+        let host_guard = {
+            let browse_store = crate::vfs::store::Store::open_short(&fx._dir.0).unwrap();
+            let lower = browse_store
+                .lookup(crate::vfs::store::ROOT, b"lower")
+                .unwrap()
+                .unwrap();
+            let etc = browse_store.lookup(lower, b"etc").unwrap().unwrap();
+            let ino = browse_store.lookup(etc, b"demo.conf").unwrap().unwrap();
+            browse_store
+                .host_opened(ino, b"/lower/etc/demo.conf")
+                .unwrap();
+            // Simulate the Android Files app appending directly to the backing host object.
+            let mut host_f = browse_store.open_object(ino, true).unwrap();
+            std::io::Seek::seek(&mut host_f, std::io::SeekFrom::End(0)).unwrap();
+            std::io::Write::write_all(&mut host_f, b"-host-modified").unwrap();
+            HostWriterGuard(fx._dir.0.clone())
+        };
+        let (r, st_during, hit_during_host_write) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r, Ok(0));
+        assert!(
+            !hit_during_host_write,
+            "OverlayStatCache must bypass while a host writer is open"
+        );
+        assert_eq!(stat_size(&st_during), 19);
+        drop(host_guard);
+        // Immediately after `host_closed` (WITHOUT calling `machine::store_changed`), pre-open
+        // cache entries MUST miss and never serve stale size == 5!
+        let (r, st_after_close, hit_after_close) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r, Ok(0));
+        assert!(
+            !hit_after_close,
+            "host_closed must invalidate pre-write OverlayStatCache entries via HOST_WRITERS_EPOCH"
+        );
+        assert_eq!(stat_size(&st_after_close), 19);
+        let (r, st_reheated, hit_reheated) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r, Ok(0));
+        assert!(hit_reheated, "cache re-warms cleanly after post-close miss");
+        assert_eq!(stat_size(&st_reheated), 19);
+    }
+
+    #[test]
+    fn overlay_stat_cache_bypasses_during_writable_shared_maps_and_resumes_on_unmap() {
+        let mut fx = OverlayNativeFixture::new("writable-shared-map");
+
+        // Warm cache on /etc/demo.conf
+        let (r, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r, Ok(0));
+        let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit);
+
+        // 1. Non-native (DBT) Fast::new must not allocate OvlPaths
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            task.native_exec.set(false);
+            let dbt_fast = Fast::new(&fx.shared, &task, &task.state.borrow());
+            assert!(dbt_fast.ovl.is_none());
+            task.native_exec.set(true);
+        }
+
+        // 2. Unpinned tmpfs MAP_SHARED | PROT_WRITE does NOT disable OverlayStatCache, whereas
+        //    MAP_SHARED on an O_RDWR overlay file (even mapped PROT_READ, since mprotect can add
+        //    PROT_WRITE!) DOES keep OverlayStatCache bypassed until munmap.
+        //    Run mmap/munmap with native_exec=false (simulating a DBT sibling process sharing the
+        //    same kernel/overlay) while querying OverlayStatCache from native_exec=true!
+        fx.set_native_exec(false);
+        let unpinned_map = fx
+            .sys(
+                222,
+                [
+                    0,
+                    PAGE_SIZE,
+                    (prot::READ | prot::WRITE) as u64,
+                    MAP_SHARED as u64,
+                    fx.unpinned_tmpfs_fd as u64,
+                    0,
+                ],
+            )
+            .unwrap();
+        fx.set_native_exec(true);
+        fx.refresh_fast();
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_with_unpinned) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            hit_with_unpinned,
+            "unpinned tmpfs MAP_SHARED must not disable OverlayStatCache"
+        );
+        fx.set_native_exec(false);
+        fx.sys(215, [unpinned_map, PAGE_SIZE, 0, 0, 0, 0]).unwrap();
+
+        // Map overlay file O_RDWR with MAP_SHARED | PROT_READ (may_write == true!).
+        let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+        let rw_fd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_demo,
+                    oflags::O_RDWR as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap() as i32;
+        let ovl_map = fx
+            .sys(
+                222,
+                [
+                    0,
+                    PAGE_SIZE,
+                    prot::READ as u64,
+                    MAP_SHARED as u64,
+                    rw_fd as u64,
+                    0,
+                ],
+            )
+            .unwrap();
+        fx.set_native_exec(true);
+        fx.refresh_fast();
+        // While mapped, OverlayStatCache must bypass (neither read nor populate).
+        let (r1, _, hit1) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (r2, _, hit2) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!((r1, r2), (Ok(0), Ok(0)));
+        assert!(
+            !hit1 && !hit2,
+            "writable MAP_SHARED overlay mapping must keep OverlayStatCache bypassed"
+        );
+        // Upgrade via mprotect(PROT_WRITE) and unmap via munmap.
+        fx.set_native_exec(false);
+        fx.sys(
+            226,
+            [
+                ovl_map,
+                PAGE_SIZE,
+                (prot::READ | prot::WRITE) as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+        .unwrap();
+        // remap_file_pages (234) on a writable MAP_SHARED overlay VMA must preserve
+        // Vma::ovl_writable so OverlayStatCache stays bypassed until final munmap!
+        fx.sys(234, [ovl_map, PAGE_SIZE, 0, 0, 0, 0]).unwrap();
+        fx.set_native_exec(true);
+        let (_, _, hit_after_rfp_1) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_after_rfp_2) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            !hit_after_rfp_1 && !hit_after_rfp_2,
+            "remap_file_pages must preserve Vma::ovl_writable on writable MAP_SHARED overlay VMA"
+        );
+        fx.set_native_exec(false);
+        fx.sys(215, [ovl_map, PAGE_SIZE, 0, 0, 0, 0]).unwrap();
+        fx.set_native_exec(true);
+        fx.refresh_fast();
+        // After munmap releases the OvlWritableMapHold, caching resumes cleanly.
+        let (_, _, hit_first) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit_first);
+        let (_, _, hit_second) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            hit_second,
+            "cache must resume after writable MAP_SHARED unmap"
+        );
+
+        // 3. Native hold_id lifecycle (`native_alloc_ovl_hold` / `munmap_native` release) and
+        //    `native_maps` + `native_maps_overlap` tracking (decoupled from VA reuse!).
+        let hold_id = {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let state = task.state.borrow();
+            let hold = Arc::new(OvlWritableMapHold::new(fx.shared.ovl_stat_arc()));
+            let mut mm = state.mm.borrow_mut();
+            mm.native_record_map_seq(
+                0x2000_0000,
+                PAGE_SIZE * 2,
+                0,
+                Some(b"/etc/demo.conf".to_vec()),
+                1,
+                None,
+                1,
+            );
+            let hid = mm.native_alloc_ovl_hold(hold);
+            assert!(mm.native_maps_overlap(0x2000_0000, 0x2000_0000 + PAGE_SIZE));
+            hid
+        };
+        let (_, _, hit_n1) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_n2) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit_n1 && !hit_n2);
+        // Partial munmap(215) without releasing hold_id leaves second page mapped -> hold active!
+        fx.sys(215, [0x2000_0000, PAGE_SIZE, 2, 0, 0, 0]).unwrap();
+        let (_, _, hit_partial) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            !hit_partial,
+            "partial native munmap must keep OvlWritableMapHold active for remaining page"
+        );
+        // Final munmap(215) + RPC_RELEASE_HOLD releases the hold -> caching resumes cleanly!
+        fx.sys(215, [0x2000_0000 + PAGE_SIZE, PAGE_SIZE, 3, 0, 0, 0])
+            .unwrap();
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let state = task.state.borrow();
+            state.mm.borrow_mut().native_release_ovl_hold(hold_id);
+        }
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let state = task.state.borrow();
+            assert!(
+                !state
+                    .mm
+                    .borrow()
+                    .native_maps_overlap(0x2000_0000, 0x2000_0000 + PAGE_SIZE * 2)
+            );
+        }
+        let (_, _, hit_after_unmap) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit_after_unmap);
+        let (_, _, hit_rewarm) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit_rewarm);
+
+        // 4. End-to-end bind(AF_UNIX) on overlay invalidates OverlayStatCache
+        let sfd = fx
+            .sys(198, [1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0, 0, 0, 0])
+            .unwrap() as i32;
+        let mut sa = [0u8; 110];
+        sa[0..2].copy_from_slice(&1u16.to_le_bytes()); // AF_UNIX
+        let sock_path = b"/etc/test.sock";
+        sa[2..2 + sock_path.len()].copy_from_slice(sock_path);
+        let sa_addr = fx.put_bytes(0x500, &sa);
+        fx.sys(
+            200,
+            [
+                sfd as u64,
+                sa_addr,
+                (2 + sock_path.len() + 1) as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+        .unwrap();
+        let (_, _, hit_after_bind) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            !hit_after_bind,
+            "AF_UNIX bind must invalidate OverlayStatCache"
+        );
+        let (r_sock, _, _) = fx.stat_path(b"/etc/test.sock", 0);
+        assert_eq!(r_sock, Ok(0));
+
+        // 5. End-to-end madvise(MADV_REMOVE) on a DBT shared mapping succeeds (Ok(0)) and
+        //    invalidates OverlayStatCache via syscall::dispatch (never skipped by
+        //    is_non_fs_mutating_syscall).
+        fx.set_native_exec(false);
+        let madv_map = fx
+            .sys(
+                222,
+                [
+                    0,
+                    PAGE_SIZE,
+                    (prot::READ | prot::WRITE) as u64,
+                    MAP_SHARED as u64,
+                    fx.unpinned_tmpfs_fd as u64,
+                    0,
+                ],
+            )
+            .unwrap();
+        fx.set_native_exec(true);
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_warm_madv) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit_warm_madv);
+        fx.set_native_exec(false);
+        assert_eq!(
+            fx.sys(233, [madv_map, PAGE_SIZE, 9 /* MADV_REMOVE */, 0, 0, 0]),
+            Ok(0)
+        );
+        fx.sys(215, [madv_map, PAGE_SIZE, 0, 0, 0, 0]).unwrap();
+        fx.set_native_exec(true);
+        let (_, _, hit_after_madv) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            !hit_after_madv,
+            "madvise(MADV_REMOVE) must invalidate OverlayStatCache"
+        );
+
+        fx.sys(57, [sfd as u64, 0, 0, 0, 0, 0]).unwrap();
+        fx.sys(57, [rw_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn overlay_statx_readlink_userns_and_ro_reg_dup_boundaries() {
+        let mut fx = OverlayNativeFixture::new("statx-readlink-userns");
+
+        // 1. Overlay statx (nr=291): warm hit, distinct masks, STATX_MNT_ID_UNIQUE &
+        //    AT_STATX_FORCE_SYNC fallbacks, and AT_EMPTY_PATH fallback.
+        let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+        let buf = fx.page + 0x1000;
+        let (r1, sx1, h1) = fx.native_stat_call(
+            291,
+            [AT_FDCWD as i64 as u64, p_demo, 0, 0x7ff, buf, 0],
+            Some(b"/etc/demo.conf"),
+        );
+        assert_eq!(r1, Ok(0));
+        assert!(!h1);
+        assert_eq!(sx1.len(), 256);
+        let (r2, sx2, h2) = fx.native_stat_call(
+            291,
+            [AT_FDCWD as i64 as u64, p_demo, 0, 0x7ff, buf, 0],
+            Some(b"/etc/demo.conf"),
+        );
+        assert_eq!(r2, Ok(0));
+        assert!(h2, "overlay statx must hit OverlayStatCache");
+        assert_eq!(sx1, sx2);
+        // STATX_MNT_ID_UNIQUE and AT_STATX_FORCE_SYNC always fall back
+        for (flags, mask) in [(0u32, STATX_MNT_ID_UNIQUE), (AT_STATX_FORCE_SYNC, 0x7ff)] {
+            let (r, _, h) = fx.native_stat_call(
+                291,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_demo,
+                    flags as u64,
+                    mask as u64,
+                    buf,
+                    0,
+                ],
+                Some(b"/etc/demo.conf"),
+            );
+            assert_eq!(r, Ok(0));
+            assert!(!h, "flags={flags:#x} mask={mask:#x} must fall back");
+        }
+
+        // 2. Overlay readlinkat edge cases: long target (>= 512 bytes) never cached,
+        //    size == 0 / negative size returns EINVAL without caching, truncation on hit works.
+        let long_target = vec![b'a'; 520];
+        let tgt_addr = fx.put_cstr(0x200, &long_target);
+        let sym_addr = fx.put_cstr(0x000, b"/etc/long.sym");
+        fx.sys(36, [tgt_addr, AT_FDCWD as i64 as u64, sym_addr, 0, 0, 0])
+            .unwrap();
+        let (rl1, out1, hl1) = fx.readlink_path(b"/etc/long.sym", 600);
+        let (rl2, out2, hl2) = fx.readlink_path(b"/etc/long.sym", 600);
+        assert_eq!((rl1, rl2), (Ok(520), Ok(520)));
+        assert!(!hl1 && !hl2, "symlink target >= 512B must not be cached");
+        assert_eq!(out1, long_target);
+        assert_eq!(out2, long_target);
+
+        let (rz, _, hz) = fx.readlink_path(b"/etc/filelink", 0);
+        assert_eq!(rz, Err(Errno::EINVAL));
+        assert!(!hz);
+        let (rs1, so1, hs1) = fx.readlink_path(b"/etc/filelink", 4);
+        assert_eq!(rs1, Ok(4));
+        assert!(!hs1);
+        assert_eq!(so1, b"/etc");
+        let (rs2, so2, hs2) = fx.readlink_path(b"/etc/filelink", 64);
+        assert_eq!(rs2, Ok(14));
+        assert!(
+            hs2,
+            "short symlink readlinkat caches full target for larger reads"
+        );
+        assert_eq!(so2, b"/etc/demo.conf");
+
+        // 3. dup3, F_DUPFD, close_range update ro_reg_epoch; copy-up via another fd invalidates
+        //    cached fstat for the original lower read-only fd!
+        let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+        let ro_fd = fx
+            .sys(56, [AT_FDCWD as i64 as u64, p_demo, 0, 0, 0, 0])
+            .unwrap() as i32;
+        let dup_fd = fx.sys(24, [ro_fd as u64, 40, 0, 0, 0, 0]).unwrap() as i32;
+        assert_eq!(dup_fd, 40);
+        let (r, st1, h1) = fx.fstat_fd(dup_fd);
+        assert_eq!((r, h1), (Ok(0), false));
+        let (r, st2, h2) = fx.fstat_fd(dup_fd);
+        assert_eq!((r, h2), (Ok(0), true));
+        assert_eq!(st1, st2);
+        // Copy-up via another O_RDWR open + write invalidates cached fstat of ro_fd / dup_fd!
+        let rw_fd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_demo,
+                    oflags::O_RDWR as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap() as i32;
+        let payload = fx.put_bytes(0x600, b"copied-up-content");
+        fx.sys(68, [rw_fd as u64, payload, 17, 0, 0, 0]).unwrap();
+        let (r, st_cu, h_cu) = fx.fstat_fd(dup_fd);
+        assert_eq!(r, Ok(0));
+        assert!(!h_cu, "copy-up write must invalidate cached lower fstat");
+        assert_eq!(stat_size(&st_cu), 17);
+        // close_range bumps ro_reg_epoch so closed dup_fd cannot hit fast path even without refresh
+        let (_, _, h_warm) = fx.fstat_fd(dup_fd);
+        assert!(h_warm);
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&fx.shared, k, &task, &mut state);
+            super::super::fs::close_range(&mut cx, 40, 40, 0).unwrap();
+        }
+        let (r_closed, _, h_closed) = fx.fstat_fd(dup_fd);
+        assert_eq!(r_closed, Err(Errno::EBADF));
+        assert!(!h_closed, "close_range must bump ro_reg_epoch");
+
+        // 4. Child user namespace (`user_ns.level > 0`) disables OverlayStatCache for both
+        //    path-stat and fstat (owner_out depends on uid/gid maps).
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_init_ns) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit_init_ns);
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&fx.shared, k, &task, &mut state);
+            let mut c = cx.cred();
+            c.user_ns = crate::cred::UserNs::child(&c.user_ns, c.euid, false);
+            cx.set_cred(c);
+            fx.fast.refresh(&fx.shared, cx.task, cx.t);
+        }
+        let (ru1, _, hu1) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (ru2, _, hu2) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!((ru1, ru2), (Ok(0), Ok(0)));
+        assert!(
+            !hu1 && !hu2,
+            "child user namespace must never read or populate OverlayStatCache"
+        );
+        let (rf1, _, hf1) = fx.fstat_fd(ro_fd);
+        let (rf2, _, hf2) = fx.fstat_fd(ro_fd);
+        assert_eq!((rf1, rf2), (Ok(0), Ok(0)));
+        assert!(
+            !hf1 && !hf2,
+            "child user namespace must never use fast Overlay fstat"
+        );
+
+        fx.sys(57, [ro_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+        fx.sys(57, [rw_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn overlay_fstat_fast_path_tracks_ro_reg_epoch_mutations_and_unlinked_fds() {
+        let mut fx = OverlayNativeFixture::new("ovl-fstat");
+
+        let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+        let ro_fd = fx
+            .sys(56, [AT_FDCWD as i64 as u64, p_demo, 0, 0, 0, 0])
+            .unwrap() as i32;
+        let rw_fd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_demo,
+                    oflags::O_RDWR as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap() as i32;
+
+        // 1. First fstat populates fstat cache; second hits BKL-free fast path with identical bytes
+        let (r1, st1, hit1) = fx.fstat_fd(ro_fd);
+        assert_eq!(r1, Ok(0));
+        assert!(!hit1);
+        assert_eq!(stat_size(&st1), 5);
+        let (r2, st2, hit2) = fx.fstat_fd(ro_fd);
+        assert_eq!(r2, Ok(0));
+        assert!(hit2, "second read-only overlay fstat must hit fast path");
+        assert_eq!(st1, st2);
+
+        // 2. Writable overlay fd, unpinned tmpfs fd, pipe fd, and bad fd never hit fast path
+        let pipe_buf = fx.page + 0x500;
+        fx.sys(59, [pipe_buf, 0, 0, 0, 0, 0]).unwrap();
+        let pbytes = fx.read_bytes(pipe_buf, 8);
+        let p_rd = i32::from_le_bytes(pbytes[..4].try_into().unwrap());
+        let p_wr = i32::from_le_bytes(pbytes[4..8].try_into().unwrap());
+        for non_fast in [rw_fd, fx.unpinned_tmpfs_fd, p_rd] {
+            let (ra, _, ha) = fx.fstat_fd(non_fast);
+            let (rb, _, hb) = fx.fstat_fd(non_fast);
+            assert_eq!((ra, rb), (Ok(0), Ok(0)));
+            assert!(!ha && !hb, "fd {non_fast} must not hit fstat fast path");
+        }
+        let (r_bad, _, hit_bad) = fx.fstat_fd(999);
+        assert_eq!(r_bad, Err(Errno::EBADF));
+        assert!(!hit_bad);
+
+        // 3. write, ftruncate, fchmod via rw_fd invalidate cached fstat for ro_fd!
+        let payload = fx.put_bytes(0x600, b"0123456789");
+        fx.sys(68, [rw_fd as u64, payload, 10, 0, 0, 0]).unwrap();
+        let (r, st, hit) = fx.fstat_fd(ro_fd);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 10);
+
+        let (_, _, hit) = fx.fstat_fd(ro_fd);
+        assert!(hit);
+        fx.sys(46, [rw_fd as u64, 3, 0, 0, 0, 0]).unwrap();
+        let (r, st, hit) = fx.fstat_fd(ro_fd);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_size(&st), 3);
+
+        let (_, _, hit) = fx.fstat_fd(ro_fd);
+        assert!(hit);
+        fx.sys(52, [rw_fd as u64, 0o600, 0, 0, 0, 0]).unwrap();
+        let (r, st, hit) = fx.fstat_fd(ro_fd);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_mode(&st) & 0o777, 0o600);
+
+        // 4. Unlinking while open invalidates cached fstat and exposes st_nlink == 0
+        let (_, _, hit) = fx.fstat_fd(ro_fd);
+        assert!(hit);
+        let p_demo = fx.put_cstr(0x000, b"/etc/demo.conf");
+        fx.sys(35, [AT_FDCWD as i64 as u64, p_demo, 0, 0, 0, 0])
+            .unwrap();
+        let (r, st, hit) = fx.fstat_fd(ro_fd);
+        assert_eq!(r, Ok(0));
+        assert!(!hit);
+        assert_eq!(stat_nlink(&st), 0);
+
+        // 5. Closing ro_fd bumps ro_reg_epoch so fast path falls back even without fast.refresh!
+        let (_, _, hit) = fx.fstat_fd(ro_fd);
+        assert!(hit);
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&fx.shared, k, &task, &mut state);
+            super::super::fs::close(&mut cx, ro_fd).unwrap();
+        }
+        let (r, _, hit) = fx.fstat_fd(ro_fd);
+        assert_eq!(r, Err(Errno::EBADF));
+        assert!(
+            !hit,
+            "ro_reg_epoch change must prevent stale fstat hit after close"
+        );
+
+        fx.sys(57, [rw_fd as u64, 0, 0, 0, 0, 0]).unwrap();
+        fx.sys(57, [p_rd as u64, 0, 0, 0, 0, 0]).unwrap();
+        fx.sys(57, [p_wr as u64, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn overlay_stat_cache_concurrent_unlocked_mutation_stress_zero_stale_reads() {
+        use std::sync::atomic::AtomicBool;
+
+        let cache = Arc::new(OverlayStatCache::new());
+        let host_writers = Arc::new(HostWriterState::new());
+        let key = OvlStatKey {
+            root_mnt: 7,
+            root_ovl: 42,
+            cwd_ovl: 0,
+            uid: 1000,
+            euid: 1000,
+            fsuid: 1000,
+            gid: 1000,
+            egid: 1000,
+            fsgid: 1000,
+            groups: Arc::from([44u32, 107u32]),
+            caps: 0,
+            access_caps: 0,
+            nr: 79,
+            arg2_key: 0,
+            arg3_key: 0,
+            path: b"/usr/lib/libdemo.so".to_vec().into_boxed_slice(),
+        };
+
+        // `truth` is updated mid-mutation (simulating `Cx::unlocked` mutation on host object).
+        // `committed` is bumped AFTER `leave_mutation()` completes: any `get()` that starts after
+        // observing `committed == c` MUST NEVER return a cached value `< c`!
+        let truth = Arc::new(AtomicU64::new(0));
+        let committed = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let total_hits = Arc::new(AtomicU64::new(0));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let host_writers = host_writers.clone();
+            let key = key.clone();
+            let truth = truth.clone();
+            let committed = committed.clone();
+            let done = done.clone();
+            let total_hits = total_hits.clone();
+            readers.push(std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    // Snapshot committed floor BEFORE reading cache: any completed mutation
+                    // before this point must be visible (no stale pre-mutation hit).
+                    let min_valid = committed.load(Ordering::Acquire);
+                    if let Some(OvlStatVal::OkBytes(b)) = cache.get(&host_writers, &key) {
+                        let got = u64::from_le_bytes(b[..8].try_into().unwrap());
+                        assert!(
+                            got >= min_valid,
+                            "stale OverlayStatCache path read: got {got} < committed {min_valid}"
+                        );
+                        total_hits.fetch_add(1, Ordering::Relaxed);
+                    } else if let Some(epoch) = cache.snapshot_epoch(&host_writers) {
+                        // Simulate BKL miss reading ground truth, yielding across a potential
+                        // concurrent mutation, and attempting to populate the cache.
+                        let v = truth.load(Ordering::Acquire);
+                        std::thread::yield_now();
+                        let mut st = [0u8; 128];
+                        st[..8].copy_from_slice(&v.to_le_bytes());
+                        cache.insert(
+                            &host_writers,
+                            epoch,
+                            key.clone(),
+                            OvlStatVal::OkBytes(st.into()),
+                        );
+                        cache.insert_fstat(&host_writers, epoch, 7, 99, st);
+                    }
+
+                    let min_fstat = committed.load(Ordering::Acquire);
+                    if let Some(st) = cache.get_fstat(&host_writers, 7, 99) {
+                        let got = u64::from_le_bytes(st[..8].try_into().unwrap());
+                        assert!(
+                            got >= min_fstat,
+                            "stale OverlayStatCache fstat read: got {got} < committed {min_fstat}"
+                        );
+                        total_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+
+        for v in 1u64..=1500 {
+            cache.enter_mutation();
+            // Simulate Cx::unlocked window where readers run while mutator is in flight:
+            // neither `get`, `get_fstat`, nor `snapshot_epoch` may succeed during a mutation.
+            assert!(cache.snapshot_epoch(&host_writers).is_none());
+            assert!(cache.get(&host_writers, &key).is_none());
+            assert!(cache.get_fstat(&host_writers, 7, 99).is_none());
+            if v % 7 == 0 {
+                std::thread::yield_now();
+            }
+            truth.store(v, Ordering::Release);
+            if v % 5 == 0 {
+                std::thread::yield_now();
+            }
+            cache.leave_mutation();
+            committed.store(v, Ordering::Release);
+            // Allow readers brief quiet windows to populate and hit the cache.
+            if v % 16 == 0 {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        done.store(true, Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert!(
+            total_hits.load(Ordering::Relaxed) > 0,
+            "stress test must exercise real concurrent cache hits"
+        );
+    }
+
+    #[test]
+    fn overlay_stat_cache_mremap_preserves_writable_shared_holds_until_final_unmap() {
+        let mut fx = OverlayNativeFixture::new("ovl-mremap-hold");
+
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit0) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit0);
+
+        const MREMAP_MAYMOVE: u64 = 1;
+        const MREMAP_FIXED: u64 = 2;
+        const MREMAP_DONTUNMAP: u64 = 4;
+
+        let base_a = 0x4000_0000u64;
+        let base_b = 0x4100_0000u64;
+        let base_c = 0x4200_0000u64;
+
+        // 1. Thread 1 maps RO file at base_a (seq=1), remaps base_a -> base_b (seq=2, delayed!),
+        //    Thread 2 maps writable MAP_SHARED overlay file at base_b (seq=4, hold_id=h2).
+        //    Delayed mremap(seq=2) and delayed munmap(seq=3) MUST NOT overwrite base_b(seq=4)
+        //    or drop Thread 2's live hold_id h2!
+        let hold2 = {
+            let k = fx.shared.lock();
+            let hold = Arc::new(OvlWritableMapHold::new(fx.shared.ovl_stat_arc()));
+            let task = k.tasks[&fx.pid].clone();
+            let res = task.res.borrow();
+            let mut mm = res.mm.borrow_mut();
+            mm.native_record_map_seq(
+                base_a,
+                PAGE_SIZE,
+                0,
+                Some(b"/usr/lib/ro.so".to_vec()),
+                10,
+                None,
+                1,
+            );
+            // Thread 2's newer mapping at base_b (seq=4) arrives in core/kernel first.
+            mm.native_record_map_seq(
+                base_b,
+                PAGE_SIZE,
+                0,
+                Some(b"/etc/demo.conf".to_vec()),
+                20,
+                None,
+                4,
+            );
+            mm.native_alloc_ovl_hold(hold)
+        };
+        // Delayed Thread 1 mremap(base_a -> base_b, seq=2) arrives AFTER Thread 2's seq=4!
+        fx.sys(
+            216,
+            [
+                base_a,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_MAYMOVE | MREMAP_FIXED,
+                base_b,
+                2,
+            ],
+        )
+        .unwrap();
+        // Delayed Thread 2 munmap(base_b, seq=3) arrives AFTER seq=4!
+        fx.sys(215, [base_b, PAGE_SIZE, 3, 0, 0, 0]).unwrap();
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let res = task.res.borrow();
+            let mm = res.mm.borrow();
+            let (_, entry) = mm
+                .native_label_for(base_b, base_b + PAGE_SIZE)
+                .expect("newer seq=4 mapping at base_b must survive delayed seq=2/3 RPCs");
+            assert_eq!(entry.ino, 20);
+            assert_eq!(entry.map_seq, 4);
+        }
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_while_hold2_live) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            !hit_while_hold2_live,
+            "delayed mremap/munmap must never drop another thread's live OvlWritableMapHold"
+        );
+
+        // 2. Normal mremap sequence on base_b (in-place grow, old_len==0 dup, MREMAP_DONTUNMAP)
+        //    updates native_maps metadata cleanly while hold2 remains pinned until explicitly
+        //    released by hold_id on final munmap.
+        fx.sys(216, [base_b, PAGE_SIZE, 2 * PAGE_SIZE, 0, base_b, 5])
+            .unwrap();
+        fx.sys(215, [base_b, PAGE_SIZE, 6, 0, 0, 0]).unwrap();
+        fx.sys(
+            216,
+            [
+                base_b + PAGE_SIZE,
+                0,
+                PAGE_SIZE,
+                MREMAP_MAYMOVE | MREMAP_FIXED,
+                base_c,
+                7,
+            ],
+        )
+        .unwrap();
+        fx.sys(215, [base_b + PAGE_SIZE, PAGE_SIZE, 8, 0, 0, 0])
+            .unwrap();
+        fx.sys(
+            216,
+            [
+                base_c,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
+                base_a,
+                9,
+            ],
+        )
+        .unwrap();
+        fx.sys(215, [base_c, PAGE_SIZE, 10, 0, 0, 0]).unwrap();
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let res = task.res.borrow();
+            let mm = res.mm.borrow();
+            let (_, entry) = mm
+                .native_label_for(base_a, base_a + PAGE_SIZE)
+                .expect("MREMAP_DONTUNMAP clone must preserve native_maps label at base_a");
+            assert_eq!(entry.ino, 20);
+        }
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_still_held) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit_still_held);
+
+        // 3. Final munmap of base_a + RPC_RELEASE_HOLD(hold2) releases the last hold: caching resumes.
+        fx.sys(215, [base_a, PAGE_SIZE, 11, 0, 0, 0]).unwrap();
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let res = task.res.borrow();
+            res.mm.borrow_mut().native_release_ovl_hold(hold2);
+        }
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_resumed) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            hit_resumed,
+            "OverlayStatCache must resume cleanly after the last mremapped hold is unmapped"
+        );
+
+        // 4. Out-of-order mremap(seq=15) while native_maps is EMPTY still records a tombstone on
+        //    old_addr so a delayed RPC_MAP_DONE(seq=14) cannot resurrect a ghost entry!
+        let empty_old = 0x4400_0000u64;
+        let empty_new = 0x4500_0000u64;
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let res = task.res.borrow();
+            assert!(!res.mm.borrow().native_maps_overlap(0, u64::MAX));
+        }
+        fx.sys(
+            216,
+            [
+                empty_old,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                MREMAP_MAYMOVE | MREMAP_FIXED,
+                empty_new,
+                15,
+            ],
+        )
+        .unwrap();
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let res = task.res.borrow();
+            let mut mm = res.mm.borrow_mut();
+            mm.native_record_map_seq(
+                empty_old,
+                PAGE_SIZE,
+                0,
+                Some(b"/usr/lib/ghost_mremap.so".to_vec()),
+                29,
+                None,
+                14,
+            );
+            assert!(
+                mm.native_label_for(empty_old, empty_old + PAGE_SIZE)
+                    .is_none(),
+                "empty-native_maps mremap(seq=15) must record tombstone blocking delayed seq=14"
+            );
+        }
+
+        // 5. Out-of-order munmap(seq=20) arriving BEFORE delayed RPC_MAP_DONE(seq=19) leaves a
+        //    tombstone so the delayed map does not resurrect a ghost NativeMapEntry (and partial
+        //    overlap only inserts the un-unmapped tail), while a newer seq=21 maps cleanly!
+        let ghost_va = 0x4300_0000u64;
+        fx.sys(215, [ghost_va, PAGE_SIZE, 20, 0, 0, 0]).unwrap();
+        {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let res = task.res.borrow();
+            let mut mm = res.mm.borrow_mut();
+            // Delayed 2-page map at seq=19: first page is tombstoned by seq=20, second survives!
+            mm.native_record_map_seq(
+                ghost_va,
+                2 * PAGE_SIZE,
+                0,
+                Some(b"/usr/lib/stale.so".to_vec()),
+                30,
+                None,
+                19,
+            );
+            assert!(
+                mm.native_label_for(ghost_va, ghost_va + PAGE_SIZE)
+                    .is_none(),
+                "tombstone seq=20 must prevent ghost resurrection on first page"
+            );
+            let (_, tail) = mm
+                .native_label_for(ghost_va + PAGE_SIZE, ghost_va + 2 * PAGE_SIZE)
+                .expect("un-tombstoned second page must remain mapped");
+            assert_eq!(tail.offset, PAGE_SIZE);
+            // Newer seq=21 supersedes tombstone seq=20 cleanly.
+            mm.native_record_map_seq(
+                ghost_va,
+                PAGE_SIZE,
+                0,
+                Some(b"/usr/lib/fresh.so".to_vec()),
+                31,
+                None,
+                21,
+            );
+            let (_, fresh) = mm
+                .native_label_for(ghost_va, ghost_va + PAGE_SIZE)
+                .expect("newer seq=21 must install cleanly past tombstone seq=20");
+            assert_eq!(fresh.ino, 31);
+        }
+        fx.sys(215, [ghost_va, 2 * PAGE_SIZE, 22, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn overlay_stat_cache_overlay_mounted_over_existing_writable_tmpfs_map() {
+        let mut fx = OverlayNativeFixture::new("ovl-pre-mapped-tmpfs");
+
+        // Mount a fresh tmpfs at /tmp_pre and open+map a file writable MAP_SHARED BEFORE any
+        // overlay pins it.
+        let p_dir = fx.put_cstr(0x000, b"/tmp_pre");
+        let p_merged = fx.put_cstr(0x040, b"/tmp_merged");
+        fx.sys(34, [AT_FDCWD as i64 as u64, p_dir, 0o755, 0, 0, 0])
+            .unwrap();
+        fx.sys(34, [AT_FDCWD as i64 as u64, p_merged, 0o755, 0, 0, 0])
+            .unwrap();
+        let p_src = fx.put_cstr(0x080, b"tmpfs");
+        let p_fstype = fx.put_cstr(0x0c0, b"tmpfs");
+        fx.sys(40, [p_src, p_dir, p_fstype, 0, 0, 0]).unwrap();
+
+        let p_layer = fx.put_cstr(0x100, b"/tmp_pre/lower");
+        let p_upper = fx.put_cstr(0x140, b"/tmp_pre/upper");
+        let p_work = fx.put_cstr(0x180, b"/tmp_pre/work");
+        fx.sys(34, [AT_FDCWD as i64 as u64, p_layer, 0o755, 0, 0, 0])
+            .unwrap();
+        fx.sys(34, [AT_FDCWD as i64 as u64, p_upper, 0o755, 0, 0, 0])
+            .unwrap();
+        fx.sys(34, [AT_FDCWD as i64 as u64, p_work, 0o755, 0, 0, 0])
+            .unwrap();
+
+        let p_file = fx.put_cstr(0x1c0, b"/tmp_pre/lower/live");
+        let fd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_file,
+                    (oflags::O_RDWR | oflags::O_CREAT) as u64,
+                    0o644,
+                    0,
+                    0,
+                ],
+            )
+            .unwrap() as i32;
+        let data = fx.put_bytes(0x200, b"hello");
+        fx.sys(64, [fd as u64, data, 5, 0, 0, 0]).unwrap();
+
+        // Map /tmp_pre/lower/live writable MAP_SHARED while /tmp_pre is still UNPINNED.
+        fx.set_native_exec(false);
+        let mapped = fx
+            .sys(
+                222,
+                [
+                    0,
+                    PAGE_SIZE,
+                    (prot::READ | prot::WRITE) as u64,
+                    MAP_SHARED as u64,
+                    fd as u64,
+                    0,
+                ],
+            )
+            .unwrap();
+        fx.set_native_exec(true);
+        fx.refresh_fast();
+
+        // Unpinned tmpfs writable MAP_SHARED must NOT disable OverlayStatCache.
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_before_mount) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            hit_before_mount,
+            "unpinned tmpfs writable MAP_SHARED must leave OverlayStatCache active"
+        );
+
+        // Now mount an overlay whose layers pin /tmp_pre: the pre-existing writable MAP_SHARED
+        // mapping must IMMEDIATELY engage a mutation hold and bypass OverlayStatCache!
+        let p_ovl_src = fx.put_cstr(0x240, b"overlay");
+        let p_ovl_type = fx.put_cstr(0x280, b"overlay");
+        let p_ovl_opts = fx.put_cstr(
+            0x300,
+            b"lowerdir=/tmp_pre/lower,upperdir=/tmp_pre/upper,workdir=/tmp_pre/work",
+        );
+        fx.sys(40, [p_ovl_src, p_merged, p_ovl_type, 0, p_ovl_opts, 0])
+            .unwrap();
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_while_pinned) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            !hit_while_pinned,
+            "mounting overlay over already-mapped writable tmpfs must bypass OverlayStatCache"
+        );
+
+        // Unmounting the overlay (and collecting detached mounts) releases the pin: caching
+        // resumes even while the unpinned tmpfs mapping stays live!
+        fx.sys(39, [p_merged, 0, 0, 0, 0, 0]).unwrap();
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_after_umount) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            hit_after_umount,
+            "OverlayStatCache must resume once overlay pinning tmpfs is unmounted"
+        );
+
+        // Re-mount the overlay (re-engaging the hold), then munmap the pre-existing mapping:
+        // caching must resume once the mapping drops too.
+        fx.sys(40, [p_ovl_src, p_merged, p_ovl_type, 0, p_ovl_opts, 0])
+            .unwrap();
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_repinned) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit_repinned);
+
+        fx.set_native_exec(false);
+        fx.sys(215, [mapped, PAGE_SIZE, 0, 0, 0, 0]).unwrap();
+        fx.set_native_exec(true);
+        let (_, _, _) = fx.stat_path(b"/etc/demo.conf", 0);
+        let (_, _, hit_after_unmap) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(
+            hit_after_unmap,
+            "OverlayStatCache must resume after pre-existing pinned tmpfs mapping is unmapped"
+        );
+
+        fx.sys(57, [fd as u64, 0, 0, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn overlay_stat_cache_concurrent_host_writer_stress_zero_stale_reads() {
+        use std::sync::atomic::AtomicBool;
+
+        let cache = Arc::new(OverlayStatCache::new());
+        let host_writers = Arc::new(HostWriterState::new());
+        let key = OvlStatKey {
+            root_mnt: 7,
+            root_ovl: 42,
+            cwd_ovl: 0,
+            uid: 1000,
+            euid: 1000,
+            fsuid: 1000,
+            gid: 1000,
+            egid: 1000,
+            fsgid: 1000,
+            groups: Arc::from([44u32]),
+            caps: 0,
+            access_caps: 0,
+            nr: 79,
+            arg2_key: 0,
+            arg3_key: 0,
+            path: b"/etc/host_written".to_vec().into_boxed_slice(),
+        };
+
+        let truth = Arc::new(AtomicU64::new(0));
+        let committed = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let total_hits = Arc::new(AtomicU64::new(0));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let host_writers = host_writers.clone();
+            let key = key.clone();
+            let truth = truth.clone();
+            let committed = committed.clone();
+            let done = done.clone();
+            let total_hits = total_hits.clone();
+            readers.push(std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let min_valid = committed.load(Ordering::Acquire);
+                    if let Some(OvlStatVal::OkBytes(b)) = cache.get(&host_writers, &key) {
+                        let got = u64::from_le_bytes(b[..8].try_into().unwrap());
+                        assert!(
+                            got >= min_valid,
+                            "stale OverlayStatCache read after host_closed: got {got} < {min_valid}"
+                        );
+                        total_hits.fetch_add(1, Ordering::Relaxed);
+                    } else if let Some(epoch) = cache.snapshot_epoch(&host_writers) {
+                        let v = truth.load(Ordering::Acquire);
+                        std::thread::yield_now();
+                        let mut st = [0u8; 128];
+                        st[..8].copy_from_slice(&v.to_le_bytes());
+                        cache.insert(
+                            &host_writers,
+                            epoch,
+                            key.clone(),
+                            OvlStatVal::OkBytes(st.into()),
+                        );
+                        cache.insert_fstat(&host_writers, epoch, 7, 99, st);
+                    }
+
+                    let min_fstat = committed.load(Ordering::Acquire);
+                    if let Some(st) = cache.get_fstat(&host_writers, 7, 99) {
+                        let got = u64::from_le_bytes(st[..8].try_into().unwrap());
+                        assert!(
+                            got >= min_fstat,
+                            "stale OverlayStatCache fstat after host_closed: got {got} < {min_fstat}"
+                        );
+                        total_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+
+        for v in 1u64..=1500 {
+            host_writers.enter();
+            assert!(cache.snapshot_epoch(&host_writers).is_none());
+            assert!(cache.get(&host_writers, &key).is_none());
+            assert!(cache.get_fstat(&host_writers, 7, 99).is_none());
+            if v % 7 == 0 {
+                std::thread::yield_now();
+            }
+            truth.store(v, Ordering::Release);
+            if v % 5 == 0 {
+                std::thread::yield_now();
+            }
+            host_writers.leave();
+            committed.store(v, Ordering::Release);
+            if v % 16 == 0 {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        done.store(true, Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert!(
+            total_hits.load(Ordering::Relaxed) > 0,
+            "host-writer stress test must exercise real concurrent cache hits"
+        );
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_store_fifo_fchmod_and_fchown() {
+        use crate::vfs::store::{ROOT, mode};
+
+        let mut fx = OverlayNativeFixture::new("fifo-fchmod-fchown");
+
+        // Create a Store-backed named FIFO in the overlay's lower layer and install a non-overlay
+        // `FileKind::Pipe` fd whose `OpenFile::node()` resolves to `Node::Store(ROOT_MOUNT, ino)`.
+        let fifo_fd = {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let state = task.state.borrow();
+            let vfs = state.vfs.as_ref().unwrap();
+            let store = vfs.store();
+            let lower = store.lookup(ROOT, b"lower").unwrap().unwrap();
+            let etc = store.lookup(lower, b"etc").unwrap().unwrap();
+            let fifo_ino = store
+                .mknod(etc, b"myfifo", mode::S_IFIFO | 0o644, 0, 0, 0)
+                .unwrap();
+            let pipe = crate::pipe::Pipe::fifo(fifo_ino, 1024);
+            let file = crate::fd::OpenFile::new(
+                crate::fd::FileKind::Pipe(crate::pipe::PipeEnd::open(&pipe, true, false)),
+                oflags::O_RDONLY | oflags::O_NONBLOCK,
+            );
+            file.borrow_mut().mnt = ROOT_MOUNT;
+            state
+                .fds
+                .borrow_mut()
+                .install_capped(file, false, 0..1024, 1024)
+                .unwrap()
+        };
+
+        // 1. Warm OverlayStatCache for /etc/myfifo.
+        let (r1, st1, hit1) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r1, Ok(0));
+        assert!(!hit1);
+        assert_eq!(stat_mode(&st1) & 0o777, 0o644);
+
+        let (r2, st2, hit2) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r2, Ok(0));
+        assert!(hit2);
+        assert_eq!(stat_mode(&st2) & 0o777, 0o644);
+
+        // 2. fchmod(52) on the non-overlay Store-backed FIFO fd must invalidate OverlayStatCache.
+        fx.sys(52, [fifo_fd as u64, 0o600, 0, 0, 0, 0]).unwrap();
+        let (r3, st3, hit3) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r3, Ok(0));
+        assert!(!hit3, "fchmod on Store-backed FIFO must invalidate cache");
+        assert_eq!(stat_mode(&st3) & 0o777, 0o600);
+
+        // Re-warm and verify fchown(55) also invalidates OverlayStatCache.
+        let (_, _, hit4) = fx.stat_path(b"/etc/myfifo", 0);
+        assert!(hit4);
+        fx.sys(55, [fifo_fd as u64, 1234, 5678, 0, 0, 0]).unwrap();
+        let (r5, st5, hit5) = fx.stat_path(b"/etc/myfifo", 0);
+        assert_eq!(r5, Ok(0));
+        assert!(!hit5, "fchown on Store-backed FIFO must invalidate cache");
+        assert_eq!(stat_uid(&st5), 1234);
+        assert_eq!(stat_gid(&st5), 5678);
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_coredump_write() {
+        let mut fx = OverlayNativeFixture::new("coredump-invalidate");
+
+        // Chdir into /etc so default `core_pattern` ("core") writes `/etc/core` in the overlay.
+        let p_etc = fx.put_cstr(0x000, b"/etc");
+        fx.sys(49, [p_etc, 0, 0, 0, 0, 0]).unwrap();
+
+        // Warm OverlayStatCache with negative ENOENT for /etc/core.
+        let (r1, _, hit1) = fx.stat_path(b"/etc/core", 0);
+        assert_eq!(r1, Err(Errno::ENOENT));
+        assert!(!hit1);
+        let (r2, _, hit2) = fx.stat_path(b"/etc/core", 0);
+        assert_eq!(r2, Err(Errno::ENOENT));
+        assert!(hit2);
+
+        // Run `coredump::dump` (writes ELF header + resident pages via `CoreWriter::put` ->
+        // `unlocked_io` outside `syscall::dispatch`).
+        let dumped = {
+            let k = fx.shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            {
+                let mut g = state.group.borrow_mut();
+                g.rlimits[crate::process::RLIMIT_CORE as usize] =
+                    (16 * 1024 * 1024, 16 * 1024 * 1024);
+            }
+            let mut cx = Cx::new(&fx.shared, k, &task, &mut state);
+            let cpu_state = fx.cpu.state();
+            let dumped = crate::coredump::dump(
+                &mut cx,
+                cpu_state,
+                crate::Signal::SEGV,
+                &crate::signal::SigInfo::fault(1 /* SEGV_MAPERR */, 0, 0),
+            );
+            fx.fast.refresh(&fx.shared, cx.task, cx.t);
+            dumped
+        };
+        assert!(dumped, "expected coredump::dump to write /etc/core");
+
+        // Next stat must miss cache and observe the full non-empty core file.
+        let (r3, st3, hit3) = fx.stat_path(b"/etc/core", 0);
+        assert_eq!(r3, Ok(0));
+        assert!(!hit3, "coredump::dump must invalidate OverlayStatCache");
+        assert!(
+            stat_size(&st3) >= PAGE_SIZE,
+            "expected full ELF core size, got {}",
+            stat_size(&st3)
+        );
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_shared_store_peer_and_truncate_host_object() {
+        use crate::vfs::store::{ROOT, Store};
+
+        let mut fx = OverlayNativeFixture::new("shared-store-peer");
+
+        // Warm OverlayStatCache for /etc/demo.conf (initial size 5: "hello").
+        let (r1, st1, hit1) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r1, Ok(0));
+        assert!(!hit1);
+        assert_eq!(stat_size(&st1), 5);
+        let (_, _, hit2) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit2);
+
+        // Flush the fixture's initial deferred setup commit (no timer thread runs in unit tests)
+        // before opening a peer Store connection against the same directory.
+        fx.shared
+            .lock()
+            .vfs
+            .as_ref()
+            .unwrap()
+            .store()
+            .commit()
+            .unwrap();
+        let peer = Store::open_short(&fx._dir.0).unwrap();
+
+        // 1. `write_file_in` commits via SQLite on the peer connection -> must invalidate.
+        crate::write_file_in(
+            &peer,
+            "/lower/etc/demo.conf",
+            b"updated-by-peer",
+            0o644,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+        let (r3, st3, hit3) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r3, Ok(0));
+        assert!(!hit3, "peer write_file_in commit must invalidate cache");
+        assert_eq!(stat_size(&st3), 15);
+
+        // 2. Peer host-object truncate (`object_modified` with active_users > 1) -> must invalidate.
+        let (_, _, hit4) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit4);
+        let demo_ino = {
+            let lower = peer.lookup(ROOT, b"lower").unwrap().unwrap();
+            let etc = peer.lookup(lower, b"etc").unwrap().unwrap();
+            peer.lookup(etc, b"demo.conf").unwrap().unwrap()
+        };
+        peer.truncate(demo_ino, 2).unwrap();
+        let (r5, st5, hit5) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r5, Ok(0));
+        assert!(!hit5, "peer Store::truncate must invalidate cache");
+        assert_eq!(stat_size(&st5), 2);
+
+        // 3. `truncate_host_object` without `host_opened` (simulating partial failure in
+        //    `browse::open_write`) -> must invalidate.
+        let (_, _, hit6) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit6);
+        let f = peer.open_object(demo_ino, true).unwrap();
+        peer.truncate_host_object(&f).unwrap();
+        drop(f);
+        let (r7, st7, hit7) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r7, Ok(0));
+        assert!(!hit7, "truncate_host_object must invalidate cache");
+        assert_eq!(stat_size(&st7), 0);
+
+        // 4. Writable `MAP_SHARED` hold on a peer Machine sharing the same Store must keep this
+        //    Machine's OverlayStatCache bypassed via `HostWriterState` until released.
+        let (_, _, hit8) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit8);
+        let peer_cache = Arc::new(OverlayStatCache::new());
+        let peer_hold = OvlWritableMapHold::for_regular(
+            peer_cache,
+            Some(peer.host_writer_state().clone()),
+            None,
+        );
+        let (r9, _, hit9) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert_eq!(r9, Ok(0));
+        assert!(
+            !hit9,
+            "active peer writable MAP_SHARED hold must bypass OverlayStatCache"
+        );
+        drop(peer_hold);
+        let (_, _, hit10) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(!hit10, "first lookup after peer hold drops repopulates");
+        let (_, _, hit11) = fx.stat_path(b"/etc/demo.conf", 0);
+        assert!(hit11, "caching must resume after peer hold drops");
+    }
+
+    #[test]
+    fn ovl_stat_cache_invalidates_on_loopdev_open_autoload() {
+        use crate::vfs::store::{ROOT, mode};
+
+        let mut fx = OverlayNativeFixture::new_with("loopdev-autoload", |store, etc| {
+            store.mkdir(ROOT, b"dev", 0o755, 0, 0).unwrap();
+            // Block device node for unused loop minor 42 (major 7).
+            store
+                .mknod(
+                    etc,
+                    b"trigger_loop42",
+                    mode::S_IFBLK | 0o660,
+                    (7 << 8) | 42,
+                    0,
+                    0,
+                )
+                .unwrap();
+            store.create_file(etc, b"marker", 0o644, 0, 0).unwrap();
+        });
+
+        let (r1, _, hit1) = fx.stat_path(b"/etc/marker", 0);
+        assert_eq!(r1, Ok(0));
+        assert!(!hit1);
+        let (r2, _, hit2) = fx.stat_path(b"/etc/marker", 0);
+        assert_eq!(r2, Ok(0));
+        assert!(hit2);
+
+        // Plain `openat(O_RDONLY)` (whitelisted by `is_non_fs_mutating_syscall`) opening loop
+        // minor 42 triggers `loopdev::add_node` -> `mknod("/dev/loop42")` and must invalidate
+        // `OverlayStatCache`.
+        let p_trig = fx.put_cstr(0x000, b"/etc/trigger_loop42");
+        let fd = fx
+            .sys(
+                56,
+                [
+                    AT_FDCWD as i64 as u64,
+                    p_trig,
+                    oflags::O_RDONLY as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .expect("openat(O_RDONLY) on loop42 block node must succeed");
+        fx.sys(57, [fd, 0, 0, 0, 0, 0]).unwrap();
+
+        let (r3, _, hit3) = fx.stat_path(b"/etc/marker", 0);
+        assert_eq!(r3, Ok(0));
+        assert!(
+            !hit3,
+            "openat(O_RDONLY) autoloading /dev/loop42 must invalidate OverlayStatCache"
+        );
     }
 }
