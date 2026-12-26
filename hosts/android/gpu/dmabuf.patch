@@ -423,8 +423,8 @@
 +      const uint32_t other = appine_dmabuf_import_memory_type(
 +         index, ahb_types, &physical_dev->memory_properties, &host);
 +      if (other != UINT32_MAX) {
-+         static bool logged_type_fallback = false;
-+         if (!__atomic_exchange_n(&logged_type_fallback, true, __ATOMIC_RELAXED)) {
++         static uint32_t logged_type_fallbacks = 0;
++         if (!(__atomic_fetch_or(&logged_type_fallbacks, 1u << index, __ATOMIC_RELAXED) & (1u << index))) {
 +            vkr_log("appine dma-buf: memory %" PRIu64 " imports its AHB with type %u, not the "
 +                    "guest's %u: flags 0x%x, heap %u, AHB types 0x%x",
 +                    vkr_cs_handle_load_id((const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY),

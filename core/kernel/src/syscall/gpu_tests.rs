@@ -1781,3 +1781,90 @@ fn create_blob_rejects_bad_commands() {
         );
     });
 }
+
+/// `read_user_small` uses stack buffers for commands up to 512 bytes and handle lists up to 16
+/// handles (64 bytes), falling back to heap allocations past either boundary.
+#[test]
+fn submit_and_create_handle_stack_and_heap_sized_payloads() {
+    let pattern = |len: usize, seed: u8| -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add((i * 13) as u8))
+            .collect()
+    };
+    with_guest(false, |cx, io, guests| {
+        let render = open_render(cx, io);
+
+        // RESOURCE_CREATE_BLOB embedded commands at the 512B stack boundary and 516B heap fallback.
+        let cmd_stack = pattern(512, 0x11);
+        let cmd_heap = pattern(516, 0x55);
+        write(cx, io + 256, &cmd_stack);
+        assert_eq!(
+            BlobReq {
+                cmd_size: cmd_stack.len() as u32,
+                cmd: io + 256,
+                ..Default::default()
+            }
+            .send(cx, io, render)
+            .0,
+            Ok(0)
+        );
+        write(cx, io + 256, &cmd_heap);
+        assert_eq!(
+            BlobReq {
+                cmd_size: cmd_heap.len() as u32,
+                cmd: io + 256,
+                ..Default::default()
+            }
+            .send(cx, io, render)
+            .0,
+            Ok(0)
+        );
+
+        // Create 17 GEM handles so we can test both the 16-handle stack boundary and 17-handle heap fallback.
+        let mut handles = Vec::with_capacity(17);
+        for _ in 0..17 {
+            handles.push(create(cx, io, render, BLOB_MAPPABLE, PAGE).unwrap());
+        }
+        guests.log().calls.lock().unwrap().clear();
+
+        let submit_cmd = |cx: &mut Cx<'_>, cmd: &[u8], bo_handles: &[u32]| {
+            let cmd_addr = io + 256;
+            let ids_addr = io + 1024;
+            if !cmd.is_empty() {
+                write(cx, cmd_addr, cmd);
+            }
+            if !bo_handles.is_empty() {
+                let ids: Vec<u8> = bo_handles.iter().flat_map(|h| h.to_le_bytes()).collect();
+                write(cx, ids_addr, &ids);
+            }
+            let mut req = [0u8; 64];
+            req[4..8].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
+            req[8..16].copy_from_slice(&cmd_addr.to_le_bytes());
+            req[16..24].copy_from_slice(&ids_addr.to_le_bytes());
+            req[24..28].copy_from_slice(&(bo_handles.len() as u32).to_le_bytes());
+            write(cx, io, &req);
+            fs::ioctl(cx, render, VIRTGPU_EXECBUFFER, io).unwrap();
+        };
+
+        submit_cmd(cx, &[], &[]);
+        submit_cmd(cx, &cmd_stack, &handles[..16]);
+        submit_cmd(cx, &cmd_heap, &handles[..17]);
+
+        assert_eq!(
+            *guests.log().calls.lock().unwrap(),
+            [
+                Call::Submit(0, Vec::new(), false, 0),
+                Call::Submit(0, cmd_stack, false, 16),
+                Call::Submit(0, cmd_heap, false, 17),
+            ]
+        );
+
+        // Close all handles and confirm the 17-handle submission retains them until retired.
+        for &h in &handles {
+            gem_close(cx, io, render, h).unwrap();
+        }
+        assert_eq!(guests.log().live_resources.load(Ordering::SeqCst), 19);
+        guests.context(0).retire();
+        assert_eq!(guests.log().live_resources.load(Ordering::SeqCst), 2);
+    });
+}

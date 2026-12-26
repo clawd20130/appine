@@ -426,6 +426,65 @@ static void ahb_blob_memory_type_scenarios(void) {
                 free_memory(93);
                 vkr_context_destroy_resource(ctx, 901);
             }
+
+            // Image-only dedicated allocation stays off android_blob and keeps its pNext node.
+            VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                     .imageType = VK_IMAGE_TYPE_2D,
+                                     .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                     .extent = {16, 16, 1},
+                                     .mipLevels = 1,
+                                     .arrayLayers = 1,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT,
+                                     .tiling = VK_IMAGE_TILING_LINEAR,
+                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+            VkImage img_temp = (VkImage)(uintptr_t)94;
+            DISPATCH(vkCreateImage, .device = device, .pCreateInfo = &ici, .pImage = &img_temp);
+            EXPECT(last_ret == VK_SUCCESS);
+
+            VkMemoryDedicatedAllocateInfo dedicated_img = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .image = (VkImage)object(94),
+            };
+            VkMemoryAllocateInfo img_alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                              .pNext = &dedicated_img,
+                                              .allocationSize = 1024,
+                                              .memoryTypeIndex = 4};
+            VkDeviceMemory img_mem_temp = (VkDeviceMemory)(uintptr_t)95;
+            DISPATCH(vkAllocateMemory, .device = device, .pAllocateInfo = &img_alloc, .pMemory = &img_mem_temp);
+            EXPECT(last_ret == VK_SUCCESS);
+            EXPECT(fake_host_last_alloc_had_dedicated());
+            if (last_ret == VK_SUCCESS) {
+                struct vkr_device_memory *mem = object(95);
+                EXPECT(!mem->android_blob);
+                free_memory(95);
+            }
+
+            // Full pNext scan: a buffer-only node before an image-only node still excludes android_blob.
+            VkMemoryDedicatedAllocateInfo dedicated_img2 = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .image = (VkImage)object(94),
+            };
+            VkMemoryDedicatedAllocateInfo dedicated_buf_head = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .pNext = &dedicated_img2,
+                .buffer = (VkBuffer)object(92),
+            };
+            VkMemoryAllocateInfo mixed_alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                                .pNext = &dedicated_buf_head,
+                                                .allocationSize = 1024,
+                                                .memoryTypeIndex = 4};
+            VkDeviceMemory mixed_mem_temp = (VkDeviceMemory)(uintptr_t)96;
+            DISPATCH(vkAllocateMemory, .device = device, .pAllocateInfo = &mixed_alloc,
+                     .pMemory = &mixed_mem_temp);
+            EXPECT(last_ret == VK_SUCCESS);
+            EXPECT(fake_host_last_alloc_had_dedicated());
+            if (last_ret == VK_SUCCESS) {
+                struct vkr_device_memory *mem = object(96);
+                EXPECT(!mem->android_blob);
+                free_memory(96);
+            }
+
+            DISPATCH_VOID(vkDestroyImage, .device = device, .image = (VkImage)object(94));
             DISPATCH_VOID(vkDestroyBuffer, .device = device, .buffer = (VkBuffer)object(92));
         }
 
