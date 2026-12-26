@@ -25,6 +25,7 @@ int appine_gpu_reverse_allocator(int fd, const struct gpu_route *route);
 int appine_gpu_create(int fd, uint32_t id, uint64_t blob, uint64_t size, uint32_t flags, int *type,
                       uint8_t uuid[16], uint32_t *index, uint64_t *allocation, int *handle);
 int appine_gpu_import(int fd, uint32_t id, uint64_t size, int ahb);
+int appine_gpu_submit(int fd, uint32_t ring, const uint8_t *cmd, size_t len, int *fence);
 void appine_gpu_release(int fd, uint32_t resource);
 
 static int failures;
@@ -92,6 +93,9 @@ static struct {
     uint32_t id;
     AHardwareBuffer *buffer;
     uint64_t size;
+    int submits;
+    size_t last_cmd_size;
+    uint8_t last_cmd[24576];
 } calls;
 enum { REFUSED_ID = 13, MAX_RESOURCES = 8 };
 static struct {
@@ -129,8 +133,10 @@ bool vkr_context_submit_fence(struct vkr_context *ctx, uint32_t flags, uint32_t 
 }
 bool vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size) {
     (void)ctx;
-    (void)buffer;
-    (void)size;
+    calls.submits++;
+    calls.last_cmd_size = size;
+    if (buffer && size > 0 && size <= sizeof(calls.last_cmd))
+        memcpy(calls.last_cmd, buffer, size);
     return true;
 }
 bool vkr_context_create_resource(struct vkr_context *ctx, uint32_t res_id, uint64_t blob_id, uint64_t blob_size,
@@ -420,11 +426,119 @@ static void fds_only_with_import(void) {
     printf("protocol: an fd on another request, or GPU_IMPORT without one, ends the connection\n");
 }
 
+static void submits_handle_inline_and_chunked_commands(void) {
+    struct connection c = open_worker(1);
+    int fence = -1;
+    const int before = calls.submits;
+
+    // Empty submit (fence-only): must not invoke vkr_context_submit_cmd.
+    EXPECT(appine_gpu_submit(c.fd, 0, NULL, 0, &fence) == 0);
+    EXPECT(calls.submits == before && fence >= 0);
+    if (fence >= 0) {
+        close(fence);
+        fence = -1;
+    }
+
+    // Inline small (32B), inline boundary (512B), chunked stack-buffer (513B, 2048B, 4096B),
+    // single-chunk heap-fallback (4097B), and multi-chunk heap-fallback (20000B > GPU_CHUNK).
+    const size_t sizes[] = {32, GPU_INLINE_CMD, GPU_INLINE_CMD + 1, 2048, 4096, 4097, 20000};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        const size_t len = sizes[i];
+        uint8_t *cmd = malloc(len);
+        EXPECT(cmd != NULL);
+        if (!cmd)
+            break;
+        for (size_t j = 0; j < len; j++)
+            cmd[j] = (uint8_t)((i * 37 + j * 13 + 7) & 0xff);
+        int *fence_out = (i == 0 || len == 4097) ? &fence : NULL;
+        EXPECT(appine_gpu_submit(c.fd, (uint32_t)(i & 1), cmd, len, fence_out) == 0);
+        EXPECT(calls.submits == before + (int)i + 1 && calls.last_cmd_size == len &&
+               memcmp(calls.last_cmd, cmd, len) == 0);
+        if (fence_out) {
+            EXPECT(fence >= 0);
+        }
+        if (fence >= 0) {
+            close(fence);
+            fence = -1;
+        }
+        free(cmd);
+    }
+    disconnect(&c);
+
+    // Malformed inline length (size=8 with 16 trailing bytes).
+    c = open_worker(1);
+    struct {
+        struct gpu_request req;
+        uint8_t extra[16];
+    } bad_len = {.req = {.op = GPU_SUBMIT, .ring = 0, .size = 8}};
+    EXPECT(send(c.fd, &bad_len, sizeof(bad_len), MSG_NOSIGNAL) == (ssize_t)sizeof(bad_len));
+    EXPECT(hung_up(c.fd));
+    disconnect(&c);
+
+    // Truncated header (< sizeof(struct gpu_request)).
+    c = open_worker(1);
+    uint8_t short_req[sizeof(struct gpu_request) - 4] = {0};
+    EXPECT(send(c.fd, short_req, sizeof(short_req), MSG_NOSIGNAL) == (ssize_t)sizeof(short_req));
+    EXPECT(hung_up(c.fd));
+    disconnect(&c);
+
+    // Oversized datagram (> sizeof(struct gpu_request) + GPU_INLINE_CMD, triggers MSG_TRUNC).
+    c = open_worker(1);
+    struct {
+        struct gpu_request req;
+        uint8_t extra[GPU_INLINE_CMD + 4];
+    } too_big = {.req = {.op = GPU_SUBMIT, .ring = 0, .size = GPU_INLINE_CMD + 4}};
+    EXPECT(send(c.fd, &too_big, sizeof(too_big), MSG_NOSIGNAL) == (ssize_t)sizeof(too_big));
+    EXPECT(hung_up(c.fd));
+    disconnect(&c);
+
+    // Non-GPU_SUBMIT op carrying trailing bytes.
+    c = open_worker(1);
+    struct {
+        struct gpu_request req;
+        uint8_t extra[8];
+    } bad_op = {.req = {.op = GPU_RELEASE, .id = 1}};
+    EXPECT(send(c.fd, &bad_op, sizeof(bad_op), MSG_NOSIGNAL) == (ssize_t)sizeof(bad_op));
+    EXPECT(hung_up(c.fd));
+    disconnect(&c);
+
+    // Coalesced GPU_SUBMIT carrying an unexpected fd must hang up and close the fd.
+    c = open_worker(1);
+    int pair[2] = {-1, -1};
+    EXPECT(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    struct {
+        struct gpu_request req;
+        uint8_t cmd[16];
+    } with_fd = {.req = {.op = GPU_SUBMIT, .ring = 0, .size = 16}};
+    union {
+        struct cmsghdr alignment;
+        char data[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    struct iovec iov = {.iov_base = &with_fd, .iov_len = sizeof(with_fd)};
+    struct msghdr msg = {.msg_iov = &iov,
+                         .msg_iovlen = 1,
+                         .msg_control = control.data,
+                         .msg_controllen = sizeof(control.data)};
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &pair[0], sizeof(int));
+    EXPECT(sendmsg(c.fd, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(with_fd));
+    close(pair[0]);
+    EXPECT(hung_up(c.fd) && peer_closed(pair[1]));
+    close(pair[1]);
+    disconnect(&c);
+
+    printf("submit: empty, inline (32B, 512B), chunked (513B, 2048B, 4096B, 4097B, 20000B), and malformed packets handled\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     flags_reach_the_decoder_only_when_on();
     import_adds_a_resource_holding_the_ahb();
     fds_only_with_import();
+    submits_handle_inline_and_chunked_commands();
     printf("== live AHBs at exit: %d\n", live_ahbs);
     if (live_ahbs)
         failures++;

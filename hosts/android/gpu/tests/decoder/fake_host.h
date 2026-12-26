@@ -16,6 +16,10 @@ void fake_host_fail_ahb_properties(int count);
 void fake_host_blob_memory_types(uint32_t types);
 // The type of the host's last vkAllocateMemory.
 uint32_t fake_host_last_memory_type(void);
+// Whether the host's last vkAllocateMemory pNext chain contained VkMemoryDedicatedAllocateInfo.
+bool fake_host_last_alloc_had_dedicated(void);
+// Whether the host's last vkAllocateMemory pNext chain contained VkMemoryAllocateFlagsInfo.
+bool fake_host_last_alloc_had_flags(void);
 // Configures the physical device's API version and optional extensions.
 void fake_host_set_caps(uint32_t api_version, bool has_memory_fd, bool has_image_format_list);
 // Whether the last vkCreateDevice enabled extension name.

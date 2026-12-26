@@ -61,6 +61,10 @@ pub(super) const SYNC_IOC_FILE_INFO: u32 = 0xc0383e04;
 
 const VENUS: u32 = 4;
 const MAX_COMMAND: usize = 1 << 20;
+/// Stack buffer size for small command streams (matches `GPU_INLINE_CMD` in `transport.h`).
+pub(super) const STACK_CMD_LEN: usize = 512;
+/// Stack buffer capacity for small GEM handle lists (16 u32 handles = 64 bytes).
+pub(super) const STACK_HANDLES: usize = 16;
 
 /// A GEM handle: one context's resource for a blob it created or a dma-buf it imported.
 struct Gem {
@@ -261,6 +265,25 @@ fn init(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     Ok(0)
 }
 
+fn read_user_small<'a, const N: usize>(
+    cx: &Cx<'_>,
+    addr: u64,
+    len: usize,
+    stack: &'a mut [u8; N],
+    heap: &'a mut Vec<u8>,
+) -> Result<&'a [u8], Errno> {
+    let dst: &mut [u8] = if len <= N {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        heap.as_mut_slice()
+    };
+    if len != 0 {
+        cx.read_user(UserSlice::new(addr, len), dst)?;
+    }
+    Ok(dst)
+}
+
 fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     let mut req: [u8; 48] = arg.get(cx)?;
     let flags = u32_at(&req, 4);
@@ -296,9 +319,10 @@ fn create(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     // the create, without a fence or buffers. Venus puts there the wait for the ring that
     // allocates the blob's memory.
     if len != 0 {
-        let mut command = vec![0; len];
-        cx.read_user(UserSlice::new(u64_at(&req, 32), len), &mut command)?;
-        cx.unlocked(|| ctx.submit(0, &command, false, Vec::new()))?;
+        let mut stack_cmd = [0u8; STACK_CMD_LEN];
+        let mut heap_cmd = Vec::new();
+        let command = read_user_small(cx, u64_at(&req, 32), len, &mut stack_cmd, &mut heap_cmd)?;
+        cx.unlocked(|| ctx.submit(0, command, false, Vec::new()))?;
     }
     let id = file.next_id()?;
     let made = cx.unlocked(|| ctx.create(id, blob, size, flags))?;
@@ -344,26 +368,31 @@ fn submit(cx: &mut Cx<'_>, file: &RenderFile, arg: &Arg) -> SysResult {
     {
         return Err(Errno::EINVAL);
     }
-    let mut command = vec![0; len];
-    if len != 0 {
-        cx.read_user(UserSlice::new(u64_at(&req, 8), len), &mut command)?;
-    }
-    let mut ids = vec![0; handles * 4];
-    if handles != 0 {
-        cx.read_user(UserSlice::new(u64_at(&req, 16), ids.len()), &mut ids)?;
-    }
-    let buffers = ids
-        .chunks_exact(4)
-        .map(|id| {
-            file.gems
-                .borrow()
-                .get(&u32_at(id, 0))
-                .map(|gem| gem.resource.clone())
-                .ok_or(Errno::ENOENT)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut stack_cmd = [0u8; STACK_CMD_LEN];
+    let mut heap_cmd = Vec::new();
+    let command = read_user_small(cx, u64_at(&req, 8), len, &mut stack_cmd, &mut heap_cmd)?;
+    let mut stack_ids = [0u8; STACK_HANDLES * 4];
+    let mut heap_ids = Vec::new();
+    let ids = read_user_small(
+        cx,
+        u64_at(&req, 16),
+        handles * 4,
+        &mut stack_ids,
+        &mut heap_ids,
+    )?;
+    let buffers = if handles == 0 {
+        Vec::new()
+    } else {
+        let gems = file.gems.borrow();
+        let mut buffers = Vec::with_capacity(handles);
+        for id in ids.chunks_exact(4) {
+            let gem = gems.get(&u32_at(id, 0)).ok_or(Errno::ENOENT)?;
+            buffers.push(gem.resource.clone());
+        }
+        buffers
+    };
     let ctx = file.context()?;
-    let fence = cx.unlocked(|| ctx.submit(ring, &command, flags & 2 != 0, buffers))?;
+    let fence = cx.unlocked(|| ctx.submit(ring, command, flags & 2 != 0, buffers))?;
     if let Some(fence) = fence {
         install_fd(
             cx,
