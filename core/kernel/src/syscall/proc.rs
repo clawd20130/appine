@@ -362,13 +362,17 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             let nt = nb.as_ref().ok_or(Errno::EAGAIN)?;
             (nt.proc().clone(), nt.slot_idx())
         };
-        let (child_proc, child_host_pid) =
-            cx.unlocked(move || crate::native::execute_fork(&p_proc, p_slot))?;
+        let p_proc_fork = p_proc.clone();
+        let (child_proc, child_host_pid, fork_guard) =
+            cx.unlocked(move || crate::native::execute_fork(&p_proc_fork, p_slot))?;
         if cx.task.killed.get() {
+            drop(fork_guard);
             cx.unlocked(move || drop(child_proc));
             return Err(Errno::EINTR);
         }
+        p_proc.drain_deferred_maps(&mut cx.mm_mut());
         let child_mm = cx.mm().fork_native(child_host_pid);
+        drop(fork_guard);
         native_child = Some(NativeChild {
             thread: crate::native::NativeThread::new_fork_child(child_proc.clone()),
             clone_slot: None,

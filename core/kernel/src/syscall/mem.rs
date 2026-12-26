@@ -169,6 +169,7 @@ pub(super) fn mmap(
     let mut mapping_object = None;
     let mut accessed = None;
     let mut file_source = None;
+    let mut allow_exec_cache = false;
     let file = if flags & flags::MAP_ANONYMOUS != 0 {
         if low && len != 0 {
             return Err(Errno::EPERM);
@@ -236,11 +237,8 @@ pub(super) fn mmap(
                     return Err(Errno::EACCES);
                 }
                 // A memfd sealed against writes cannot have a writable shared mapping, now or later
-                let sealed = cx
-                    .kr()
-                    .seals
-                    .get(ino)
-                    .is_some_and(|s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0);
+                let seals = cx.kr().seals.get(ino).copied().unwrap_or(0);
+                let sealed = seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0;
                 if shared_write && (sealed || inode_flags & inode_flags::IMMUTABLE != 0) {
                     return Err(Errno::EPERM);
                 }
@@ -250,7 +248,25 @@ pub(super) fn mmap(
                 let vfs = cx.vfs()?;
                 let ino = *ino;
                 let tmpfs_dev = f.node().and_then(|n| vfs.mapped_tmpfs_dev(&n, ino));
-                if !f.pseudo {
+                let clean_store_ro = !f.pseudo
+                    && !f.writable()
+                    && tmpfs_dev.is_none()
+                    && vfs.store().can_reuse_readonly_mapping_fd(ino);
+                allow_exec_cache = clean_store_ro;
+                // Reuse the open read-only fd directly for clean private PROT_EXEC store segments
+                // that copy into a sealed ExecMemfdCache (or fall back to anonymous pread_all in
+                // the helper and close the fd immediately); direct store-backed VMAs still go
+                // through `mapping_object` (which reconciles and pins the backing).
+                let reuse_native_ro = cx.task.native_exec.get()
+                    && !shared
+                    && clean_store_ro
+                    && (prot & prot::EXEC) != 0
+                    && len
+                        .checked_next_multiple_of(page_size)
+                        .is_some_and(|a| a > 0 && a <= crate::native::EXEC_CACHE_MAX_SEG_BYTES)
+                    && !crate::native::memfd_exec_blocked()
+                    && !crate::native::should_scan_fast_svc_lib(f.path.as_deref());
+                if !f.pseudo && !reuse_native_ro {
                     drop(f);
                     let writable = shared && may_write;
                     mapping_object = loop {
@@ -272,6 +288,8 @@ pub(super) fn mmap(
                         };
                         fd = object.as_raw_fd();
                     }
+                } else {
+                    drop(f);
                 }
                 if let Some(dev) = tmpfs_dev {
                     let mapping = crate::vfs::TmpfsMapping::new(vfs, dev, ino, fd)?;
@@ -292,6 +310,7 @@ pub(super) fn mmap(
                 }
                 label = Some((f.path.clone(), crate::vfs::fuse::key(s.id)));
                 file_mnt = Some(f.mnt);
+                allow_exec_cache = true;
                 Some((s.file.as_raw_fd(), offset, false))
             }
             FileKind::HostOwned(owned) => {
@@ -305,6 +324,7 @@ pub(super) fn mmap(
                     return Err(Errno::EACCES);
                 }
                 label = Some((f.path.clone(), st.st_ino));
+                allow_exec_cache = false;
                 Some((raw, offset, f.writable()))
             }
             FileKind::Render { .. } | FileKind::DmaBuf(_) | FileKind::AlsaPcm { .. } => {
@@ -396,6 +416,11 @@ pub(super) fn mmap(
         if fuse_fill.is_some() {
             return Err(Errno::ENODEV);
         }
+        let fixed_overlaps_pinned = (flags & flags::MAP_FIXED) != 0
+            && (flags & flags::MAP_FIXED_NOREPLACE) == 0
+            && len
+                .checked_next_multiple_of(page_size)
+                .is_some_and(|aligned| cx.mm().native_has_pinned_overlap(addr, aligned));
         let mut nb = cx.task.native.borrow_mut();
         if let Some(nt) = nb.as_mut() {
             let shared_map = kind == flags::MAP_SHARED;
@@ -413,6 +438,8 @@ pub(super) fn mmap(
                     off,
                     label_owned,
                     Some(mapping),
+                    false,
+                    true,
                     false,
                 )?;
             } else if let Some((host_fd, off, may_write)) = file {
@@ -433,6 +460,8 @@ pub(super) fn mmap(
                     label_owned,
                     None,
                     scan_fast_svc,
+                    fixed_overlaps_pinned,
+                    allow_exec_cache,
                 )?;
             } else if shared_map && deny_write {
                 // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
@@ -454,6 +483,8 @@ pub(super) fn mmap(
                     0,
                     label_owned,
                     None,
+                    false,
+                    fixed_overlaps_pinned,
                     false,
                 )?;
             } else {

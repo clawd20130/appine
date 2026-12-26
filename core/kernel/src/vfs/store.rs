@@ -4430,7 +4430,9 @@ impl Store {
             return;
         }
         let mut dirty = self.dirty_objects.borrow_mut();
-        dirty.insert(ino);
+        if dirty.insert(ino) {
+            crate::native::bump_exec_cache_epoch();
+        }
         if dirty.len() >= Cache::MAX_ENTRIES {
             dirty.clear();
             self.dirty_all.set(true);
@@ -4735,6 +4737,36 @@ impl Store {
         self.open_number(data.object, libc::O_RDONLY)
     }
 
+    /// True when an open read-only regular file descriptor in this store is guaranteed to point at
+    /// an unmodified, non-held backing object with no peer connection, no writable open/write in
+    /// this session, and no writable shared mapping. Safe for both read-only fd reuse (without
+    /// extra `openat` + `flock` + `close`) and `ExecMemfdCache` without coarse-timestamp staleness.
+    pub(crate) fn can_reuse_readonly_mapping_fd(&self, ino: Ino) -> bool {
+        if self.is_ephemeral(ino) {
+            return false;
+        }
+        let commits = &self.meta.commits;
+        let users = commits.users_state();
+        if !(self.joined && users == Commits::FIRST_USER && self.snapshot_at.get().is_none()) {
+            return false;
+        }
+        if self.is_dirty_object(ino) || self.writable_maps.borrow().contains(&ino) {
+            return false;
+        }
+        let unchanged = self
+            .changed_backings
+            .borrow()
+            .as_ref()
+            .is_some_and(|changed| !changed.contains(&ino));
+        if !unchanged {
+            return false;
+        }
+        let ok = self
+            .with_row(ino, |st, data| st.nlink > 0 && data.held.is_none())
+            .unwrap_or(false);
+        ok && commits.users_state() == users
+    }
+
     /// Select and pin the backing for a private or shared VMA. EAGAIN asks the caller to
     /// split a held file. An unlinked object without a name uses its existing descriptor.
     pub(crate) fn mapping_object(
@@ -4812,7 +4844,9 @@ impl Store {
     fn backing_changed(&self, ino: Ino) {
         let mut history = self.changed_backings.borrow_mut();
         if let Some(changed) = history.as_mut() {
-            changed.insert(ino);
+            if changed.insert(ino) {
+                crate::native::bump_exec_cache_epoch();
+            }
             if changed.len() >= Cache::MAX_ENTRIES {
                 *history = None;
             }
@@ -5516,6 +5550,7 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        crate::native::clear_exec_cache();
         let active = (self.sweep_bits.get() & SWEEP_PRESENCE_BITS).count_ones() as usize;
         crate::syscall::tl_sweep::dec_evictable(active);
         // The kernel is already gone (the last Arc<Shared> was dropped), so no other thread can
@@ -11357,6 +11392,44 @@ mod tests {
         assert_eq!(s.xattr_inos().unwrap(), HashSet::from([a, b]));
         s.remove_xattr(b, b"user.only").unwrap();
         assert_eq!(s.xattr_inos().unwrap(), HashSet::from([a]));
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn can_reuse_readonly_mapping_fd_rejects_modified_and_writably_mapped_files() {
+        let (s, dir) = temp_store("ro-map-reuse");
+        let (clean, mut f) = s.create_file(ROOT, b"libclean.so", 0o755, 0, 0).unwrap();
+        f.write_all(b"clean-elf-bytes").unwrap();
+        drop(f);
+        let (mutated, mut g) = s.create_file(ROOT, b"libmut.so", 0o755, 0, 0).unwrap();
+        g.write_all(b"mut-elf-bytes").unwrap();
+        drop(g);
+        let (mapped, mut h) = s.create_file(ROOT, b"libmap.so", 0o755, 0, 0).unwrap();
+        h.write_all(b"map-elf-bytes").unwrap();
+        drop(h);
+        drop(s);
+
+        // Reopen cleanly as a fresh session (matching installed rootfs libraries).
+        let s = Store::open(&dir, &[]).unwrap();
+        assert!(s.can_reuse_readonly_mapping_fd(clean));
+        assert!(s.can_reuse_readonly_mapping_fd(mutated));
+        assert!(s.can_reuse_readonly_mapping_fd(mapped));
+
+        // Same-jiffy in-place write or writable open immediately invalidates reuse/caching.
+        s.object_modified(mutated);
+        assert!(!s.can_reuse_readonly_mapping_fd(mutated));
+        assert!(s.can_reuse_readonly_mapping_fd(clean));
+
+        // Writable MAP_SHARED immediately invalidates reuse/caching.
+        let _pin = s.mapping_object(mapped, true).unwrap();
+        assert!(!s.can_reuse_readonly_mapping_fd(mapped));
+
+        // Ephemeral tmpfs files are never eligible.
+        let tmp = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let (eph, _) = s.create_file(tmp, b"tmp.so", 0o755, 0, 0).unwrap();
+        assert!(!s.can_reuse_readonly_mapping_fd(eph));
 
         drop(s);
         let _ = fs::remove_dir_all(&dir);

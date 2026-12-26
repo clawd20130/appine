@@ -1791,7 +1791,7 @@ pub(crate) struct NativeMapEntry {
     pub offset: u64,
     pub name: Option<Vec<u8>>,
     pub ino: u64,
-    pub _pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+    pub pinned: Option<Arc<dyn crate::gpu::Mapping>>,
 }
 
 struct ArenaCowInterval {
@@ -1919,9 +1919,22 @@ impl Mm {
                 offset,
                 name,
                 ino,
-                _pinned: pinned,
+                pinned,
             },
         );
+    }
+
+    /// Returns true if any tracked pinned GPU/ALSA mapping overlaps `[start, start + len)`.
+    pub(crate) fn native_has_pinned_overlap(&self, start: u64, len: u64) -> bool {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if end <= start || self.native_maps.is_empty() {
+            return false;
+        }
+        self.native_maps
+            .range(..end)
+            .any(|(_, e)| e.end > start && e.pinned.is_some())
     }
 
     /// Removes or splits any native metadata / pinned mapping overlapping `[start, start + len)`.

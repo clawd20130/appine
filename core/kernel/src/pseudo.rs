@@ -3360,7 +3360,15 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
                     let g = ps.group(*proc).ok_or(Errno::ESRCH)?;
                     limits(&g.borrow().rlimits)
                 }
-                self::Entry::Maps => task.map_or(String::new(), |t| maps(ps.vfs, &t)),
+                self::Entry::Maps => {
+                    if let Some(g) = ps.group(*proc)
+                        && let Some(np) = g.borrow().native_proc.clone()
+                        && let Some(t) = task.as_ref()
+                    {
+                        np.drain_deferred_maps(&mut t.res.borrow().mm.borrow_mut());
+                    }
+                    task.map_or(String::new(), |t| maps(ps.vfs, &t))
+                }
                 self::Entry::Smaps => {
                     task.map_or(String::new(), |t| smaps(ps.vfs, &t, false))
                 }
