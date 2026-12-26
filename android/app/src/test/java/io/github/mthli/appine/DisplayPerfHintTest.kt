@@ -1,5 +1,6 @@
 package io.github.mthli.appine
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -32,11 +33,12 @@ class DisplayPerfHintTest {
             DisplayPerfHintMath.reportedWorkDurationNanos(DisplayPerfHintMath.MAX_VALID_WORK_NS + 1L),
         )
         // Sub-millisecond frames keep their real duration instead of being inflated to 1 ms.
+        assertEquals(1L, DisplayPerfHintMath.reportedWorkDurationNanos(1L))
         assertEquals(250_000L, DisplayPerfHintMath.reportedWorkDurationNanos(250_000L))
         assertEquals(12_500_000L, DisplayPerfHintMath.reportedWorkDurationNanos(12_500_000L))
         assertEquals(
             DisplayPerfHintMath.MAX_REPORTED_WORK_NS,
-            DisplayPerfHintMath.reportedWorkDurationNanos(250_000_000L),
+            DisplayPerfHintMath.reportedWorkDurationNanos(DisplayPerfHintMath.MAX_VALID_WORK_NS),
         )
     }
 
@@ -54,5 +56,15 @@ class DisplayPerfHintTest {
         assertTrue(DisplayPerfHintMath.canRetrySessionCreate(0))
         assertTrue(DisplayPerfHintMath.canRetrySessionCreate(DisplayPerfHintMath.MAX_CREATE_FAILURES - 1))
         assertFalse(DisplayPerfHintMath.canRetrySessionCreate(DisplayPerfHintMath.MAX_CREATE_FAILURES))
+    }
+
+    @Test
+    fun sanitizeThreadIdsFiltersNonPositiveAndDeduplicatesInOrder() {
+        assertArrayEquals(intArrayOf(), DisplayPerfHintMath.sanitizeThreadIds(null))
+        assertArrayEquals(intArrayOf(), DisplayPerfHintMath.sanitizeThreadIds(intArrayOf(0, -1, -42)))
+        assertArrayEquals(
+            intArrayOf(101, 202),
+            DisplayPerfHintMath.sanitizeThreadIds(intArrayOf(0, 101, -5, 202, 101)),
+        )
     }
 }

@@ -210,6 +210,14 @@ impl PresentTime {
         }
     }
 
+    /// Converts `sec` and `nsec` to saturating `CLOCK_MONOTONIC` nanoseconds.
+    pub fn as_nanos(self) -> i64 {
+        i64::try_from(self.sec)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i64::from(self.nsec))
+    }
+
     /// Reads the host's `CLOCK_MONOTONIC`.
     pub fn now() -> Self {
         let (sec, nsec) = appine_hal::clock_gettime(libc::CLOCK_MONOTONIC).unwrap_or((0, 0));

@@ -32,20 +32,14 @@ impl VsyncPhaseTracker {
         };
         self.presented_seq = seq;
 
-        let ts = if candidate_ns > 0 {
-            let clamped = if self.last_ts_ns > 0 && candidate_ns <= self.last_ts_ns {
-                self.last_ts_ns.saturating_add(1)
-            } else {
-                candidate_ns
-            };
-            self.last_ts_ns = clamped;
-            clamped
+        let ts = if candidate_ns > 0 && candidate_ns > self.last_ts_ns {
+            candidate_ns
         } else if self.last_ts_ns > 0 {
-            self.last_ts_ns = self.last_ts_ns.saturating_add(1);
-            self.last_ts_ns
+            self.last_ts_ns.saturating_add(1)
         } else {
             0
         };
+        self.last_ts_ns = ts;
         (ts, seq)
     }
 

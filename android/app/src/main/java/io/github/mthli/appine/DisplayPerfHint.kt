@@ -14,6 +14,7 @@ internal object DisplayPerfHintMath {
     const val MAX_VALID_WORK_NS = 500_000_000L
     const val THREAD_SYNC_RETRY_NS = 500_000_000L
     const val MAX_CREATE_FAILURES = 3
+    const val EXPECTED_THREAD_COUNT = 2
 
     fun targetWorkDurationNanos(refreshMhz: Int): Long {
         if (refreshMhz <= 0) return DEFAULT_TARGET_NS
@@ -40,6 +41,9 @@ internal object DisplayPerfHintMath {
 
     fun canRetrySessionCreate(consecutiveFailures: Int): Boolean =
         consecutiveFailures < MAX_CREATE_FAILURES
+
+    fun sanitizeThreadIds(tids: IntArray?): IntArray =
+        tids?.filter { it > 0 }?.distinct()?.toIntArray() ?: IntArray(0)
 }
 
 internal class DisplayPerfHintSession(context: Context) {
@@ -64,7 +68,9 @@ internal class DisplayPerfHintSession(context: Context) {
         if (session == null && !DisplayPerfHintMath.canRetrySessionCreate(createFailures)) {
             return false
         }
-        if (session != null && registeredTids.size >= 2) return false
+        if (session != null && registeredTids.size >= DisplayPerfHintMath.EXPECTED_THREAD_COUNT) {
+            return false
+        }
         if (!DisplayPerfHintMath.shouldRetryThreadSync(nowNs, lastSyncAttemptNs)) return false
         lastSyncAttemptNs = nowNs
         return true
@@ -74,7 +80,7 @@ internal class DisplayPerfHintSession(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val mgr = manager ?: return
         val newTarget = DisplayPerfHintMath.targetWorkDurationNanos(refreshMhz)
-        val cleanTids = tids?.filter { it > 0 }?.distinct()?.toIntArray() ?: IntArray(0)
+        val cleanTids = DisplayPerfHintMath.sanitizeThreadIds(tids)
         if (cleanTids.isEmpty()) return
 
         if (session == null) {
@@ -82,16 +88,18 @@ internal class DisplayPerfHintSession(context: Context) {
             createSession(mgr, cleanTids, newTarget)
             return
         }
-        updateRefreshRate(refreshMhz)
-        if (!cleanTids.contentEquals(registeredTids)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                if (runCatching { session?.setThreads(cleanTids) }.isSuccess) {
-                    registeredTids = cleanTids
-                }
-            } else {
-                closeSessionOnly()
-                createSession(mgr, cleanTids, newTarget)
+        if (cleanTids.contentEquals(registeredTids)) {
+            updateTargetNanos(newTarget)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            updateTargetNanos(newTarget)
+            if (runCatching { session?.setThreads(cleanTids) }.isSuccess) {
+                registeredTids = cleanTids
             }
+        } else {
+            closeSessionOnly()
+            createSession(mgr, cleanTids, newTarget)
         }
     }
 
@@ -111,13 +119,18 @@ internal class DisplayPerfHintSession(context: Context) {
 
     fun updateRefreshRate(refreshMhz: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        val newTarget = DisplayPerfHintMath.targetWorkDurationNanos(refreshMhz)
+        updateTargetNanos(DisplayPerfHintMath.targetWorkDurationNanos(refreshMhz))
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun updateTargetNanos(newTarget: Long) {
         if (newTarget == targetNs) return
-        if (session == null) {
+        val active = session
+        if (active == null) {
             targetNs = newTarget
             return
         }
-        if (runCatching { session?.updateTargetWorkDuration(newTarget) }.isSuccess) {
+        if (runCatching { active.updateTargetWorkDuration(newTarget) }.isSuccess) {
             targetNs = newTarget
         }
     }

@@ -688,7 +688,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             displayScale,
             mhz,
         )
-        perfHintSession?.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
+        perfHintSession?.sync(Native.displayPerfThreadIds(m), mhz)
         scheduleVsync()
     }
 

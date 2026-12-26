@@ -1998,17 +1998,57 @@ unsafe fn create_fallback_cursor_texture() -> GLuint {
     tex
 }
 
-fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
-    // Cap accumulated pre-VSync upload work so repeated commits while paused cannot overflow.
-    const MAX_PRE_VSYNC_WORK_NS: u64 = 1_000_000_000;
+#[derive(Default)]
+struct PreVsyncWork {
+    accum_ns: u64,
+    last_end: Option<Instant>,
+}
 
+impl PreVsyncWork {
+    // Cap accumulated pre-VSync upload work so repeated commits while paused cannot overflow.
+    const MAX_NS: u64 = 1_000_000_000;
+
+    fn record(&mut self, start: Instant) {
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.accum_ns = self.accum_ns.saturating_add(elapsed).min(Self::MAX_NS);
+        self.last_end = Some(now);
+    }
+
+    fn frame_start(&self, vsync: Option<PendingVsync>) -> Instant {
+        match vsync {
+            // Clamp against `last_end` so VSync arriving mid-upload does not double-count work.
+            Some(v) => self
+                .last_end
+                .map_or(v.dispatched_at, |end| v.dispatched_at.max(end)),
+            None => Instant::now(),
+        }
+    }
+
+    fn take_frame_work_ns(&mut self, frame_start: Instant) -> i64 {
+        let frame_ns = frame_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let total = self.accum_ns.saturating_add(frame_ns).min(i64::MAX as u64) as i64;
+        self.reset();
+        total
+    }
+
+    fn reset(&mut self) {
+        self.accum_ns = 0;
+        self.last_end = None;
+    }
+}
+
+fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
     // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     if tid > 0 {
         shared.gles_tid.store(tid, Ordering::Release);
     }
     let mut renderer: Option<GlRenderer> = None;
-    let mut pre_vsync_work_ns: u64 = 0;
+    let mut pre_vsync = PreVsyncWork::default();
 
     loop {
         // Pending dma-buf fences or copies: wake on our own to release or retry them.
@@ -2068,7 +2108,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
 
         let vsync_ms = vsync.map(|v| v.timestamp_ms);
         let Some(r) = &mut renderer else {
-            pre_vsync_work_ns = 0;
+            pre_vsync.reset();
             shared.render_pending.store(false, Ordering::Release);
             if let Some(ts) = vsync_ms {
                 compositor.on_vsync(ts);
@@ -2087,7 +2127,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                 || r.imports_retrying()
                 || compositor.presentation_pending()
             {
-                let frame_start = vsync.map_or_else(Instant::now, |v| v.dispatched_at);
+                let frame_start = pre_vsync.frame_start(vsync);
                 let snapshot = compositor.snapshot();
                 let shown = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
                 if !r.imports_retrying() && compositor.presentation_pending() {
@@ -2095,12 +2135,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                         let candidate_ns = vsync
                             .map(|v| v.frame_time_ns)
                             .filter(|&ns| ns > 0)
-                            .unwrap_or_else(|| {
-                                let now = PresentTime::now();
-                                (now.sec as i64)
-                                    .saturating_mul(1_000_000_000)
-                                    .saturating_add(now.nsec as i64)
-                            });
+                            .unwrap_or_else(|| PresentTime::now().as_nanos());
                         let (ns, seq) = lock_unpoisoned(&shared.render)
                             .vsync_phase
                             .next_presentation(candidate_ns);
@@ -2108,18 +2143,12 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                     });
                     compositor.frame_presented(snapshot.commit_seq, present_time);
                 }
-                let work_ns = pre_vsync_work_ns
-                    .saturating_add(frame_start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-                    .min(i64::MAX as u64) as i64;
-                pre_vsync_work_ns = 0;
+                let work_ns = pre_vsync.take_frame_work_ns(frame_start);
                 if work_ns > 0 {
                     shared
                         .last_work_duration_ns
                         .fetch_max(work_ns, Ordering::AcqRel);
                 }
-                shared
-                    .render_pending
-                    .store(r.needs_present || r.imports_retrying(), Ordering::Release);
             } else if let Some(ts) = vsync_ms {
                 // Pure callback-only VSync with no visual changes: flush any completed copy acks
                 // and skip snapshot, GL draw, and eglSwapBuffers completely.
@@ -2136,24 +2165,17 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             let start = Instant::now();
             let snapshot = compositor.snapshot();
             r.prepare_snapshot(&compositor, &snapshot);
-            pre_vsync_work_ns = pre_vsync_work_ns
-                .saturating_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-                .min(MAX_PRE_VSYNC_WORK_NS);
-            shared
-                .render_pending
-                .store(r.needs_present || r.imports_retrying(), Ordering::Release);
+            pre_vsync.record(start);
         } else if poll {
             let start = Instant::now();
             r.service_imports(&compositor, &shared);
             if r.needs_present || r.imports_retrying() {
-                pre_vsync_work_ns = pre_vsync_work_ns
-                    .saturating_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-                    .min(MAX_PRE_VSYNC_WORK_NS);
+                pre_vsync.record(start);
             }
-            shared
-                .render_pending
-                .store(r.needs_present || r.imports_retrying(), Ordering::Release);
         }
+        shared
+            .render_pending
+            .store(r.needs_present || r.imports_retrying(), Ordering::Release);
     }
 
     if let Some(r) = &mut renderer {

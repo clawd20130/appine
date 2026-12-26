@@ -30,7 +30,7 @@ Outside the module: native EGL/GLES rendering, scaling math, and JNI live in `an
 - `DisplayInputUnitTest`: Pure-JVM JUnit 4 suite (10 cases) testing `DisplayTouchpad`, `DisplayKeys`, `Settings.normalizeDisplayScale`, and `DisplayActivity.truncateUtf8`.
 - `DisplayRefreshRateTest`: Pure-JVM JUnit 4 suite (7 cases) testing `DisplayActivity.selectPreferredDisplayModeId` (highest matching-resolution rate, seamless-switching group preference, current-mode tie-breaking, invalid rates) and `DisplayActivity.refreshRateToMhz`.
 - `DisplayRotationTest`: Pure-JVM JUnit 4 suite (3 cases) testing `DisplayActivity.needsRotationReattach` across 180° flips, rectangular vs square quarter turns, zero-sized surfaces, no-ops, and out-of-range rotations.
-- `DisplayPerfHintTest`: Pure-JVM JUnit 4 suite (3 cases) testing `DisplayPerfHintMath` target duration clamping/defaults, work-duration filtering/clamping, thread-sync retry throttling, and create-failure capping.
+- `DisplayPerfHintTest`: Pure-JVM JUnit 4 suite (4 cases) testing `DisplayPerfHintMath` target duration clamping/defaults, work-duration filtering/clamping, thread-sync retry throttling, create-failure capping, and thread-ID sanitization.
 
 ## Public entry points
 

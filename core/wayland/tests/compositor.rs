@@ -4118,95 +4118,26 @@ fn output_refresh_rate_updates_wl_output_and_presentation_feedback() {
     let args: Vec<u32> = (0..7).map(|_| dec.u32().unwrap()).collect();
     assert_eq!(args, vec![0, 5, 100, 8_333_333, 1, 0x2a, KIND_VSYNC]);
 
+    let pt = PresentTime::from_nanos(12_345_678_901, 42);
     assert_eq!(
-        PresentTime::from_nanos(12_345_678_901, 42),
+        pt,
         PresentTime {
             sec: 12,
             nsec: 345_678_901,
             seq: 42,
         }
     );
+    assert_eq!(pt.as_nanos(), 12_345_678_901);
+    assert_eq!(
+        PresentTime::from_nanos(-1, 7),
+        PresentTime {
+            sec: 0,
+            nsec: 0,
+            seq: 7,
+        }
+    );
 
     comp.stop();
-}
-
-#[test]
-fn has_pending_frame_callbacks_tracks_only_visible_mapped_surfaces() {
-    let comp = Compositor::new(OutputConfig::new(200, 200, 120), MockSink::new());
-    let mut c = TestClient::connect(&comp);
-    let g = c.bind_all_globals();
-
-    let (bg_surf, ..) = c.create_configured_toplevel(&g, "Bg", "bg", None);
-    let (_p1, bg_buf, _f1) = c.create_shm_buffer(
-        g.shm,
-        100,
-        100,
-        wl_shm::FORMAT_XRGB8888,
-        [255, 0, 0, 0],
-        true,
-    );
-    c.attach_and_commit(bg_surf, bg_buf, None);
-    let _ = c.roundtrip();
-
-    let (fg_surf, ..) = c.create_configured_toplevel(&g, "Fg", "fg", None);
-    let (_p2, fg_buf, _f2) = c.create_shm_buffer(
-        g.shm,
-        100,
-        100,
-        wl_shm::FORMAT_XRGB8888,
-        [0, 255, 0, 0],
-        true,
-    );
-    c.attach_and_commit(fg_surf, fg_buf, None);
-    let _ = c.roundtrip();
-
-    // Queue a frame callback on the occluded background window only.
-    let cb_bg = c.alloc_id();
-    let mut fr = WireEncoder::new(bg_surf, wl_surface::REQ_FRAME);
-    fr.u32(cb_bg);
-    c.send(fr);
-    c.send(WireEncoder::new(bg_surf, wl_surface::REQ_COMMIT));
-    let _ = c.roundtrip();
-    assert!(
-        !comp.has_pending_frame_callbacks(),
-        "hidden background window must not keep VSync armed"
-    );
-    assert!(!comp.has_vsync_work());
-
-    // Queue a frame callback on the visible foreground window.
-    let cb_fg = c.alloc_id();
-    let mut fr2 = WireEncoder::new(fg_surf, wl_surface::REQ_FRAME);
-    fr2.u32(cb_fg);
-    c.send(fr2);
-    c.send(WireEncoder::new(fg_surf, wl_surface::REQ_COMMIT));
-    let _ = c.roundtrip();
-    assert!(comp.has_pending_frame_callbacks());
-    assert!(comp.has_vsync_work());
-
-    comp.on_vsync(16);
-    assert!(!comp.has_pending_frame_callbacks());
-    assert!(!comp.has_vsync_work());
-
-    // Presentation feedback also counts as VSync work even without frame callbacks.
-    comp.set_presenting(true);
-    let fb = c.alloc_id();
-    let mut preq = WireEncoder::new(g.presentation, wp_presentation::REQ_FEEDBACK);
-    preq.u32(fg_surf).u32(fb);
-    c.send(preq);
-    c.send(WireEncoder::new(fg_surf, wl_surface::REQ_COMMIT));
-    let _ = c.roundtrip();
-    assert!(!comp.has_pending_frame_callbacks());
-    assert!(comp.has_vsync_work());
-    comp.frame_presented(
-        comp.snapshot().commit_seq,
-        Some(PresentTime::from_nanos(16_000_000, 1)),
-    );
-    assert!(!comp.has_vsync_work());
-
-    // Worker TID is exposed while running and cleared on stop.
-    assert!(comp.worker_tid().is_some_and(|tid| tid > 0));
-    comp.stop();
-    assert_eq!(comp.worker_tid(), None);
 }
 
 #[test]
@@ -4307,6 +4238,117 @@ fn output_refresh_rate_set_output_preservation_v1_and_clamping() {
     assert!(decode_output_modes(&repeat_evs, g4.output).is_empty());
 
     comp.stop();
+}
+
+#[test]
+fn has_pending_frame_callbacks_tracks_only_visible_mapped_surfaces() {
+    let comp = Compositor::new(OutputConfig::new(200, 200, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (bg_surf, ..) = c.create_configured_toplevel(&g, "Bg", "bg", None);
+    let (_p1, bg_buf, _f1) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        true,
+    );
+    c.attach_and_commit(bg_surf, bg_buf, None);
+    let _ = c.roundtrip();
+
+    let (fg_surf, ..) = c.create_configured_toplevel(&g, "Fg", "fg", None);
+    let (_p2, fg_buf, _f2) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 0],
+        true,
+    );
+    c.attach_and_commit(fg_surf, fg_buf, None);
+    let _ = c.roundtrip();
+
+    let queue_frame = |c: &mut TestClient, surf: u32| {
+        let cb = c.alloc_id();
+        let mut fr = WireEncoder::new(surf, wl_surface::REQ_FRAME);
+        fr.u32(cb);
+        c.send(fr);
+        c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+        let _ = c.roundtrip();
+    };
+
+    // Queue a frame callback on the occluded background window only.
+    queue_frame(&mut c, bg_surf);
+    assert!(
+        !comp.has_pending_frame_callbacks(),
+        "hidden background window must not keep VSync armed"
+    );
+    assert!(!comp.has_vsync_work());
+
+    // Queue a frame callback on the visible foreground window.
+    queue_frame(&mut c, fg_surf);
+    assert!(comp.has_pending_frame_callbacks());
+    assert!(comp.has_vsync_work());
+
+    comp.on_vsync(16);
+    assert!(!comp.has_pending_frame_callbacks());
+    assert!(!comp.has_vsync_work());
+
+    // A mapped desync subsurface of the foreground window also counts as visible work.
+    let child_surf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(child_surf);
+    c.send(cs);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(child_surf).u32(fg_surf);
+    c.send(gs);
+    c.send(WireEncoder::new(sub, wl_subsurface::REQ_SET_DESYNC));
+    let (_p3, sub_buf, _f3) =
+        c.create_shm_buffer(g.shm, 20, 20, wl_shm::FORMAT_XRGB8888, [0, 0, 255, 0], true);
+    c.attach_and_commit(child_surf, sub_buf, None);
+    let _ = c.roundtrip();
+    queue_frame(&mut c, child_surf);
+    assert!(comp.has_pending_frame_callbacks());
+    assert!(comp.has_vsync_work());
+
+    comp.on_vsync(32);
+    assert!(!comp.has_pending_frame_callbacks());
+    assert!(!comp.has_vsync_work());
+
+    // Presentation feedback also counts as VSync work even without frame callbacks.
+    comp.set_presenting(true);
+    let fb = c.alloc_id();
+    let mut preq = WireEncoder::new(g.presentation, wp_presentation::REQ_FEEDBACK);
+    preq.u32(fg_surf).u32(fb);
+    c.send(preq);
+    c.send(WireEncoder::new(fg_surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(!comp.has_pending_frame_callbacks());
+    assert!(comp.has_vsync_work());
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime::from_nanos(16_000_000, 1)),
+    );
+    assert!(!comp.has_vsync_work());
+
+    // Worker TID is exposed once the worker thread starts and cleared synchronously on stop.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let tid = loop {
+        if let Some(tid) = comp.worker_tid() {
+            break tid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "appine-wayland worker thread never published its TID"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(tid > 0);
+    comp.stop();
+    assert_eq!(comp.worker_tid(), None);
 }
 
 #[test]
