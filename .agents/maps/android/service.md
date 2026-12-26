@@ -18,7 +18,7 @@ Root: `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`, `Settings.kt`
 | Type | Role |
 | --- | --- |
 | `TerminalService`, `LocalBinder`, `Listener`, `Notice` | Non-exported `specialUse` service, same-process binder, 15 main-thread UI callbacks (`onProgress`, `onMachineReady`, `onSessionsChanged`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onDisplayWindowsChanged`, `onDisplayFrameRequested`, `onDisplayImeState`, `onDisplayGuestClipboard`, `onExitAll`), and single-slot `Notice(text, toast)` (`takeNotice()`). |
-| `ServiceLifecycle` | Main-thread flags (`destroyed`, `starting`, `transitioning`, `booting`, `exiting`), wake-lock policy check, and post-destroy guards (`completeStart`, `completeTransition`, `finishExit`, `completeExit`). |
+| `ServiceLifecycle` | Main-thread flags (`destroyed`, `starting`, `transitioning`, `booting`, `exiting`, `isIdle`), wake-lock policy check, and post-destroy guards (`completeStart`, `completeTransition`, `finishExit`, `completeExit`). |
 | `StartedKernel`, `prepareStartBridge` | Startup handoff (`handle`, nullable `browser`, `booted`, `gpuAvailable`, `setupError`, `guiAvailable`; `machine == 0L` means unpublished) and helper pairing `BrowserBridge` with `Rootfs.prepareStart`. |
 | `Switch` | Download state (`distro`, `done`, `total`, `cancelled`); `switching` (visible download), `downloader` (unfinished thread), `pendingReplace` (completed choice awaiting start). |
 | `BackupJob`, `BackupKind` | Active `EXPORT`/`IMPORT` job holding `cancelFlag` and volatile progress (`done`, `total`, `bytes`, `percent` capped at `0..99`, `finalizing`, `cancelled`, `canCancel`), mutually exclusive with switch/start/transition/exit. |

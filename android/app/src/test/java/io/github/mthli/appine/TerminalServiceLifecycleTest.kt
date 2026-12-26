@@ -99,9 +99,31 @@ class TerminalServiceLifecycleTest {
             checkNotNull(posted).invoke()
 
             assertFalse(f.lifecycle.exiting)
+            assertTrue(f.lifecycle.isIdle)
             assertFalse(f.held)
             assertEquals(listOf("stop 42", "wake lock false"), f.events)
         }
+    }
+
+    @Test
+    fun isIdleTracksActiveLifecycleTransitions() {
+        val f = Fixture()
+        assertTrue(f.lifecycle.isIdle)
+
+        f.lifecycle.starting = true
+        assertFalse(f.lifecycle.isIdle)
+        f.lifecycle.starting = false
+        assertTrue(f.lifecycle.isIdle)
+
+        f.lifecycle.transitioning = true
+        assertFalse(f.lifecycle.isIdle)
+        f.lifecycle.transitioning = false
+        assertTrue(f.lifecycle.isIdle)
+
+        f.lifecycle.exiting = true
+        assertFalse(f.lifecycle.isIdle)
+        f.completeExit(hasRestore = false, hasListeners = false)
+        assertTrue(f.lifecycle.isIdle)
     }
 
     @Test

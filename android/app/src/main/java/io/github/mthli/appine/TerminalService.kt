@@ -91,6 +91,9 @@ internal class ServiceLifecycle(private val updateWakeLock: () -> Unit) {
     var booting = false
     var exiting = false
 
+    val isIdle: Boolean
+        get() = !starting && !transitioning && !exiting
+
     fun wantsWakeLock(
         policy: RunPolicy,
         machine: Long,
@@ -1781,14 +1784,18 @@ class TerminalService : Service() {
     val canSwitch: Boolean
         get() = switching == null && downloader == null && backup == null && (machine != 0L || startError != null)
 
+    /** Whether no kernel is running and no start, restart, replacement, or exit is in progress. */
+    internal val isIdle: Boolean
+        get() = machine == 0L && lifecycle.isIdle
+
     /** Exporting a backup is possible whenever a store exists and no transition or job is active. */
     val canExport: Boolean
         get() = Rootfs.isReady(this) && switching == null && downloader == null && backup == null &&
-            !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+            lifecycle.isIdle
 
     /** Importing a backup is possible under the same conditions as switching/resetting. */
     val canImport: Boolean
-        get() = canSwitch && !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+        get() = canSwitch && lifecycle.isIdle
 
     /**
      * Shuts down the guest cleanly, streams a PAX `.tar.gz` backup to [uri], and restarts the
