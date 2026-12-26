@@ -373,6 +373,343 @@ __attribute__((noreturn)) void _start(void) {
 }
 
 #[test]
+fn tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps() {
+    struct TempPaths(Vec<PathBuf>);
+    impl Drop for TempPaths {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(p);
+                } else {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps: no C compiler found"
+        );
+        return;
+    };
+
+    let native_guest_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
+    let (_, helper_path) = output("libappine_native_guest_fork_race.so");
+    let (_, guest_src_base) = output("tier3_fork_race_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_fork_race_bin");
+    let (_, empty_dir) = output("tier3_fork_race_empty");
+    let (_, tar_path) = output("tier3_fork_race_empty.tar.gz");
+    let (_, store_dir) = output("tier3_fork_race_store");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+        store_dir.clone(),
+    ]);
+
+    let compile_pie = |extra: &[&str], srcs: &[&Path], out: &Path, label: &str| {
+        let mut cmd = Command::new(&cc);
+        cmd.args([
+            "-O2",
+            "-fPIE",
+            "-nostdlib",
+            "-static-pie",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,-z,common-page-size=16384",
+            "-Wl,--build-id=none",
+            "-Wl,-e,_start",
+        ])
+        .args(extra)
+        .args(srcs)
+        .arg("-o")
+        .arg(out);
+        let status = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("failed to invoke {cc} for {label}: {e}"));
+        assert!(
+            status.status.success(),
+            "failed to build {label}: stdout={} stderr={}",
+            stdout(&status),
+            stderr(&status)
+        );
+    };
+
+    let guest_c = native_guest_dir.join("guest.c");
+    let guest_s = native_guest_dir.join("guest_asm.S");
+    compile_pie(
+        &["-mno-outline-atomics", "-fno-jump-tables"],
+        &[&guest_c, &guest_s],
+        &helper_path,
+        "native guest helper",
+    );
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+typedef unsigned int u32;
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static volatile u32 g_stop = 0;
+static volatile u32 g_done = 0;
+static volatile u32 g_iters = 0;
+static int g_fd = -1;
+static u64 g_slot_va = 0;
+
+__attribute__((noreturn)) static void worker_main(void) {
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        /* 1. Tracked PROT_EXEC store file mapping (r-xp via ExecMemfdCache) + tracked SYS_munmap */
+        long r = sc6(222, (long)g_slot_va, 4096, 5 /* PROT_READ|PROT_EXEC */,
+                     0x12 /* MAP_PRIVATE|MAP_FIXED */, g_fd, 0);
+        if (r != (long)g_slot_va) sc6(94, 30, 0, 0, 0, 0, 0);
+        if (sc6(215, (long)g_slot_va, 4096, 0, 0, 0, 0) != 0) sc6(94, 31, 0, 0, 0, 0, 0);
+
+        /* 2. Tracked PROT_EXEC file mapping (r-xp) + anonymous MAP_FIXED overwrite (rw-p) */
+        r = sc6(222, (long)g_slot_va, 4096, 5 /* PROT_READ|PROT_EXEC */,
+                0x12 /* MAP_PRIVATE|MAP_FIXED */, g_fd, 0);
+        if (r != (long)g_slot_va) sc6(94, 32, 0, 0, 0, 0, 0);
+        r = sc6(222, (long)g_slot_va, 4096, 3 /* PROT_READ|PROT_WRITE */,
+                0x32 /* MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED */, -1, 0);
+        if (r != (long)g_slot_va) sc6(94, 33, 0, 0, 0, 0, 0);
+        if (sc6(215, (long)g_slot_va, 4096, 0, 0, 0, 0) != 0) sc6(94, 34, 0, 0, 0, 0, 0);
+        __atomic_add_fetch(&g_iters, 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_done, 1u, __ATOMIC_RELEASE);
+    sc6(93, 0, 0, 0, 0, 0, 0); /* SYS_exit */
+    __builtin_unreachable();
+}
+
+static long spawn_worker(void *stack_top) {
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    register long x0 __asm__("x0") = 0x10f00; /* CLONE_VM|FS|FILES|SIGHAND|THREAD */
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register void (*x9)(void) __asm__("x9") = worker_main;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "br x9\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x9)
+        : "memory", "cc");
+    return x0;
+}
+
+static int parse_hex_u64(const char *s, const char *end, u64 *out, const char **next) {
+    u64 v = 0;
+    int any = 0;
+    while (s < end) {
+        char c = *s;
+        u64 d;
+        if (c >= '0' && c <= '9') d = (u64)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (u64)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (u64)(c - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        any = 1;
+        s++;
+    }
+    if (!any) return 0;
+    *out = v;
+    *next = s;
+    return 1;
+}
+
+static int line_contains(const char *line, const char *end, const char *needle) {
+    long nlen = 0;
+    while (needle[nlen]) nlen++;
+    if (nlen == 0) return 1;
+    for (const char *p = line; p + nlen <= end; p++) {
+        long i = 0;
+        while (i < nlen && p[i] == needle[i]) i++;
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int check_child_maps(u64 slot_va) {
+    long mfd = sc6(56, -100, (long)"/proc/self/maps", 0, 0, 0, 0);
+    if (mfd < 0) return 20;
+    static char buf[65536];
+    long total = 0;
+    while (total < (long)sizeof(buf) - 1) {
+        long n = sc6(63, mfd, (long)(buf + total), (long)sizeof(buf) - 1 - total, 0, 0, 0);
+        if (n <= 0) break;
+        total += n;
+    }
+    sc6(57, mfd, 0, 0, 0, 0, 0);
+    buf[total] = '\0';
+
+    const char *p = buf;
+    const char *buf_end = buf + total;
+    while (p < buf_end) {
+        const char *eol = p;
+        while (eol < buf_end && *eol != '\n') eol++;
+        u64 start = 0, end = 0;
+        const char *q = p;
+        if (parse_hex_u64(q, eol, &start, &q) && q < eol && *q == '-' &&
+            parse_hex_u64(q + 1, eol, &end, &q)) {
+            if (start <= slot_va && end > slot_va) {
+                while (q < eol && *q == ' ') q++;
+                int has_label = line_contains(p, eol, "tier3_fork_race_file.dat");
+                if (q + 4 <= eol && q[0] == 'r' && q[1] == '-' && q[2] == 'x' && q[3] == 'p') {
+                    /* File mapping at slot_va MUST keep its label in the forked child. */
+                    if (!has_label) return 21;
+                } else if (q + 4 <= eol && q[0] == 'r' && q[1] == 'w' && q[2] == '-' && q[3] == 'p') {
+                    /* Anonymous MAP_FIXED overwrite MUST NOT retain the old file label. */
+                    if (has_label) return 22;
+                }
+            }
+        }
+        p = (eol < buf_end) ? (eol + 1) : buf_end;
+    }
+    return 0;
+}
+
+__attribute__((noreturn)) void _start_c(u64 *init_sp) {
+    (void)init_sp;
+
+    long fd = sc6(56, -100, (long)"/tier3_fork_race_file.dat", 0, 0, 0, 0);
+    if (fd < 0) sc6(94, 2, 0, 0, 0, 0, 0);
+    g_fd = (int)fd;
+
+    long slot = sc6(222, 0, 4096, 0 /* PROT_NONE */,
+                    0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (slot < 0) sc6(94, 3, 0, 0, 0, 0, 0);
+    g_slot_va = (u64)slot;
+    sc6(215, slot, 4096, 0, 0, 0, 0);
+
+    long stack = sc6(222, 0, 65536, 3 /* PROT_READ|PROT_WRITE */,
+                     0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (stack < 0) sc6(94, 4, 0, 0, 0, 0, 0);
+
+    long tid = spawn_worker((void *)(stack + 65536));
+    if (tid < 0) sc6(94, 5, 0, 0, 0, 0, 0);
+
+    while (__atomic_load_n(&g_iters, __ATOMIC_ACQUIRE) < 10u) {
+        sc6(124, 0, 0, 0, 0, 0, 0); /* sched_yield */
+    }
+
+    for (int i = 0; i < 24; i++) {
+        long child = sc6(220, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (child < 0) sc6(94, 10, 0, 0, 0, 0, 0);
+        if (child == 0) {
+            int rc = check_child_maps(g_slot_va);
+            sc6(94, rc, 0, 0, 0, 0, 0);
+            __builtin_unreachable();
+        }
+        int wstatus = 0;
+        long w = sc6(260, child, (long)&wstatus, 0, 0, 0, 0);
+        if (w != child || wstatus != 0) {
+            int code = (wstatus >> 8) & 0xff;
+            sc6(94, code ? code : 11, 0, 0, 0, 0, 0);
+        }
+    }
+
+    __atomic_store_n(&g_stop, 1u, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_done, __ATOMIC_ACQUIRE)) {
+        sc6(124, 0, 0, 0, 0, 0, 0);
+    }
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  b _start_c\n"
+);
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_pie(
+        &["-mno-outline-atomics"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 fork/unmap race guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    let _ = std::fs::remove_file(&tar_path);
+    let _ = std::fs::remove_dir_all(&store_dir);
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let tar = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tar_path)
+        .args(["-C"])
+        .arg(&empty_dir)
+        .arg(".")
+        .status()
+        .expect("tar failed");
+    assert!(tar.success());
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_fork_race_bin",
+        &guest_bytes,
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_fork_race_file.dat",
+        &vec![0x42u8; 4096],
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&store_dir)
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1", "/tier3_fork_race_bin"])
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run tier 3 fork/unmap race guest: {e}"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "tier 3 fork/unmap race failed (21=post-fork stripped label, 22=pre-fork stale label): stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

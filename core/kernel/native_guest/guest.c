@@ -159,6 +159,7 @@
 #define SOL_SOCKET          1
 #define SCM_RIGHTS          1
 #define MSG_CTRUNC          0x08u
+#define MSG_NOSIGNAL        0x4000u
 
 #define RLIMIT_NOFILE       7
 
@@ -936,7 +937,7 @@ static long send_ctrl_with_fd(const void *buf, size_t len, int fd) {
     }
     long r;
     do {
-        r = sc3(SYS_sendmsg, NATIVE_FD_CTRL, (long)&msg, 0);
+        r = sc3(SYS_sendmsg, NATIVE_FD_CTRL, (long)&msg, (long)MSG_NOSIGNAL);
     } while (r == -EINTR);
     return r;
 }
@@ -1488,12 +1489,34 @@ static inline void publish_deferred_map_locked(struct NativeSlot *slot, uint64_t
     }
 }
 
+/* Encodes an optional 32-bit tracked-unmap sequence number into a 64-bit slot aux field
+ * (bit 32 = valid; 0 = absent). Incremented strictly under `g_mem_lock` so `ACT_FORK_PROC`
+ * captures the exact pre-fork vs post-fork boundary for concurrent unmaps. */
+#define UNMAP_SEQ_VALID_BIT (1ULL << 32)
+
+static inline uint64_t alloc_unmap_seq_locked(void) {
+    uint32_t seq = __atomic_add_fetch(&g_shm->hdr.unmap_tx_seq, 1u, __ATOMIC_SEQ_CST);
+    return UNMAP_SEQ_VALID_BIT | (uint64_t)seq;
+}
+
+static inline uint64_t maybe_alloc_map_fd_unmap_seq_locked(uint32_t aux_u32, uint64_t map_seq,
+                                                           long map_res,
+                                                           uint32_t overwritten_tracked) {
+    if ((aux_u32 & MAP_FD_FLAG_ACK_VA) == 0 &&
+        (overwritten_tracked & VA_FLAG_TRACKED) != 0 &&
+        (map_res < 0 || map_seq == 0)) {
+        return alloc_unmap_seq_locked();
+    }
+    return 0ULL;
+}
+
 /* Executes ACT_MAP_FD: receives 1 FD over ctrl_sock, maps it into guest VA (< 256 GiB),
  * optionally uses a sealed exec memfd or runs Fast-SVC patching on private PROT_EXEC file maps,
  * publishes deferred piggyback metadata under g_mem_lock, and closes the FD. */
 static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_t addr,
                               uint64_t len, uint64_t offset, uint64_t flags, uint64_t map_seq,
-                              uint64_t *mlen_out, uint32_t *overwritten_tracked_out) {
+                              uint64_t *mlen_out, uint32_t *overwritten_tracked_out,
+                              uint64_t *unmap_seq_tag_out) {
     uint8_t dummy = 0;
     int recv_fd = -1;
     int nfds = 0;
@@ -1506,6 +1529,7 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
     uint64_t mlen = page_up_guest_len(len);
     *mlen_out = mlen;
     *overwritten_tracked_out = 0;
+    *unmap_seq_tag_out = 0ULL;
     if (rr < 0 || nfds != 1 || recv_fd < 0) {
         lock_acquire(&g_mem_lock);
         publish_deferred_map_locked(slot, map_seq, map_res, 0);
@@ -1586,7 +1610,6 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
                     publish_deferred_map_locked(slot, map_seq, map_res, mlen);
                 }
             }
-            lock_release(&g_mem_lock);
         } else {
             if (map_res >= 0) {
                 if ((flags & MAP_FIXED) != 0) {
@@ -1599,12 +1622,11 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
                 }
             }
             publish_deferred_map_locked(slot, map_seq, map_res, mlen);
-            lock_release(&g_mem_lock);
         }
     } else if ((prot & PROT_EXEC) != 0 && (flags & MAP_PRIVATE) != 0) {
         /* Android 17 SELinux forbids PROT_EXEC mmap on app_data_file:
          * map anonymous RW below 256 GiB, pread file contents, patch SVC #0, then mprotect! */
-        uint32_t aflags = ((uint32_t)flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) |
+        uint32_t aflags = ((uint32_t)flags & (MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_LOCKED)) |
                           MAP_PRIVATE | MAP_ANONYMOUS;
         map_res = map_guest_region_locked(addr, mlen, PROT_READ | PROT_WRITE, aflags, -1, 0);
         if (map_res >= 0 && (flags & MAP_FIXED) != 0) {
@@ -1643,7 +1665,6 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
                 publish_deferred_map_locked(slot, map_seq, map_res, mlen);
             }
         }
-        lock_release(&g_mem_lock);
     } else {
         map_res = map_guest_region_locked(addr, mlen, prot, (uint32_t)flags, recv_fd, offset);
         if (map_res >= 0) {
@@ -1656,8 +1677,10 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
             }
         }
         publish_deferred_map_locked(slot, map_seq, map_res, mlen);
-        lock_release(&g_mem_lock);
     }
+    *unmap_seq_tag_out = maybe_alloc_map_fd_unmap_seq_locked(aux_u32, map_seq, map_res,
+                                                             *overwritten_tracked_out);
+    lock_release(&g_mem_lock);
     sc1(SYS_close, recv_fd);
     return map_res;
 }
@@ -1787,7 +1810,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                                 uint32_t op, uint64_t nr,
                                 uint64_t a0, uint64_t a1, uint64_t a2,
                                 uint64_t a3, uint64_t a4, uint64_t a5,
-                                uint64_t kick_restart) {
+                                uint64_t kick_restart, uint64_t unmap_seq_tag) {
     struct NativeSlot *slot = &g_shm->slots[tctx->slot_idx];
     int force_jump = 0;
 
@@ -1800,6 +1823,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     slot->args[4] = a4;
     slot->args[5] = a5;
     slot->aux0 = kick_restart;
+    slot->aux1 = unmap_seq_tag;
     save_regs_to_slot(slot, regs);
 
     for (;;) {
@@ -1854,8 +1878,9 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             uint64_t map_seq = slot->aux4;
             uint64_t mlen = 0;
             uint32_t overwritten_tracked = 0;
+            uint64_t unmap_seq_tag = 0ULL;
             long map_res = handle_act_map_fd(slot, aux_u32, aux0, aux1, aux2, aux3, map_seq,
-                                             &mlen, &overwritten_tracked);
+                                             &mlen, &overwritten_tracked, &unmap_seq_tag);
             if ((aux_u32 & MAP_FD_FLAG_ACK_VA) != 0) {
                 op = RPC_MAP_DONE;
                 slot->op = RPC_MAP_DONE;
@@ -1868,7 +1893,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 (map_res < 0 || map_seq == 0)) {
                 uint64_t unmap_va = (map_res >= 0) ? (uint64_t)map_res : aux0;
                 int j = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
-                                             unmap_va, mlen, 0, 0, 0, 0, 0);
+                                             unmap_va, mlen, 0, 0, 0, 0, 0, unmap_seq_tag);
                 if (!j) regs->x[0] = (uint64_t)map_res;
                 return j || force_jump;
             }
@@ -1877,7 +1902,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                  * BKL staging check: trigger an immediate deferred drain (no-op unmap(0, 0)) so
                  * the overwritten Arc<dyn Mapping> drops immediately while keeping the new label. */
                 int j = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
-                                             0, 0, 0, 0, 0, 0, 0);
+                                             0, 0, 0, 0, 0, 0, 0, 0ULL);
                 if (!j) regs->x[0] = (uint64_t)map_res;
                 return j || force_jump;
             }
@@ -1889,6 +1914,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
         if (action == ACT_MAP_ANON) {
             uint64_t mlen = page_up_guest_len(aux1);
             uint32_t hit = 0;
+            uint64_t unmap_seq_tag = 0ULL;
             lock_acquire(&g_mem_lock);
             long map_res = map_guest_region_locked(aux0, aux1, aux_u32 & 7u,
                                                    (uint32_t)aux3 | MAP_ANONYMOUS, -1, 0);
@@ -1900,12 +1926,15 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 if ((aux3 & MAP_SHARED) != 0) {
                     tracked_va_add_locked((uint64_t)map_res, mlen, VA_FLAG_SHARED);
                 }
+                if ((hit & VA_FLAG_TRACKED) != 0) {
+                    unmap_seq_tag = alloc_unmap_seq_locked();
+                }
             }
             lock_release(&g_mem_lock);
             if (map_res >= 0 && (hit & VA_FLAG_TRACKED) != 0) {
                 uint64_t saved = (uint64_t)map_res;
                 int j = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
-                                             saved, mlen, 0, 0, 0, 0, 0);
+                                             saved, mlen, 0, 0, 0, 0, 0, unmap_seq_tag);
                 if (!j) regs->x[0] = saved;
                 return j || force_jump;
             }
@@ -1956,6 +1985,8 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             /* Acquire locks around fork() so child inherits unlocked state cleanly */
             lock_acquire(&g_mem_lock);
             lock_acquire(&g_ctrl_lock);
+            uint32_t fork_unmap_seq =
+                __atomic_load_n(&g_shm->hdr.unmap_tx_seq, __ATOMIC_ACQUIRE);
             long fpid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
             if (fpid == 0) {
                 slot = fork_child_reinit(tctx, child_shm_fd, child_ctrl_fd);
@@ -1971,6 +2002,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             op = RPC_FORK_DONE;
             slot->op = RPC_FORK_DONE;
             slot->aux0 = (uint64_t)fpid;
+            slot->aux1 = (uint64_t)fork_unmap_seq;
             continue;
         }
 
@@ -1983,6 +2015,8 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
 struct KernelUnmapList {
     uint64_t addr[2];
     uint64_t len[2];
+    uint64_t seq_tag[2];
+    uint64_t syscall_seq_tag;
     uint32_t cnt;
 };
 
@@ -1990,6 +2024,7 @@ static inline void unmap_list_push(struct KernelUnmapList *unmaps, uint64_t addr
     if (unmaps && unmaps->cnt < 2) {
         unmaps->addr[unmaps->cnt] = addr;
         unmaps->len[unmaps->cnt] = len;
+        unmaps->seq_tag[unmaps->cnt] = alloc_unmap_seq_locked();
         unmaps->cnt++;
     }
 }
@@ -2200,6 +2235,7 @@ static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
                              struct KernelUnmapList *unmaps) {
     *kick_restart_out = 0;
     unmaps->cnt = 0;
+    unmaps->syscall_seq_tag = 0ULL;
 
     /* Immutable ID cache (also serves SIGSYS-trapped sites and multi-threaded gettid!) */
     if (nr >= SYS_getpid && nr <= SYS_gettid &&
@@ -2289,6 +2325,9 @@ static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
         if (r == 0) {
             uint32_t hit = release_guest_range_locked(a0, alen, 1, (struct KernelUnmapList *)0);
             notify_kernel = (hit & VA_FLAG_TRACKED) != 0;
+            if (notify_kernel) {
+                unmaps->syscall_seq_tag = alloc_unmap_seq_locked();
+            }
         }
         lock_release(&g_mem_lock);
         if (notify_kernel) {
@@ -2410,20 +2449,23 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
         regs->x[0] = local_ret;
         for (uint32_t i = 0; i < unmaps->cnt && !jumped; i++) {
             jumped = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
-                                          unmaps->addr[i], unmaps->len[i], 0, 0, 0, 0, 0);
+                                          unmaps->addr[i], unmaps->len[i], 0, 0, 0, 0, 0,
+                                          unmaps->seq_tag[i]);
             if (!jumped) {
                 regs->x[0] = local_ret;
             }
         }
     } else if (local == 2) {
         regs->x[0] = local_ret;
-        jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, nr, a0, a1, a2, a3, a4, a5, kick_restart);
+        jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, nr, a0, a1, a2, a3, a4, a5,
+                                      kick_restart, 0ULL);
     } else {
-        jumped = handle_rpc_loop_regs(tctx, regs, RPC_SYSCALL, nr, a0, a1, a2, a3, a4, a5, 0);
+        jumped = handle_rpc_loop_regs(tctx, regs, RPC_SYSCALL, nr, a0, a1, a2, a3, a4, a5, 0,
+                                      unmaps->syscall_seq_tag);
     }
 
     if (!jumped && __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL) != 0) {
-        jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0);
+        jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
     }
     return jumped;
 }
@@ -2513,7 +2555,7 @@ static void sigusr2_handler(int sig, void *si_ptr, void *uc_ptr) {
     }
     struct GuestStartRegs regs;
     ucontext_to_regs(uc, &regs);
-    handle_rpc_loop_regs(tctx, &regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0);
+    handle_rpc_loop_regs(tctx, &regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
     regs_to_ucontext(&regs, uc);
 }
 
@@ -2539,7 +2581,7 @@ static void fault_handler(int sig, void *si_ptr, void *uc_ptr) {
     struct GuestStartRegs regs;
     ucontext_to_regs(uc, &regs);
     handle_rpc_loop_regs(tctx, &regs, RPC_FAULT, (uint64_t)sig,
-                         si->si_addr, (uint64_t)(int64_t)si->si_code, esr, 0, 0, 0, 0);
+                         si->si_addr, (uint64_t)(int64_t)si->si_code, esr, 0, 0, 0, 0, 0ULL);
     regs_to_ucontext(&regs, uc);
 }
 

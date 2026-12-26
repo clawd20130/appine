@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 1 open question, external Linux 6.1/6.12 comparison residuals)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `task::exit` BKL scope for `Rc` drops and `Arc<AtomicBool>` `vfork_done`)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `Machine::trim_memory` also clears `native::clear_exec_cache()`)
 
 ## Responsibilities
 
@@ -50,7 +50,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 
 - Guest threads run 1:1 on host pthreads (`<= 8` idle in `task::pool`, 5 s linger; `<= 8` spare `Cpu`s). `thread_main` wraps `run` in `catch_unwind` (calling `kernel::done()`; uncaught panics abort). Under BKL at start, `run` sets `CURRENT`, records `clock`/`cpu_base`/`host_tid`/`ctxt_base`, calls `sched::host_started` (applying nice, ioprio with reuse reset, cgroup-clamped affinity), resolves `CodeSpace` + `DiskLoads`, builds `Fast`, then runs `load_disk` + `Dbt::attach` unlocked.
 - `Machine::cpu_time_ns` sums `Kernel.cpu.total_ns` and live tasks' `cpu_ns` under BKL (excludes UI/timer CPU). `Machine::rootfs_stats` resolves under one BKL (`Offline::HostStat`, keeping mount expiry): `Some(Stat)` for store/overlay, `None` for `ENOENT`/`ENOTDIR`, `EOPNOTSUPP` for guest-only nodes.
-- `Machine::poll` drains `changed_dirs` (or disables/clears when false), optionally runs `sample_rootfs_stats`, samples `live_processes` + `guest_cpu_time_ns`, and drains `listens`/`kills`/`power` last so VFS panics do not lose events; `Machine::restore_kills` prepends drained kills back on JNI failure. `Machine::trim_memory` snapshots live `DbtSpace`s under BKL and calls `DbtDiskCache::persist_live_spaces_for_trim` off-BKL before `trim_dbt_pool()`, clearing `file_maps`/`vfs` and syncing the store. `truncate_host_object` locks matching-store kernels in `RUNNING` order across scoped threads, runs `Mm::file_truncated` + `Mm::sync_except(None)`, and calls `display::with_shm_shrink_lock(file, 0, || file.set_len(0))` before unlock.
+- `Machine::poll` drains `changed_dirs` (or disables/clears when false), optionally runs `sample_rootfs_stats`, samples `live_processes` + `guest_cpu_time_ns`, and drains `listens`/`kills`/`power` last so VFS panics do not lose events; `Machine::restore_kills` prepends drained kills back on JNI failure. `Machine::trim_memory` snapshots live `DbtSpace`s under BKL and calls `DbtDiskCache::persist_live_spaces_for_trim` off-BKL before `trim_dbt_pool()` and `native::clear_exec_cache()`, clearing `file_maps`/`vfs` and syncing the store. `truncate_host_object` locks matching-store kernels in `RUNNING` order across scoped threads, runs `Mm::file_truncated` + `Mm::sync_except(None)`, and calls `display::with_shm_shrink_lock(file, 0, || file.set_len(0))` before unlock.
 
 ### clone and clone3
 

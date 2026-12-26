@@ -119,7 +119,8 @@ struct NativeShmHeader {
     uint32_t ctrl_rx_wait;   /* offset 44..48: 1 while host waits on ctrl_rx_seq */
     uint32_t memfd_exec_blocked; /* offset 48..52: 1 if host SELinux denied memfd PROT_EXEC */
     uint32_t _pad_hdr;       /* offset 52..56 */
-    uint64_t reserved;       /* offset 56..64 */
+    uint32_t unmap_tx_seq;   /* offset 56..60: incremented under g_mem_lock per tracked unmap RPC */
+    uint32_t _pad_hdr2;      /* offset 60..64 */
 };
 
 /* Exactly 1024 bytes, 64-byte aligned per thread slot. */

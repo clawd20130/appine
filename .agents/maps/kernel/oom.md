@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 12 confirmed, 1 partial patched, 1 external_unverifiable)
 >
-> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: `Mm::resident_in` `memfd_resident_pages` path and `Mm::{release,reclaim_droppable}` `discard_region_host` / arena unmirroring for `memfd` regions)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `reclaim_dbt_memory` also clears `native::clear_exec_cache()`)
 
 ## Responsibilities
 
@@ -87,7 +87,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `oom::check` runs under BKL per timer-thread wakeup (followed by `cgroup::notify_changes`):
   1. Returns `None` immediately (without `stop_checks`) if `k.oom.limit == u64::MAX` and no child limits exist; returns `Some(next)` if `k.oom.next` is still in the future.
   2. Stops (`k.oom.next = None; return None`) when `shared.stop_checks(|| all_sleeping(k))` succeeds. Tasks set `sleeping = true` (`SeqCst`) in `Cx::wait`, `Cx::unlocked`, and fast-path `sleep`, clear `sleeping = false` (`SeqCst`) immediately on return from wait (in `Relock::drop`, `fast::sleep`, and panic catch blocks), and call `Shared::resume_checks()` at the top of the `task.rs` run loop when `!in_guest`.
-  3. Measures root via `measure_root`: notes peak, and if `used > limit`, runs `reclaim_dbt_memory()` (`trim_dbt_pool()` + `unmap_written_code()`) and resamples (falling back to `used` on read failure), then runs `reclaim_over_limit` (droppable reclaim across `ROOT` + resample).
+  3. Measures root via `measure_root`: notes peak, and if `used > limit`, runs `reclaim_dbt_memory()` (`trim_dbt_pool()` + `unmap_written_code()` + `native::clear_exec_cache()`) and resamples (falling back to `used` on read failure), then runs `reclaim_over_limit` (droppable reclaim across `ROOT` + resample).
   4. Iterates child `memory.max` limits until `over.is_some()` (root over-limit skips child `memory.max` checks; at most one OOM scope per round), reclaiming droppable pages and resampling on discard, caching `used` for `memory.high`.
   5. Iterates child `memory.high` limits (reusing cached samples). When `UNMAPPING == 0` and `note_memory_high_state` reports a new crossing or growth (`used > mem_high_last`; resets to 0 when `used <= high`), runs `handle_memory_high` (`high += 1`, `reclaim_dbt_memory`, subtree `reclaim_droppable`; never kills).
   6. Schedules `k.oom.next = Some(now + interval.max(now.elapsed() * 20))`, where `interval` is 5 ms above `3/4` of any limit and 20 ms otherwise.

@@ -855,6 +855,7 @@ impl Machine {
             });
         }
         appine_engine::trim_dbt_pool();
+        crate::native::clear_exec_cache();
         crate::bug::host_call("Machine::trim_memory", || {
             let k = self.shared.lock();
             k.file_maps.clear();

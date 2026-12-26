@@ -206,7 +206,8 @@ struct NativeShmHeader {
     ctrl_rx_wait: AtomicU32,
     memfd_exec_blocked: AtomicU32,
     _pad_hdr: u32,
-    reserved: u64,
+    unmap_tx_seq: AtomicU32,
+    _pad_hdr2: u32,
 }
 
 #[repr(C)]
@@ -347,8 +348,8 @@ impl ExecMemfdCache {
             return Err(Errno::EINVAL);
         }
         let file_size = st.st_size.max(0) as u64;
-        // Require every mapped page to overlap the backing file so past-EOF extra pages keep
-        // exact Linux SIGBUS semantics via direct mapping fallback.
+        // Require every mapped page to overlap the backing file so we never allocate or cache
+        // zero-filled past-EOF pages (leaving past-EOF mappings to the uncached fallback path).
         let file_pages_end = file_size
             .checked_next_multiple_of(page_size)
             .ok_or(Errno::EINVAL)?;
@@ -533,6 +534,9 @@ fn build_sealed_exec_memfd(
                 }
                 return Err(err);
             }
+            if nw == 0 {
+                return Err(Errno::EIO);
+            }
             written += nw as usize;
         }
         done += n as u64;
@@ -571,27 +575,38 @@ pub(crate) fn clear_exec_cache() {
     }
 }
 
-fn exec_memfd_try_get(host_fd: RawFd, seg_off: u64, seg_len: u64) -> Option<Arc<OwnedFd>> {
+fn exec_memfd_try_get_in(
+    cache_lock: &Mutex<ExecMemfdCache>,
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_len: u64,
+) -> Option<Arc<OwnedFd>> {
     let (key, _) = ExecMemfdCache::key_for(host_fd, seg_off, seg_len).ok()?;
-    let mut cache = lock_unpoison(global_exec_cache());
+    let mut cache = lock_unpoison(cache_lock);
     cache.get_locked(&key)
 }
 
+fn exec_memfd_try_get(host_fd: RawFd, seg_off: u64, seg_len: u64) -> Option<Arc<OwnedFd>> {
+    exec_memfd_try_get_in(global_exec_cache(), host_fd, seg_off, seg_len)
+}
+
 /// Populates or fetches a sealed executable `memfd` strictly outside the kernel BKL.
-/// Aborts without caching if `EXEC_CACHE_EPOCH` advanced since `expected_epoch` (captured under
-/// the BKL when verifying store cleanliness), preventing torn bytes from concurrent writes.
-fn exec_memfd_get_or_create(
+/// Aborts without caching if `epoch` advanced since `expected_epoch` (captured under the BKL when
+/// verifying store cleanliness), preventing torn bytes from concurrent writes.
+fn exec_memfd_get_or_create_in(
+    cache_lock: &Mutex<ExecMemfdCache>,
+    epoch: &AtomicU64,
     host_fd: RawFd,
     seg_off: u64,
     seg_len: u64,
     expected_epoch: u64,
 ) -> Result<Arc<OwnedFd>, Errno> {
-    if exec_cache_epoch() != expected_epoch {
+    if epoch.load(Ordering::Acquire) != expected_epoch {
         return Err(Errno::EAGAIN);
     }
     let (key, copy_len) = ExecMemfdCache::key_for(host_fd, seg_off, seg_len)?;
     {
-        let mut cache = lock_unpoison(global_exec_cache());
+        let mut cache = lock_unpoison(cache_lock);
         if let Some(hit) = cache.get_locked(&key) {
             return Ok(hit);
         }
@@ -605,18 +620,34 @@ fn exec_memfd_get_or_create(
     )?);
     // Re-check epoch and re-stat after pread so a concurrent modification (even within the same
     // coarse filesystem timestamp tick) never caches or maps torn bytes.
-    if exec_cache_epoch() != expected_epoch {
+    if epoch.load(Ordering::Acquire) != expected_epoch {
         return Err(Errno::EAGAIN);
     }
     let (key_after, copy_len_after) = ExecMemfdCache::key_for(host_fd, seg_off, seg_len)?;
     if key_after != key || copy_len_after != copy_len {
         return Err(Errno::EAGAIN);
     }
-    let mut cache = lock_unpoison(global_exec_cache());
-    if exec_cache_epoch() != expected_epoch {
+    let mut cache = lock_unpoison(cache_lock);
+    if epoch.load(Ordering::Acquire) != expected_epoch {
         return Err(Errno::EAGAIN);
     }
     Ok(cache.insert_locked(key, mfd, key.seg_len))
+}
+
+fn exec_memfd_get_or_create(
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_len: u64,
+    expected_epoch: u64,
+) -> Result<Arc<OwnedFd>, Errno> {
+    exec_memfd_get_or_create_in(
+        global_exec_cache(),
+        &EXEC_CACHE_EPOCH,
+        host_fd,
+        seg_off,
+        seg_len,
+        expected_epoch,
+    )
 }
 
 pub(crate) fn memfd_exec_blocked() -> bool {
@@ -1866,6 +1897,32 @@ struct DeferredMapRecord {
     ino: u64,
 }
 
+#[derive(Default)]
+struct UnmapCommitState {
+    contiguous_done: u32,
+    out_of_order: Vec<u32>,
+}
+
+const UNMAP_SEQ_VALID_BIT: u64 = 1u64 << 32;
+const FORK_BARRIER_NONE: u64 = 0;
+const FORK_BARRIER_SET_BIT: u64 = 1u64 << 32;
+const FORK_BARRIER_PENDING: u64 = 1u64 << 33;
+
+#[inline]
+fn decode_unmap_seq_tag(tag: u64) -> Option<u32> {
+    ((tag & UNMAP_SEQ_VALID_BIT) != 0).then_some(tag as u32)
+}
+
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
+}
+
+#[inline]
+fn seq_ge(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
+}
+
 /// Shared ownership of one running helper process (`libappine_native_guest.so`).
 pub(crate) struct NativeProc {
     host_pid: i32,
@@ -1887,9 +1944,15 @@ pub(crate) struct NativeProc {
     /// Number of `SyncRpc` `ACT_MAP_FD` replies that have finished `RPC_MAP_DONE` and released
     /// `ctrl_op` but have not yet committed `native_record_map` / `native_unmap` under the BKL.
     sync_maps_in_flight: AtomicU32,
-    /// Number of `execute_fork` handshakes that have completed `RPC_FORK_DONE` and released
-    /// `ctrl_op` but have not yet drained deferred maps and snapshotted `mm.fork_native` under BKL.
+    /// Number of `execute_fork` handshakes active from `ACT_FORK_PROC` dispatch until `do_clone`
+    /// finishes `drain_deferred_maps` + `mm.fork_native` under the BKL.
     fork_in_flight: AtomicU32,
+    /// Exact pre-fork vs post-fork barrier for concurrent tracked-unmap RPCs:
+    /// `FORK_BARRIER_NONE`, `FORK_BARRIER_PENDING`, or `FORK_BARRIER_SET_BIT | fork_unmap_seq`.
+    fork_unmap_barrier: AtomicU64,
+    /// Highest contiguous helper `unmap_tx_seq` whose BKL `native_unmap` has already committed.
+    unmap_done_seq: AtomicU32,
+    unmap_commits: Mutex<UnmapCommitState>,
     next_map_seq: AtomicU64,
     deferred_maps: Mutex<Vec<DeferredMapRecord>>,
     id_state: Mutex<IdCacheState>,
@@ -1926,11 +1989,35 @@ impl NativeProc {
             has_deferred_maps: AtomicBool::new(false),
             sync_maps_in_flight: AtomicU32::new(0),
             fork_in_flight: AtomicU32::new(0),
+            fork_unmap_barrier: AtomicU64::new(FORK_BARRIER_NONE),
+            unmap_done_seq: AtomicU32::new(0),
+            unmap_commits: Mutex::new(UnmapCommitState::default()),
             next_map_seq: AtomicU64::new(0),
             deferred_maps: Mutex::new(Vec::new()),
             id_state: Mutex::new(IdCacheState::default()),
             slot_alloc: Mutex::new(slots),
         })
+    }
+
+    fn mark_unmap_committed(&self, seq: u32) {
+        let mut st = lock_unpoison(&self.unmap_commits);
+        let expected = st.contiguous_done.wrapping_add(1);
+        if seq == expected {
+            st.contiguous_done = seq;
+            loop {
+                let next = st.contiguous_done.wrapping_add(1);
+                if let Some(pos) = st.out_of_order.iter().position(|&s| s == next) {
+                    st.out_of_order.swap_remove(pos);
+                    st.contiguous_done = next;
+                } else {
+                    break;
+                }
+            }
+            self.unmap_done_seq
+                .store(st.contiguous_done, Ordering::Release);
+        } else if !seq_le(seq, st.contiguous_done) && !st.out_of_order.contains(&seq) {
+            st.out_of_order.push(seq);
+        }
     }
 
     fn alloc_map_seq(&self) -> u64 {
@@ -2515,20 +2602,102 @@ impl Drop for SyncMapFlightGuard<'_> {
     }
 }
 
-/// RAII guard keeping `proc.fork_in_flight` non-zero from `RPC_FORK_DONE` (while `ctrl_op` is
-/// still held) until `do_clone` finishes `drain_deferred_maps` + `mm.fork_native` under the BKL.
+struct UnmapCommitGuard<'a>(&'a NativeProc, u32);
+
+impl<'a> UnmapCommitGuard<'a> {
+    fn new(proc: &'a NativeProc, seq: u32) -> Self {
+        Self(proc, seq)
+    }
+}
+
+impl Drop for UnmapCommitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.mark_unmap_committed(self.1);
+    }
+}
+
+/// RAII guard keeping `proc.fork_in_flight` non-zero and `proc.fork_unmap_barrier` armed from
+/// `ACT_FORK_PROC` dispatch until `do_clone` finishes `drain_deferred_maps` + `mm.fork_native`
+/// under the BKL.
 pub(crate) struct ForkFlightGuard(Arc<NativeProc>);
 
 impl ForkFlightGuard {
-    fn new(proc: Arc<NativeProc>) -> Self {
+    fn begin(proc: Arc<NativeProc>) -> Self {
         proc.fork_in_flight.fetch_add(1, Ordering::AcqRel);
+        proc.fork_unmap_barrier
+            .store(FORK_BARRIER_PENDING, Ordering::Release);
         Self(proc)
+    }
+
+    fn publish_unmap_seq(&self, fork_unmap_seq: u32) {
+        self.0.fork_unmap_barrier.store(
+            FORK_BARRIER_SET_BIT | u64::from(fork_unmap_seq),
+            Ordering::Release,
+        );
     }
 }
 
 impl Drop for ForkFlightGuard {
     fn drop(&mut self) {
+        self.0
+            .fork_unmap_barrier
+            .store(FORK_BARRIER_NONE, Ordering::Release);
         self.0.fork_in_flight.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Waits off-BKL before a tracked-unmap RPC (`RPC_UNMAP_NOTIFY` or `SYS_munmap`) acquires the BKL:
+/// - No fork in flight: single atomic load fast path.
+/// - `FORK_BARRIER_PENDING`: waits for `RPC_FORK_DONE` to report `fork_unmap_seq`.
+/// - Pre-fork unmap (`seq <= fork_unmap_seq`): proceeds immediately so `fork_native` sees it.
+/// - Post-fork unmap (`seq > fork_unmap_seq`): waits until `fork_native` completes and drops
+///   `ForkFlightGuard` so the unmap mutates only the parent `Mm` and never strips the child's map.
+fn wait_unmap_fork_barrier(proc: &NativeProc, seq: u32) {
+    let mut attempt = 0u32;
+    loop {
+        let barrier = proc.fork_unmap_barrier.load(Ordering::Acquire);
+        if barrier == FORK_BARRIER_NONE {
+            return;
+        }
+        if (barrier & FORK_BARRIER_SET_BIT) != 0 && seq_le(seq, barrier as u32) {
+            return;
+        }
+        if helper_exited(proc) {
+            return;
+        }
+        if attempt < 256 {
+            std::hint::spin_loop();
+        } else if attempt < 512 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Waits off-BKL until every pre-fork tracked unmap (`<= fork_unmap_seq`) has committed its
+/// `mm.native_unmap` under the BKL before `do_clone` snapshots `mm.fork_native`.
+fn wait_pre_fork_unmaps_committed(proc: &NativeProc, fork_unmap_seq: u32) -> bool {
+    if seq_ge(proc.unmap_done_seq.load(Ordering::Acquire), fork_unmap_seq) {
+        return true;
+    }
+    let mut attempt = 0u32;
+    loop {
+        if seq_ge(proc.unmap_done_seq.load(Ordering::Acquire), fork_unmap_seq) {
+            return true;
+        }
+        if helper_exited(proc) {
+            return seq_ge(proc.unmap_done_seq.load(Ordering::Acquire), fork_unmap_seq);
+        }
+        if attempt < 256 {
+            std::hint::spin_loop();
+        } else if attempt < 512 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -2616,11 +2785,12 @@ pub(crate) fn execute_fork(
     let child_shm = ShmMapping::create()?;
     let (child_host_ctrl, child_guest_ctrl) = create_ctrl_socketpair()?;
 
-    let (child_host_pid, fork_guard) = {
+    let (child_host_pid, fork_unmap_seq, fork_guard) = {
         let mut ctrl = lock_unpoison(&proc.ctrl_op);
         if !wait_ctrl_drained(proc, ctrl.tx_seq) || !wait_all_deferred_maps_done(proc) {
             return Err(Errno::EAGAIN);
         }
+        let guard = ForkFlightGuard::begin(Arc::clone(proc));
         send_ctrl_fds(
             ctrl.sock.as_raw_fd(),
             &[0u8],
@@ -2639,8 +2809,14 @@ pub(crate) fn execute_fork(
             return Err(Errno::EAGAIN);
         }
         let pid = slot.read_aux0() as i64;
-        let guard = (pid > 0).then(|| ForkFlightGuard::new(Arc::clone(proc)));
-        (pid, guard)
+        let fork_unmap_seq = slot.read_aux1() as u32;
+        if pid > 0 {
+            guard.publish_unmap_seq(fork_unmap_seq);
+            (pid, fork_unmap_seq, Some(guard))
+        } else {
+            drop(guard);
+            (pid, 0, None)
+        }
     };
     let Some(fork_guard) = fork_guard else {
         let err = if child_host_pid < 0 {
@@ -2650,6 +2826,7 @@ pub(crate) fn execute_fork(
         };
         return Err(err);
     };
+    wait_pre_fork_unmaps_committed(proc, fork_unmap_seq);
     let child_proc = NativeProc::new_with_reservation(
         child_host_pid as i32,
         false,
@@ -3101,7 +3278,7 @@ impl ZygoteClient {
 
     fn set_socket_timeouts(sock: RawFd) {
         let tv = libc::timeval {
-            tv_sec: 5,
+            tv_sec: 2,
             tv_usec: 0,
         };
         unsafe {
@@ -3190,7 +3367,7 @@ impl ZygoteClient {
             }
             return Err(ZygoteSpawnErr::ForkFailed(err));
         }
-        const MAX_ESTABLISHED_RECV_RETRIES: u32 = 4;
+        const MAX_ESTABLISHED_RECV_RETRIES: u32 = 3;
         let mut eagain_retries = 0u32;
         let mut resp = ZygoteResp::default();
         let pidfd = loop {
@@ -3204,9 +3381,9 @@ impl ZygoteClient {
                 Ok(fd) => break fd,
                 Err(Errno::EAGAIN) if !started_fresh => {
                     // Do not kill an established Zygote (which may own live native helpers via
-                    // PR_SET_PDEATHSIG) on a 5 s recv timeout under CPU/cgroup contention while
-                    // the Zygote process itself is still alive. Cap retries so a wedged Zygote
-                    // cannot deadlock `ZYGOTE_SPAWNER` forever.
+                    // PR_SET_PDEATHSIG) on a 2 s recv timeout under CPU/cgroup contention while
+                    // the Zygote process itself is still alive. Cap retries (4 × 2 s = 8 s max)
+                    // so a wedged Zygote cannot stall `ZYGOTE_SPAWNER` for long.
                     if self.poll_reaped() {
                         return Err(ZygoteSpawnErr::TransportDead(Errno::EPIPE));
                     }
@@ -4212,7 +4389,7 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
 
         sync_memfd_exec_blocked(&proc);
 
-        let (op, nr, arg0, arg1, fault_esr, kick_restart, old_pc, old_sp) = {
+        let (op, nr, arg0, arg1, fault_esr, kick_restart, unmap_seq_tag, old_pc, old_sp) = {
             let slot = proc.shm.slot(slot_idx);
             slot.load_into_cpu(cpu.state_mut());
             let args = slot.read_args();
@@ -4223,12 +4400,17 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
                 args[1],
                 args[2],
                 slot.read_aux0(),
+                slot.read_aux1(),
                 slot.read_pc(),
                 slot.read_sp(),
             )
         };
         let fault_addr = arg0;
         let fault_code = arg1 as i32;
+        let unmap_seq = decode_unmap_seq_tag(unmap_seq_tag);
+        if let Some(seq) = unmap_seq {
+            wait_unmap_fork_barrier(&proc, seq);
+        }
 
         let doing = match op {
             RPC_SYSCALL => Doing::Syscall(nr),
@@ -4245,6 +4427,10 @@ pub(crate) fn run_loop(shared: &Arc<Shared>, task: &Rc<Task>, cpu: &mut Cpu) -> 
 
         let flow = crate::bug::catch(|| {
             let k = shared.lock();
+            // Declared after `k` so `UnmapCommitGuard::drop` runs while still holding the BKL,
+            // guaranteeing `mm.native_maps` is updated before `wait_pre_fork_unmaps_committed`
+            // unblocks `execute_fork`.
+            let _unmap_commit = unmap_seq.map(|seq| UnmapCommitGuard::new(&proc, seq));
             if let Some(nt) = task.native.borrow_mut().as_mut() {
                 nt.in_rpc = true;
             }
@@ -5328,12 +5514,20 @@ mod tests {
         std::fs::write(&path, &payload).unwrap();
         let file = Arc::new(std::fs::File::open(&path).unwrap());
 
-        let epoch = exec_cache_epoch();
+        let cache = Arc::new(Mutex::new(ExecMemfdCache::new(
+            EXEC_CACHE_MAX_ENTRIES,
+            EXEC_CACHE_MAX_BYTES,
+        )));
+        let epoch_atom = Arc::new(AtomicU64::new(0));
+        let epoch = epoch_atom.load(Ordering::Acquire);
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let f = Arc::clone(&file);
+                let c = Arc::clone(&cache);
+                let e = Arc::clone(&epoch_atom);
                 std::thread::spawn(move || {
-                    exec_memfd_get_or_create(f.as_raw_fd(), 0, page as u64, epoch).unwrap()
+                    exec_memfd_get_or_create_in(&c, &e, f.as_raw_fd(), 0, page as u64, epoch)
+                        .unwrap()
                 })
             })
             .collect();
@@ -5352,15 +5546,24 @@ mod tests {
             assert_eq!(got, payload);
         }
         // All threads must converge on the cached entry after insert_locked deduplication.
-        let cached = exec_memfd_try_get(file.as_raw_fd(), 0, page as u64).expect("cached hit");
+        let cached =
+            exec_memfd_try_get_in(&cache, file.as_raw_fd(), 0, page as u64).expect("cached hit");
         assert!(fds.iter().any(|fd| Arc::ptr_eq(fd, &cached)));
 
-        // Advancing EXEC_CACHE_EPOCH (simulating a concurrent Store::mark_dirty_object) must
-        // abort exec_memfd_get_or_create with EAGAIN so torn bytes are never cached.
-        let stale_epoch = exec_cache_epoch();
-        bump_exec_cache_epoch();
+        // Advancing the epoch (simulating a concurrent Store::mark_dirty_object) must abort
+        // exec_memfd_get_or_create_in with EAGAIN so torn bytes are never cached.
+        let stale_epoch = epoch_atom.load(Ordering::Acquire);
+        epoch_atom.fetch_add(1, Ordering::AcqRel);
         assert_eq!(
-            exec_memfd_get_or_create(file.as_raw_fd(), 0, page as u64, stale_epoch).unwrap_err(),
+            exec_memfd_get_or_create_in(
+                &cache,
+                &epoch_atom,
+                file.as_raw_fd(),
+                0,
+                page as u64,
+                stale_epoch
+            )
+            .unwrap_err(),
             Errno::EAGAIN
         );
 
@@ -5759,6 +5962,9 @@ mod tests {
     fn zygote_pdeathsig_survives_initiator_thread_exit_and_falls_back_on_crash() {
         use std::os::unix::fs::PermissionsExt;
 
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+        *lock_unpoison(&ZYGOTE_SPAWNER) = None;
+
         let dir = std::env::temp_dir().join(format!(
             "appine_zygote_test_{}_{}",
             std::process::id(),
@@ -5864,7 +6070,7 @@ mod tests {
         assert!(done.load(Ordering::Acquire));
 
         // ForkFlightGuard must likewise hold off wait_fork_settled until fork_native finishes.
-        let fguard = ForkFlightGuard::new(Arc::clone(&proc));
+        let fguard = ForkFlightGuard::begin(Arc::clone(&proc));
         let fdone = Arc::new(AtomicBool::new(false));
         let fdone_t = Arc::clone(&fdone);
         let proc_f = Arc::clone(&proc);
@@ -5883,11 +6089,147 @@ mod tests {
     }
 
     #[test]
+    fn fork_unmap_barrier_orders_pre_fork_and_post_fork_unmaps_exactly() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+        let shm = ShmMapping::create().unwrap();
+        let (hctrl, _gctrl) = create_ctrl_socketpair().unwrap();
+        let res = ProcReservation::try_acquire(0).unwrap();
+        let proc = NativeProc::new_with_reservation(
+            unsafe { libc::getpid() },
+            false,
+            None,
+            shm,
+            hctrl,
+            res,
+        );
+        proc.mark_clean_exit();
+
+        assert_eq!(decode_unmap_seq_tag(0), None);
+        assert_eq!(decode_unmap_seq_tag(UNMAP_SEQ_VALID_BIT | 42), Some(42));
+
+        // 1. Out-of-order commits advance `unmap_done_seq` only contiguously.
+        proc.mark_unmap_committed(2);
+        assert_eq!(proc.unmap_done_seq.load(Ordering::Acquire), 0);
+        proc.mark_unmap_committed(1);
+        assert_eq!(proc.unmap_done_seq.load(Ordering::Acquire), 2);
+
+        // 2. While FORK_BARRIER_PENDING is armed, any unmap waits until fork_unmap_seq is published;
+        //    once published as 3, pre-fork seq=3 unblocks immediately while post-fork seq=4 waits
+        //    until ForkFlightGuard drops after fork_native.
+        let fguard = ForkFlightGuard::begin(Arc::clone(&proc));
+        let pre_passed = Arc::new(AtomicBool::new(false));
+        let post_passed = Arc::new(AtomicBool::new(false));
+
+        let pre_done = Arc::clone(&pre_passed);
+        let proc_pre = Arc::clone(&proc);
+        let pre_t = std::thread::spawn(move || {
+            wait_unmap_fork_barrier(&proc_pre, 3);
+            pre_done.store(true, Ordering::Release);
+            let _g = UnmapCommitGuard::new(&proc_pre, 3);
+        });
+
+        let post_done = Arc::clone(&post_passed);
+        let proc_post = Arc::clone(&proc);
+        let post_t = std::thread::spawn(move || {
+            wait_unmap_fork_barrier(&proc_post, 4);
+            post_done.store(true, Ordering::Release);
+            let _g = UnmapCommitGuard::new(&proc_post, 4);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !pre_passed.load(Ordering::Acquire),
+            "pre-fork unmap must wait while FORK_BARRIER_PENDING"
+        );
+        assert!(
+            !post_passed.load(Ordering::Acquire),
+            "post-fork unmap must wait while FORK_BARRIER_PENDING"
+        );
+
+        // Publish fork_unmap_seq = 3: pre-fork seq=3 must unblock and commit so
+        // wait_pre_fork_unmaps_committed(3) completes while post-fork seq=4 stays blocked.
+        fguard.publish_unmap_seq(3);
+        assert!(wait_pre_fork_unmaps_committed(&proc, 3));
+        pre_t.join().unwrap();
+        assert!(pre_passed.load(Ordering::Acquire));
+        assert_eq!(proc.unmap_done_seq.load(Ordering::Acquire), 3);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !post_passed.load(Ordering::Acquire),
+            "post-fork unmap must stay blocked until ForkFlightGuard drops"
+        );
+
+        drop(fguard);
+        post_t.join().unwrap();
+        assert!(post_passed.load(Ordering::Acquire));
+        assert_eq!(proc.unmap_done_seq.load(Ordering::Acquire), 4);
+
+        // 3. Verify modular 32-bit wraparound across u32::MAX -> 0 -> 1.
+        assert!(seq_le(u32::MAX, 0));
+        assert!(seq_le(u32::MAX, 1));
+        assert!(!seq_le(0, u32::MAX));
+        assert!(seq_ge(0, u32::MAX));
+        assert!(seq_ge(1, u32::MAX));
+        assert!(!seq_ge(u32::MAX, 0));
+    }
+
+    #[test]
+    fn trim_memory_clears_exec_memfd_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "appine-exec-cache-trim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trim.so");
+        let page = host_page_size();
+        std::fs::write(&path, vec![0x5Au8; page as usize]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+
+        let (key, copy_len) = ExecMemfdCache::key_for(file.as_raw_fd(), 0, page).unwrap();
+        let mfd =
+            Arc::new(build_sealed_exec_memfd(file.as_raw_fd(), 0, copy_len, key.seg_len).unwrap());
+        {
+            let mut cache = lock_unpoison(global_exec_cache());
+            cache.insert_locked(key, mfd, key.seg_len);
+        }
+
+        let machine = crate::Machine::start(&crate::MachineOptions {
+            tier: crate::Tier::Interpreter,
+            native_guest: None,
+            rootfs: None,
+            memory_limit: Some(u64::MAX),
+            low_port_offset: None,
+            always_map_low_ports: false,
+            exception_trace: false,
+        })
+        .unwrap();
+
+        let before_epoch = exec_cache_epoch();
+        machine.trim_memory();
+        assert!(
+            exec_cache_epoch() > before_epoch,
+            "Machine::trim_memory must advance EXEC_CACHE_EPOCH"
+        );
+        assert!(
+            exec_memfd_try_get(file.as_raw_fd(), 0, page).is_none(),
+            "Machine::trim_memory must clear cached exec memfds"
+        );
+
+        drop(machine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn zygote_wedged_live_times_out_without_killing_and_reaps_once_on_exit() {
         let (host_sock, z_sock) = create_ctrl_socketpair().unwrap();
         let tv = libc::timeval {
             tv_sec: 0,
-            tv_usec: 30_000, // 30 ms recv timeout so 5 retries finish in ~150 ms
+            tv_usec: 30_000, // 30 ms recv timeout so 4 attempts finish in ~120 ms
         };
         unsafe {
             libc::setsockopt(

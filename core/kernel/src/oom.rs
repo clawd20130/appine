@@ -239,6 +239,7 @@ pub(crate) fn handle_memory_high(k: &mut Kernel, id: u64) {
 fn reclaim_dbt_memory() {
     appine_engine::trim_dbt_pool();
     appine_engine::unmap_written_code();
+    crate::native::clear_exec_cache();
 }
 
 /// Reclaims droppable pages once per available address space in the subtree, including
